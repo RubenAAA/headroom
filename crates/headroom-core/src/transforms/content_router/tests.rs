@@ -292,6 +292,27 @@ fn cache_move_to_skip() {
 }
 
 #[test]
+fn cache_a_new_result_supersedes_an_older_skip() {
+    // Upstream #4819: a skip mark left behind would win over the stored
+    // result on every later `get` until the TTL ran out.
+    for move_first in [false, true] {
+        let cache = CompressionCache::new(1800);
+        if move_first {
+            cache.move_to_skip(7);
+        } else {
+            cache.mark_skip(7);
+        }
+        cache.put(7, "compressed", 0.4, "kompress");
+        assert!(!cache.is_skipped(7));
+        assert_eq!(cache.skip_size(), 0);
+        assert!(matches!(
+            cache.get(7),
+            CacheLookup::Hit { ref compressed, .. } if compressed == "compressed"
+        ));
+    }
+}
+
+#[test]
 fn cache_stats() {
     let cache = CompressionCache::new(1800);
     cache.put(1, "a", 0.5, "log");

@@ -2817,6 +2817,9 @@ impl CompressionCache {
             strategy: strategy.to_string(),
             last_used: Instant::now(),
         };
+        // A new result supersedes an older skip mark; left in place, `get`
+        // checks the skip tier first and would never return this entry.
+        self.skip.lock().unwrap().pop(&key);
         let mut evicted = 0;
         {
             let mut results = self.results.lock().unwrap();
