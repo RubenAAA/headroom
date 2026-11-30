@@ -113,7 +113,7 @@ pub async fn handle_stats(
         // the proxy is worth running. Unlike `/cache-health`, these survive a
         // restart.
         "lifetime_metrics": state.savings_tracker.metrics_snapshot(&serde_json::json!({
-            "path": state.savings_tracker.storage_path().display().to_string(),
+            "path": can_view.then(|| state.savings_tracker.storage_path().display().to_string()),
         })),
         "savings_verdict": state.savings_tracker.savings_verdict(),
         // The only view that crosses the boundary: bytes the proxy put on the
@@ -164,6 +164,8 @@ pub async fn handle_stats(
             .and_then(|v| v.as_object_mut())
         {
             preview.remove("projects");
+            // The savings file sits under the operator's home directory.
+            preview.remove("storage_path");
         }
     }
     // Native savings ledger (upstream stats feature): merge its payload in
@@ -190,8 +192,22 @@ pub async fn handle_stats(
 ///
 /// Split out from `/stats` because the statusline polls it on every prompt and
 /// `/stats` builds the whole cost/savings/recent-request payload to answer.
-pub async fn handle_codex_limits(State(state): State<AppState>) -> Json<serde_json::Value> {
-    match state.codex_rate_limits.snapshot() {
+///
+/// The quota is account data, so it goes only to callers that may see the
+/// dashboard metadata (loopback, or a granted dashboard CIDR); others get the
+/// not-yet-observed shape. Upstream gates its `/quota` the same way.
+pub async fn handle_codex_limits(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Json<serde_json::Value> {
+    let can_view = crate::forwarded_headers::can_view_dashboard_metadata(
+        Some(addr.ip().to_string()).as_deref(),
+        &headers,
+        &state.trusted_gateway_cidrs,
+        &state.trusted_dashboard_client_cidrs,
+    );
+    match state.codex_rate_limits.snapshot().filter(|_| can_view) {
         Some(snapshot) => Json(snapshot.to_json()),
         None => Json(serde_json::json!({"observed_at": null})),
     }
@@ -305,7 +321,11 @@ pub async fn handle_stats_lifetime(
     );
     let mut payload = serde_json::json!({
         "lifetime": snap.get("lifetime").cloned().unwrap_or(serde_json::Value::Null),
-        "storage_path": snap.get("storage_path").cloned().unwrap_or(serde_json::Value::Null),
+        "storage_path": if can_view {
+            snap.get("storage_path").cloned().unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Null
+        },
         "schema_version": snap.get("schema_version").cloned().unwrap_or(serde_json::Value::Null),
     });
     if can_view {

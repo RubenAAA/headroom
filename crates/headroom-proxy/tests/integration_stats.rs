@@ -203,10 +203,31 @@ async fn stats_withholds_projects_and_codex_quota_from_untrusted_callers() {
     let local = get(None).await;
     assert!(local.get("codex_rate_limits").is_some());
     assert!(local["persistent_savings"].get("projects").is_some());
+    assert!(local["persistent_savings"]["storage_path"].is_string());
 
     let remote = get(Some("attacker.example")).await;
     assert!(remote.get("codex_rate_limits").is_none(), "{remote}");
     assert!(remote["persistent_savings"].get("projects").is_none());
+    // The savings file path names the operator's home directory.
+    assert!(remote["persistent_savings"].get("storage_path").is_none());
+    assert!(
+        !remote.to_string().contains(
+            &local["persistent_savings"]["storage_path"]
+                .as_str()
+                .unwrap()
+                .replace('\\', "\\\\")
+        )
+    );
+    let limits = client
+        .get(format!("{}/codex-limits", proxy.url()))
+        .header("host", "attacker.example")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(limits, serde_json::json!({"observed_at": null}));
     // Aggregates stay public.
     assert!(remote["persistent_savings"].get("lifetime").is_some());
     assert!(remote.get("cost").is_some());
