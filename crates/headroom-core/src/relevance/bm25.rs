@@ -78,6 +78,14 @@ impl BM25Scorer {
             .collect()
     }
 
+    /// `self.tokenize(text).len()` without building the tokens.
+    fn token_count(&self, text: &str) -> usize {
+        if text.is_empty() {
+            return 0;
+        }
+        TOKEN_PATTERN.find_iter(&text.to_lowercase()).count()
+    }
+
     /// BM25 score for a single (doc, query) pair. Returns
     /// `(raw_score, matched_terms)` matching Python's `_bm25_score`.
     ///
@@ -199,17 +207,18 @@ impl RelevanceScorer for BM25Scorer {
             *query_freq.entry(t.clone()).or_insert(0) += 1;
         }
 
-        // Pre-tokenize all items.
-        let all_tokens: Vec<Vec<String>> = items.iter().map(|item| self.tokenize(item)).collect();
-
         // Average document length, matching Python:
         //   avg_len = sum(len(t) for t in all_tokens) / max(len(items), 1)
-        let total_len: usize = all_tokens.iter().map(|t| t.len()).sum();
+        // Counted, not kept: holding every item's tokens at once was the
+        // batch's peak memory (upstream #4893). Each item is tokenized again
+        // below, one at a time.
+        let total_len: usize = items.iter().map(|item| self.token_count(item)).sum();
         let avg_len = total_len as f64 / items.len().max(1) as f64;
 
-        all_tokens
-            .into_iter()
-            .map(|item_tokens| {
+        items
+            .iter()
+            .map(|item| {
+                let item_tokens = self.tokenize(item);
                 let (raw, matched) = self.bm25_score(&item_tokens, &query_freq, avg_len);
                 let normalized = self.finalize_score(raw, &matched);
 
@@ -335,6 +344,48 @@ mod tests {
             scores[0].score,
             scores[1].score
         );
+    }
+
+    /// Upstream #4893 stops holding every item's tokens at once. The scores
+    /// must be what the pre-tokenize-everything batch produced: the same
+    /// average length, so the same raw score, reason and matched terms.
+    #[test]
+    fn score_batch_matches_pre_tokenized_reference() {
+        let s = scorer();
+        let items = [
+            r#"{"id": 1, "msg": "user alice logged in from 10.0.0.7"}"#,
+            "",
+            "ERROR 550e8400-e29b-41d4-a716-446655440000 request 12345 failed",
+            "İSTANBUL Straße naïve alice ALICE alice",
+            "no overlap at all here",
+        ];
+        let context = "alice failed 12345 550e8400-e29b-41d4-a716-446655440000 request";
+
+        let mut query_freq: BTreeMap<String, usize> = BTreeMap::new();
+        for t in s.tokenize(context) {
+            *query_freq.entry(t).or_insert(0) += 1;
+        }
+        let all_tokens: Vec<Vec<String>> = items.iter().map(|i| s.tokenize(i)).collect();
+        let total: usize = all_tokens.iter().map(Vec::len).sum();
+        let avg_len = total as f64 / items.len() as f64;
+        for item in items {
+            assert_eq!(s.token_count(item), s.tokenize(item).len(), "{item}");
+        }
+
+        let got = s.score_batch(&items, context);
+        assert_eq!(got.len(), items.len());
+        for (tokens, score) in all_tokens.iter().zip(&got) {
+            let (raw, matched) = s.bm25_score(tokens, &query_freq, avg_len);
+            assert_eq!(
+                score.score.to_bits(),
+                s.finalize_score(raw, &matched).to_bits()
+            );
+            assert_eq!(
+                score.matched_terms,
+                matched.iter().take(5).cloned().collect::<Vec<_>>()
+            );
+        }
+        assert!(got[2].score > got[4].score);
     }
 
     #[test]
