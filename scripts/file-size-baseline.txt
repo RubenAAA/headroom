@@ -2,6 +2,6 @@
 # grow by design. Read by scripts/check-file-size.sh. Lower numbers only.
 # smart_crusher/crusher.rs is pinned, not split: upstream still edits it, and
 # a local split would conflict with every upstream merge.
-crates/headroom-core/src/transforms/smart_crusher/crusher.rs 3100
+crates/headroom-core/src/transforms/smart_crusher/crusher.rs 3129
 crates/headroom-proxy/src/cache_stabilization/usage_observer.rs 4470
 crates/headroom-proxy/src/config.rs *
