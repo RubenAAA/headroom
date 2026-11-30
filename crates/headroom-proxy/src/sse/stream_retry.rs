@@ -180,6 +180,9 @@ where
                         break None;
                     }
                     Err(e2) => {
+                        // A send error carries the URL, client query (a
+                        // possible `?key=`) included (upstream `dffc4dcc`).
+                        let e2 = crate::error::without_url_query(e2);
                         // `Display` on a reqwest error stops at "error sending
                         // request"; the cause — DNS, connect, TLS — only shows
                         // in `Debug`, and the cause is the whole question when

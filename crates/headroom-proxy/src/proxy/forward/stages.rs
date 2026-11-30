@@ -702,7 +702,8 @@ pub(crate) async fn resolve_selected_upstream(
     // else forwards to the configured `--upstream`. Absent that, honor a
     // per-request `x-headroom-base-url` header (mirrors the Python proxy):
     // trim whitespace and strip a trailing `/`; an empty/whitespace-only
-    // value or an unparseable URL falls through to the default upstream.
+    // value falls through to the default upstream, and a malformed or
+    // guard-refused one is a 400 (see `header_upstream_override`).
     Ok(match extensions.get::<UpstreamOverride>() {
         Some(o) => SelectedUpstream {
             base: o.0.clone(),
@@ -710,7 +711,7 @@ pub(crate) async fn resolve_selected_upstream(
             configured_http_proxy: state.config.http_proxy.is_some(),
             allow_slow_path_probe: true,
         },
-        None => match header_upstream_override(headers).await {
+        None => match header_upstream_override(headers).await? {
             Some(resolved) => SelectedUpstream {
                 client: caller_upstream_client(state, &resolved)?,
                 base: resolved.url().clone(),

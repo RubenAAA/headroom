@@ -908,11 +908,13 @@ async fn resolve_gemini_upstream(
     let Some(custom) = custom else {
         return Ok((state.config.upstream.clone(), state.client.clone()));
     };
-    let reject = |reason: &str| {
+    // Only scheme, host and port reach the log: userinfo, path and query can
+    // carry a credential (our 711daffe, upstream 911c75ff).
+    let reject = |reason: &str, value: &str| {
         tracing::warn!(
             event = "gemini_override_rejected",
             request_id = %request_id,
-            value = %custom,
+            value = %value,
             reason = %reason,
             "rejecting caller-selected upstream on Gemini route",
         );
@@ -924,8 +926,9 @@ async fn resolve_gemini_upstream(
     };
     let url = match url::Url::parse(custom) {
         Ok(url) => url,
-        Err(_) => return Err(reject("malformed")),
+        Err(_) => return Err(reject("malformed", "<unparseable>")),
     };
+    let logged = crate::proxy::loggable_url(&url);
     match crate::upstream_guard::ResolvedCallerUpstream::resolve(url).await {
         Some(resolved) => {
             let base = resolved.url().clone();
@@ -946,7 +949,7 @@ async fn resolve_gemini_upstream(
                 }
             }
         }
-        None => Err(reject("unsafe")),
+        None => Err(reject("unsafe", &logged)),
     }
 }
 
@@ -1006,14 +1009,17 @@ async fn forward_to_upstream(
             req_builder = req_builder.header(k.as_str(), hv);
         }
     }
+    // `url` can carry the client's `?key=`; reqwest errors print their URL,
+    // and every caller logs the error (upstream `dffc4dcc`).
+    let upstream_err = |e| ProxyError::Upstream(crate::error::without_url_query(e));
     let resp = req_builder
         .body(body_bytes)
         .send()
         .await
-        .map_err(ProxyError::Upstream)?;
+        .map_err(upstream_err)?;
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let resp_headers = crate::headers::filter_response_headers(resp.headers());
-    let resp_body = resp.bytes().await.map_err(ProxyError::Upstream)?;
+    let resp_body = resp.bytes().await.map_err(upstream_err)?;
     let mut response = Response::builder().status(status);
     {
         let h = response.headers_mut().expect("builder has headers");
@@ -1115,6 +1121,7 @@ async fn forward_streaming(
     let resp = match req_builder.body(body_bytes).send().await {
         Ok(r) => r,
         Err(e) => {
+            let e = crate::error::without_url_query(e);
             tracing::error!(
                 event = "gemini_stream_error",
                 request_id = %request_id,

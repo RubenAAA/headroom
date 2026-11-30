@@ -36,6 +36,13 @@ pub enum ProxyError {
     #[error("request path rejected: {0}")]
     InvalidPath(String),
 
+    /// A present `x-headroom-base-url` that is malformed or that the
+    /// upstream guard refuses. 400 rather than a fallback to the default
+    /// upstream, which would carry the client's auth to a host it did not
+    /// name (upstream `491afe98`).
+    #[error("rejected unsafe x-headroom-base-url")]
+    UnsafeUpstreamOverride,
+
     /// Surfaced when `--compression` is enabled but the proxy can't
     /// build the IntelligentContextManager at startup (e.g. the
     /// embedded tokenizer asset failed to initialize). Bubbles up to
@@ -60,8 +67,26 @@ impl From<crate::upstream_path::PathError> for ProxyError {
     }
 }
 
+/// `e` with its URL's query dropped. reqwest's `Display` and `Debug` both
+/// print the request URL, and a query can carry a credential (Gemini's
+/// `?key=`; upstream `dffc4dcc`). Host and path stay for debugging.
+pub(crate) fn without_url_query(mut e: reqwest::Error) -> reqwest::Error {
+    drop_url_query(&mut e);
+    e
+}
+
+fn drop_url_query(e: &mut reqwest::Error) {
+    if let Some(url) = e.url_mut() {
+        url.set_query(None);
+    }
+}
+
 impl IntoResponse for ProxyError {
-    fn into_response(self) -> Response {
+    fn into_response(mut self) -> Response {
+        // Every route's upstream failure is logged below; none may log a key.
+        if let ProxyError::Upstream(e) = &mut self {
+            drop_url_query(e);
+        }
         // Transport-exhausted turns are transient (VPN rotation RST, wifi
         // flap, corpse-pool first-write failure): 503 + Retry-After so the
         // client's standard retry fires instead of stalling the session.
@@ -101,6 +126,9 @@ impl IntoResponse for ProxyError {
                 "request body exceeds configured limit",
             ),
             ProxyError::InvalidPath(_) => (StatusCode::BAD_REQUEST, "invalid request"),
+            ProxyError::UnsafeUpstreamOverride => {
+                (StatusCode::BAD_REQUEST, "Rejected unsafe upstream base URL")
+            }
             ProxyError::WebSocket(_) => (StatusCode::BAD_GATEWAY, "upstream request failed"),
             ProxyError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
             // CompressionStartup is a startup-time error, not a
@@ -153,6 +181,27 @@ mod tests {
             .send()
             .await
             .expect_err("closed port must refuse")
+    }
+
+    /// Upstream `dffc4dcc`: a key in the upstream URL's query must not reach
+    /// the log through reqwest's `Display` or `Debug`.
+    #[tokio::test]
+    async fn url_query_is_dropped_from_logged_upstream_errors() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let e = reqwest::Client::new()
+            .post(format!(
+                "http://127.0.0.1:{port}/v1beta/models?key=SECRET-KEY"
+            ))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(format!("{e}").contains("SECRET-KEY"), "test premise: {e}");
+        let e = without_url_query(e);
+        let shown = format!("{e} {e:?}");
+        assert!(!shown.contains("SECRET-KEY"), "{shown}");
+        assert!(shown.contains("/v1beta/models"), "{shown}");
     }
 
     #[tokio::test]

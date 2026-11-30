@@ -441,6 +441,9 @@ pub(super) async fn handle_transport_error(
     attempt: u32,
     max_attempts: u32,
 ) -> (bool, ProxyError) {
+    // The URL keeps the client's query, which can be a key (`?key=`); the
+    // error is logged here and at every later boundary (upstream `dffc4dcc`).
+    let e = crate::error::without_url_query(e);
     let is_retryable = is_retryable_transport_error(&e);
     if is_retryable && attempt + 1 < max_attempts {
         let delay_ms = backoff_ms(state, attempt);

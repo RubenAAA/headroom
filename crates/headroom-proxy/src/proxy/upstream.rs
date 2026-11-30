@@ -24,8 +24,43 @@ use super::*;
 /// sending; `is_body` covers an incomplete response body read). We
 /// deliberately exclude `is_status`/`is_decode`/`is_builder`, which are
 /// not transport-transient and must not be retried.
+///
+/// A TLS error after the handshake (a corrupt record, a fatal alert) is the
+/// exception (upstream `854a6965`). It does not say whether upstream got the
+/// whole request, so Python retries it only when httpcore's trace shows the
+/// request write failed. reqwest and hyper expose no write phase: hyper's
+/// body-write error kind has no public predicate, and on HTTP/2 a failed body
+/// write reaches the caller only as the stream's error. So such an error is
+/// never retried here; a retry could bill a POST twice. A handshake failure
+/// is a connect error and stays retryable, as httpcore maps it to
+/// `ConnectError`.
 pub(crate) fn is_retryable_transport_error(e: &reqwest::Error) -> bool {
-    e.is_timeout() || e.is_connect() || e.is_request() || e.is_body()
+    if e.is_timeout() || e.is_connect() {
+        return true;
+    }
+    (e.is_request() || e.is_body()) && !is_tls_record_error(e)
+}
+
+/// Whether a rustls error sits in `e`'s source chain. tokio-rustls hands
+/// rustls failures to hyper as `io::Error(InvalidData, rustls::Error)`, and
+/// `io::Error::source` skips its payload, so each `io::Error` is opened with
+/// `get_ref`.
+fn is_tls_record_error(e: &reqwest::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if err.is::<rustls::Error>() {
+            return true;
+        }
+        if let Some(io) = err.downcast_ref::<std::io::Error>()
+            && io
+                .get_ref()
+                .is_some_and(|inner| inner.is::<rustls::Error>())
+        {
+            return true;
+        }
+        cur = err.source();
+    }
+    false
 }
 
 /// Append a token to the `anthropic-beta` header, preserving existing tokens
@@ -71,20 +106,31 @@ pub(super) struct SelectedUpstream {
 }
 
 /// Resolve a per-request upstream override from the `x-headroom-base-url`
-/// request header. Returns `None` when the header is absent, empty, or
-/// whitespace-only (after trimming), or when the value does not parse as a
-/// URL — in all those cases the caller falls back to the default upstream.
-/// The value is trimmed and a single trailing `/` is stripped, matching the
-/// Python proxy's `.strip().rstrip("/")` contract.
+/// request header. Returns `Ok(None)` when the header is absent, empty, or
+/// whitespace-only (after trimming); the caller then uses the default
+/// upstream. The value is trimmed and a single trailing `/` is stripped,
+/// matching the Python proxy's `.strip().rstrip("/")` contract.
+///
+/// A present value that does not parse, or that the upstream guard refuses
+/// (private, loopback, link-local, metadata, off-allowlist), is
+/// [`ProxyError::UnsafeUpstreamOverride`] (400). Falling back to the default
+/// upstream would send the prompt and the auth the client meant for its own
+/// gateway to a host it did not choose (upstream `491afe98` + `5023c84e`;
+/// Python's generic routes in `proxy_routes.py` and our Gemini handler
+/// refuse a malformed value the same way).
 pub(super) async fn header_upstream_override(
     headers: &HeaderMap,
-) -> Option<crate::upstream_guard::ResolvedCallerUpstream> {
-    let raw = headers
-        .get(crate::headers::UPSTREAM_OVERRIDE_HEADER)
-        .and_then(|v| v.to_str().ok())?;
+) -> Result<Option<crate::upstream_guard::ResolvedCallerUpstream>, ProxyError> {
+    let Some(raw) = headers.get(crate::headers::UPSTREAM_OVERRIDE_HEADER) else {
+        return Ok(None);
+    };
+    // Not visible ASCII, so no URL; still a value the client sent.
+    let Ok(raw) = raw.to_str() else {
+        return Err(ProxyError::UnsafeUpstreamOverride);
+    };
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        return None;
+        return Ok(None);
     }
     match url::Url::parse(trimmed) {
         Ok(url) => {
@@ -95,19 +141,20 @@ pub(super) async fn header_upstream_override(
                     event = "upstream_override_rejected",
                     header = crate::headers::UPSTREAM_OVERRIDE_HEADER,
                     value = %loggable_url(&url),
-                    "ignoring unsafe x-headroom-base-url; using default upstream"
+                    "rejecting unsafe x-headroom-base-url"
                 );
+                return Err(ProxyError::UnsafeUpstreamOverride);
             }
-            resolved
+            Ok(resolved)
         }
         Err(e) => {
             tracing::warn!(
                 event = "upstream_override_parse_failed",
                 header = crate::headers::UPSTREAM_OVERRIDE_HEADER,
                 error = %e,
-                "ignoring malformed x-headroom-base-url; using default upstream"
+                "rejecting malformed x-headroom-base-url"
             );
-            None
+            Err(ProxyError::UnsafeUpstreamOverride)
         }
     }
 }
@@ -117,7 +164,7 @@ pub(super) async fn header_upstream_override(
 /// Scheme, host and port of a caller-supplied URL, for logs. Userinfo, path,
 /// query and fragment can all carry a credential, so none of them is logged
 /// (upstream `911c75ff`).
-fn loggable_url(url: &url::Url) -> String {
+pub(crate) fn loggable_url(url: &url::Url) -> String {
     let host = url.host_str().unwrap_or("<host>");
     match url.port() {
         Some(port) => format!("{}://{host}:{port}", url.scheme()),
@@ -470,4 +517,80 @@ pub(super) fn rejected_item_summary(
         }
     }
     format!("{}[{}]={}", items_field, idx.unwrap_or(0), shorten(item))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A real post-handshake TLS failure: the server reads the whole POST,
+    /// then writes an application-data record that cannot decrypt. That is
+    /// the case `854a6965` must not retry: upstream had the full request.
+    async fn tls_error_after_request_written() -> reqwest::Error {
+        crate::tls::install_process_crypto_provider();
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = ck.cert.der().clone();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !seen.ends_with(b"END-OF-BODY") {
+                let n = tls.read(&mut buf).await.unwrap();
+                assert!(n > 0, "client closed before the body arrived");
+                seen.extend_from_slice(&buf[..n]);
+            }
+            // A TLS 1.3 application-data record of garbage, on the raw socket.
+            let mut record = vec![0x17, 0x03, 0x03, 0x00, 0x20];
+            record.extend_from_slice(&[0xAB; 32]);
+            tls.get_mut().0.write_all(&record).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        });
+
+        let client = crate::ssl_context::client_builder()
+            .tls_certs_only([reqwest::Certificate::from_der(cert_der.as_ref()).unwrap()])
+            .build()
+            .unwrap();
+        client
+            .post(format!("https://localhost:{port}/v1/messages"))
+            .body("{\"x\":1}END-OF-BODY")
+            .send()
+            .await
+            .expect_err("a corrupt record must fail the request")
+    }
+
+    #[tokio::test]
+    async fn tls_error_after_the_request_was_written_is_not_retried() {
+        let e = tls_error_after_request_written().await;
+        assert!(
+            !e.is_connect() && e.is_request(),
+            "expected a post-handshake request error, got {e:?}"
+        );
+        assert!(super::is_tls_record_error(&e), "no rustls error in {e:?}");
+        assert!(!super::is_retryable_transport_error(&e));
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_still_retried() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let e = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(super::is_retryable_transport_error(&e));
+    }
 }
