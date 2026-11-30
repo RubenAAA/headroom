@@ -105,6 +105,11 @@ pub struct SseFramer {
     /// providers append a final empty `\n\n`), but the state machine
     /// can use this to gate "no more useful events expected".
     done_seen: bool,
+    /// Set once the first block has left the buffer, by either drain
+    /// method. Until then a leading UTF-8 BOM may sit at the head of
+    /// `buf`; [`SseFramer::next_event`] skips it, as an SSE parser must
+    /// (otherwise it hides the first `data:` field). Raw blocks keep it.
+    past_first_block: bool,
 }
 
 impl SseFramer {
@@ -171,6 +176,7 @@ impl SseFramer {
                      bytes (telemetry-only consumer — client stream unaffected)"
             );
             self.buf.clear();
+            self.past_first_block = true;
             return;
         }
         self.buf.extend_from_slice(chunk);
@@ -199,8 +205,11 @@ impl SseFramer {
             // terminator (1 or 2 bytes — see find_double_newline).
             // BytesMut::split_to is O(1): it advances the head
             // pointer without copying, so we keep zero-copy framing.
-            let block = self.buf.split_to(block_end).freeze();
+            let mut block = self.buf.split_to(block_end).freeze();
             let _term = self.buf.split_to(term_len);
+            if !std::mem::replace(&mut self.past_first_block, true) && block.starts_with(UTF8_BOM) {
+                block = block.slice(UTF8_BOM.len()..);
+            }
 
             match parse_event_block(block) {
                 Ok(Some(event)) => {
@@ -239,6 +248,7 @@ impl SseFramer {
     /// returns the block untouched and leaves parsing to the caller.
     pub fn next_raw_block(&mut self) -> Option<Bytes> {
         let (block_end, term_len) = find_double_newline(&self.buf)?;
+        self.past_first_block = true;
         // `split_to` is O(1) on BytesMut; freezing hands out a refcounted
         // view rather than copying the event.
         Some(self.buf.split_to(block_end + term_len).freeze())
@@ -258,6 +268,9 @@ pub enum FramingError {
     #[error("event field is not valid UTF-8: {0}")]
     EventNameNotUtf8(std::str::Utf8Error),
 }
+
+/// The UTF-8 byte-order mark a stream may open with.
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
 /// Find the byte offset of the first `\n\n` (or `\r\n\r\n`) terminator
 /// in `buf`. Returns `(offset, terminator_len)` so the caller can
@@ -463,5 +476,35 @@ mod tests {
         f.push(b"data: ok\n\n");
         let ev = f.next_event().unwrap().unwrap();
         assert_eq!(ev.data.as_ref(), b"ok");
+    }
+
+    #[test]
+    fn leading_bom_is_skipped_when_parsing() {
+        // The BOM arrives split across chunks; the first event must
+        // still surface with its `event:` and `data:` fields.
+        let mut f = SseFramer::new();
+        f.push(b"\xEF\xBB");
+        f.push(b"\xBFevent: message_start\ndata: {\"a\":1}\n\ndata: two\n\n");
+        let ev = f.next_event().unwrap().unwrap();
+        assert_eq!(ev.event_name.as_deref(), Some("message_start"));
+        assert_eq!(ev.data.as_ref(), b"{\"a\":1}");
+        assert_eq!(f.next_event().unwrap().unwrap().data.as_ref(), b"two");
+    }
+
+    #[test]
+    fn bom_is_skipped_only_at_stream_start() {
+        let mut f = SseFramer::new();
+        f.push(b"data: one\n\n\xEF\xBB\xBFdata: two\n\n");
+        assert_eq!(f.next_event().unwrap().unwrap().data.as_ref(), b"one");
+        // Mid-stream, the BOM is just bytes in a field name: no event.
+        assert!(f.next_event().is_none());
+    }
+
+    #[test]
+    fn raw_blocks_keep_the_leading_bom() {
+        let wire: &[u8] = b"\xEF\xBB\xBFdata: one\n\n";
+        let mut f = SseFramer::new();
+        f.push(wire);
+        assert_eq!(f.next_raw_block().unwrap().as_ref(), wire);
     }
 }
