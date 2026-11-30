@@ -313,27 +313,12 @@ impl ToolResultInterceptor for AstGrepReadOutline {
 
 // ─── Subprocess runner ──────────────────────────────────────────────────
 
-/// Resolve the `ast-grep` binary on PATH.
+/// Resolve the `ast-grep` binary on PATH, as an absolute path. `which` and a
+/// bare `Command::new("ast-grep")` both honour relative PATH entries, so a
+/// file named `ast-grep` in the cwd (the user's project) could run instead
+/// (upstream `7a0f15f5`).
 fn find_ast_grep_binary() -> Option<std::path::PathBuf> {
-    // Try `which ast-grep` equivalent: check common locations
-    if let Ok(output) = std::process::Command::new("which").arg("ast-grep").output()
-        && output.status.success()
-    {
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !path.is_empty() {
-            return Some(std::path::PathBuf::from(path));
-        }
-    }
-    // Fallback: try running ast-grep directly (it might be on PATH)
-    if std::process::Command::new("ast-grep")
-        .arg("--version")
-        .output()
-        .is_ok()
-    {
-        // It's on PATH, return the name for Command::new
-        return Some(std::path::PathBuf::from("ast-grep"));
-    }
-    None
+    crate::path_lookup::which_outside_cwd(&["ast-grep"])
 }
 
 /// Run ast-grep against `source` for the given language, returning parsed

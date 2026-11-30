@@ -205,28 +205,17 @@ fn cache_dir() -> PathBuf {
         .join("bin")
 }
 
+/// Skips relative `PATH` entries and the cwd: a same-named file in the
+/// project being worked on must not stand in for the pinned tool (upstream
+/// `7a0f15f5`).
 fn path_lookup(name: &str, entry: Option<&ToolEntry>) -> Option<PathBuf> {
-    let mut candidates = vec![name.to_string()];
-    if let Some(binary) = entry.and_then(|e| e.binary.as_ref())
+    let mut candidates = vec![name];
+    if let Some(binary) = entry.and_then(|e| e.binary.as_deref())
         && binary != name
     {
-        candidates.push(binary.clone());
+        candidates.push(binary);
     }
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        for candidate in &candidates {
-            let exe = if cfg!(target_os = "windows") && !candidate.ends_with(".exe") {
-                format!("{candidate}.exe")
-            } else {
-                candidate.clone()
-            };
-            let full = dir.join(exe);
-            if full.is_file() {
-                return Some(full);
-            }
-        }
-    }
-    None
+    headroom_proxy::path_lookup::which_outside_cwd(&candidates)
 }
 
 fn is_pypi_tool(entry: &ToolEntry) -> bool {
