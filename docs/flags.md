@@ -318,12 +318,13 @@ Options:
           [possible values: true, false]
 
       --enable-bedrock-native <ENABLE_BEDROCK_NATIVE>
-          Phase D PR-D1: enable the native Bedrock InvokeModel route. When `true` (default), `POST /model/{model_id}/invoke` is handled by the Rust `bedrock::invoke` handler — Anthropic-shape bodies run through the live-zone compression path and the proxy re-signs the request with SigV4 before forwarding to the configured Bedrock endpoint. When `false`, the routes are not mounted and requests fall through to the catch-all (which forwards to `--upstream` byte-equal but does NOT re-sign — operators MUST run an unsigned upstream that happens to know what to do, otherwise this fails closed).
+          Phase D PR-D1: enable the native Bedrock InvokeModel route. When `true`, `POST /model/{model_id}/invoke` is handled by the Rust `bedrock::invoke` handler — Anthropic-shape bodies run through the live-zone compression path and the proxy re-signs the request with SigV4 before forwarding to the configured Bedrock endpoint. When `false`, the routes are not mounted and requests fall through to the catch-all (which forwards to `--upstream` byte-equal but does NOT re-sign — operators MUST run an unsigned upstream that happens to know what to do, otherwise this fails closed).
           
-          Source priority: CLI flag → `HEADROOM_PROXY_ENABLE_BEDROCK_NATIVE` env var → default (`true`).
+          Default off: the route signs every request it receives with this host's AWS credentials and does not authenticate the caller, so only enable it where every caller that can reach `--listen` may use those credentials. `--features native_bedrock` also enables it; `false` here (or `--disable-features native_bedrock`) forces it off.
+          
+          Source priority: CLI flag → `HEADROOM_PROXY_ENABLE_BEDROCK_NATIVE` env var → rollout (`native_bedrock`, not on by default).
           
           [env: HEADROOM_PROXY_ENABLE_BEDROCK_NATIVE=]
-          [default: true]
           [possible values: true, false]
 
       --enable-kompress <ENABLE_KOMPRESS>
@@ -745,6 +746,24 @@ Options:
           
           [env: HEADROOM_PROXY_VERTEX_ADC_SCOPE=]
           [default: https://www.googleapis.com/auth/cloud-platform]
+
+      --enable-vertex-native <ENABLE_VERTEX_NATIVE>
+          Mount the native Vertex `:rawPredict` / `:streamRawPredict` route. That route replaces the caller's `Authorization` with a bearer from this host's Google ADC and does not authenticate the caller, so only enable it where every caller that can reach `--listen` may use that identity. Default `false`: Vertex paths fall through to the catch-all with the caller's own headers.
+          
+          Source priority: CLI flag → `HEADROOM_PROXY_ENABLE_VERTEX_NATIVE` env var → default (`false`).
+          
+          [env: HEADROOM_PROXY_ENABLE_VERTEX_NATIVE=]
+          [default: false]
+          [possible values: true, false]
+
+      --vertex-allow-non-google-upstream <VERTEX_ALLOW_NON_GOOGLE_UPSTREAM>
+          Let the native Vertex route attach the ADC bearer when `--upstream` is not an `https://*.googleapis.com` host (a local emulator or a gateway that forwards to Vertex). Default `false`: the route refuses such requests and no token is fetched.
+          
+          Source priority: CLI flag → `HEADROOM_PROXY_VERTEX_ALLOW_NON_GOOGLE_UPSTREAM` env var → default (`false`).
+          
+          [env: HEADROOM_PROXY_VERTEX_ALLOW_NON_GOOGLE_UPSTREAM=]
+          [default: false]
+          [possible values: true, false]
 
       --local-model <LOCAL_MODEL>
           Route requests for a local model through a local upstream with Anthropic↔OpenAI format translation. When set, any `/v1/messages` request whose `model` field matches this value is translated to OpenAI Chat Completions format and forwarded to `--local-upstream`. All other requests pass through transparently.
@@ -1191,7 +1210,7 @@ Options:
       --proxy-token <PROXY_TOKEN>
           Proxy auth token for inbound requests
           
-          [env: HEADROOM_PROXY_TOKEN=]
+          [env: HEADROOM_PROXY_TOKEN]
 
       --offline <OFFLINE>
           Offline mode: disable all outbound network egress

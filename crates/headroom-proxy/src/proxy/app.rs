@@ -12,24 +12,24 @@ use super::*;
 /// forwarder. WebSocket upgrades are handled inside the catch-all handler
 /// when an `Upgrade: websocket` header is present.
 /// PR-D1: native AWS Bedrock InvokeModel routes. Mounts only when
-/// `enable_bedrock_native` is on (default). Merged as a sub-router with
+/// `enable_bedrock_native` is on (off by default). Merged as a sub-router with
 /// ONLY the Bedrock routes carrying the auth-mode layer, so it fires
 /// before the handler runs and is scoped to these routes alone.
 /// Extracted from `build_app` without behavior change.
 pub(super) fn mount_bedrock_routes(router: Router<AppState>, state: &AppState) -> Router<AppState> {
     // PR-D1: native AWS Bedrock InvokeModel route. Mounts only when
-    // `enable_bedrock_native` is on (default). The handler runs the
+    // `enable_bedrock_native` is on (off by default). The handler runs the
     // live-zone compressor over Anthropic-shape bodies, signs with
     // SigV4, and forwards to the configured Bedrock endpoint. The
     // `/converse` route mounts the same handler — the wire shape is
     // identical for `anthropic.claude-*` model IDs (Bedrock just
     // accepts both legacy `invoke` and modern `converse` paths).
     if !state.config.enable_bedrock_native {
-        tracing::warn!(
+        tracing::info!(
             event = "bedrock_native_disabled",
-            "Bedrock native InvokeModel route disabled by \
-             --enable-bedrock-native=false; Bedrock requests will fall \
-             through to the catch-all (no SigV4 re-signing — fails closed)"
+            "Bedrock native InvokeModel route not mounted \
+             (--enable-bedrock-native=false, the default); Bedrock requests \
+             fall through to the catch-all (no SigV4 re-signing)"
         );
         return router;
     }
@@ -400,10 +400,7 @@ pub fn build_app(state: AppState) -> Router {
             "/models-status",
             get(crate::handlers::model_catalog::handle_models_status),
         )
-        .route(
-            "/stats",
-            get(crate::handlers::stats::handle_stats),
-        )
+        .route("/stats", get(crate::handlers::stats::handle_stats))
         // Polled by the statusline on every prompt, so it stays separate from
         // the heavier /stats payload.
         .route(
@@ -471,7 +468,12 @@ pub fn build_app(state: AppState) -> Router {
             // Codex WS aliases have no explicit route and reach `catch_all`
             // via the fallback.) A plain non-upgrade GET forwards as HTTP.
             post(crate::handlers::responses::handle_responses).get(catch_all),
-        )
+        );
+
+    // Mounted only with `--enable-vertex-native`: the handler replaces
+    // the caller's Authorization with this host's ADC bearer. When off,
+    // Vertex paths reach the catch-all with the caller's own headers.
+    let router = if state.config.enable_vertex_native {
         // PR-D4: native Vertex publisher path. The Vertex AI Anthropic
         // publisher endpoints look like
         // `POST /v1beta1/projects/{p}/locations/{l}/publishers/anthropic/models/{m}:rawPredict`
@@ -482,10 +484,13 @@ pub fn build_app(state: AppState) -> Router {
         // — matchit can't distinguish two patterns that overlap on the
         // literal parameter. The verb dispatch lives in
         // [`crate::vertex::handle_vertex_predict_dispatch`].
-        .route(
+        router.route(
             "/v1beta1/projects/{project}/locations/{location}/publishers/anthropic/models/{model_action}",
             post(crate::vertex::handle_vertex_predict_dispatch),
-        );
+        )
+    } else {
+        router
+    };
 
     // PR-D1: native AWS Bedrock InvokeModel routes.
     let router = mount_bedrock_routes(router, &state);

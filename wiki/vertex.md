@@ -104,7 +104,10 @@ Headroom also forwards Anthropic publisher calls on Vertex:
 
 The Python proxy preserves caller-supplied Google bearer auth. The native Rust
 proxy path additionally resolves GCP ADC and injects the bearer token for the
-Anthropic publisher route.
+Anthropic publisher route, but only with `--enable-vertex-native true`, and only
+when `--upstream` is `https://*.googleapis.com` (`--vertex-allow-non-google-upstream
+true` lifts that for an emulator or gateway). The token uses `--vertex-adc-scope`.
+Without the flag, these paths pass through with the caller's own headers.
 
 These native routes are a straight passthrough: they need **no** `--backend`
 flag and no extra beyond `[proxy]`.

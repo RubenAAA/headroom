@@ -888,7 +888,9 @@ HEADROOM_FLAGS=(
   #
   #   --bedrock-region us-east-1                 not on our path; we talk to
   #   --bedrock-validate-eventstream-crc true    api.anthropic.com. Spelling
-  #   --enable-bedrock-native true               these out would imply they
-  #   --vertex-region us-central1                matter here.
+  #   --enable-bedrock-native (unset: off)       these out would imply they
+  #   --enable-vertex-native false               matter here. Both native
+  #   --vertex-allow-non-google-upstream false   routes sign with this host's
+  #   --vertex-region us-central1                cloud credentials; leave off.
   #   --vertex-adc-scope https://www.googleapis.com/auth/cloud-platform
 )

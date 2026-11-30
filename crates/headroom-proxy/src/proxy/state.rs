@@ -767,8 +767,9 @@ impl AppState {
         // PR-D4: lazy ADC token source. Provider resolution is
         // deferred to first `bearer()` call so proxy startup stays
         // cheap when no Vertex route is exercised.
-        let vertex_token_source: Arc<dyn crate::vertex::TokenSource> =
-            Arc::new(crate::vertex::adc::GcpAdcTokenSource::new());
+        let vertex_token_source: Arc<dyn crate::vertex::TokenSource> = Arc::new(
+            crate::vertex::adc::GcpAdcTokenSource::with_scope(config.vertex_adc_scope.clone()),
+        );
 
         let stats = if config.stats {
             match config.stats_path.clone() {
