@@ -97,10 +97,12 @@ pub(crate) fn inject_memory_tool_definitions(
 /// parse per event. Both the five custom tools and the native
 /// `memory_20250818` tool count; anything unparseable counts as absent.
 pub(crate) fn request_carries_memory_tools(forwarded_body: &bytes::Bytes) -> bool {
-    let body: serde_json::Value = match serde_json::from_slice(forwarded_body) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
+    serde_json::from_slice(forwarded_body).is_ok_and(|body| body_carries_memory_tools(&body))
+}
+
+/// [`request_carries_memory_tools`] on an already-parsed body, for the routed
+/// path, which holds the request as a `Value` before and after its transforms.
+pub(crate) fn body_carries_memory_tools(body: &serde_json::Value) -> bool {
     body.get("tools")
         .and_then(|v| v.as_array())
         .is_some_and(|tools| {

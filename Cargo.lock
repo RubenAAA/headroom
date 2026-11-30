@@ -2307,6 +2307,7 @@ dependencies = [
  "futures",
  "futures-util",
  "gcp_auth",
+ "h2",
  "headroom-core",
  "headroom-simulators",
  "hex",

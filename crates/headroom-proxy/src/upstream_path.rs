@@ -89,20 +89,11 @@ pub(crate) fn ends_in_version_segment(path: &str) -> bool {
 /// `"http://x:1/api"` + `"/v1/foo"` → `"http://x:1/api/v1/foo"`. The result
 /// is guaranteed to start with the base path: the input is validated first
 /// and the output is checked afterwards.
-///
-/// The one change to the client's path: a base that already ends in an API
-/// version (`/api/paas/v4`, `/v1`) drops the client's leading `/v1`, so
-/// `/v1/chat/completions` reaches `/api/paas/v4/chat/completions` instead of
-/// a 404 at `/api/paas/v4/v1/chat/completions` (upstream `92165d26`).
 pub fn join_request_path(base: &Url, path: &str, query: Option<&str>) -> Result<Url, PathError> {
     validate_request_path(path)?;
 
     let mut joined = base.clone();
     let base_path = joined.path().trim_end_matches('/').to_string();
-    let path = match path.strip_prefix("/v1") {
-        Some(rest) if rest.starts_with('/') && ends_in_version_segment(&base_path) => rest,
-        _ => path,
-    };
     let combined = if path.is_empty() || path == "/" {
         if base_path.is_empty() {
             "/".to_string()
@@ -179,53 +170,35 @@ mod tests {
         Url::parse(s).expect("test base url")
     }
 
-    /// Upstream `92165d26`'s cases: a versioned base keeps its own version
-    /// and drops the client's `/v1`; anything else joins as before.
+    /// Upstream `92165d26`'s `/v[0-9]+$` test on a base path.
     #[test]
-    fn versioned_base_does_not_stack_v1() {
+    fn version_segment_is_v_then_digits() {
+        for p in ["/api/paas/v4", "/api/paas/v4/", "/v12", "/v1"] {
+            assert!(ends_in_version_segment(p), "{p}");
+        }
+        for p in ["", "/", "/api", "/api/v4beta", "/api/version4", "/api/v"] {
+            assert!(!ends_in_version_segment(p), "{p}");
+        }
+    }
+
+    /// Passthrough joins (main `--upstream`, `x-headroom-base-url`, Foundry,
+    /// Vertex rawPredict, the sidecar fallback) keep the client's path as
+    /// sent, even on a versioned base. Only the routed OpenAI-compatible
+    /// branch (`routed::quirks::v1_endpoint`) drops `/v1`, as upstream
+    /// `92165d26` does.
+    #[test]
+    fn passthrough_join_keeps_the_clients_v1_on_a_versioned_base() {
         let cases = [
             (
                 "https://h/api/paas/v4",
                 "/v1/chat/completions",
-                "/api/paas/v4/chat/completions",
+                "/api/paas/v4/v1/chat/completions",
             ),
-            (
-                "https://h/api/paas/v4/",
-                "/v1/chat/completions",
-                "/api/paas/v4/chat/completions",
-            ),
-            ("https://h/v12", "/v1/models", "/v12/models"),
-            ("https://h/v1", "/v1/messages", "/v1/messages"),
-            (
-                "https://h/api/paas/v4",
-                "/chat/completions",
-                "/api/paas/v4/chat/completions",
-            ),
-            (
-                "https://h/api/paas/v4",
-                "/v1beta/models",
-                "/api/paas/v4/v1beta/models",
-            ),
-            ("https://h/api/paas/v4", "/v1", "/api/paas/v4/v1"),
+            ("https://h/v1", "/v1/messages", "/v1/v1/messages"),
             (
                 "https://h/api",
                 "/v1/chat/completions",
                 "/api/v1/chat/completions",
-            ),
-            (
-                "https://h/api/v4beta",
-                "/v1/chat/completions",
-                "/api/v4beta/v1/chat/completions",
-            ),
-            (
-                "https://h/api/version4",
-                "/v1/chat/completions",
-                "/api/version4/v1/chat/completions",
-            ),
-            (
-                "https://h/api/v",
-                "/v1/chat/completions",
-                "/api/v/v1/chat/completions",
             ),
             ("https://h", "/v1/chat/completions", "/v1/chat/completions"),
         ];

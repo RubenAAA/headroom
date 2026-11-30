@@ -312,7 +312,14 @@ impl Inner {
         use std::io::Write;
         let json = serde_json::to_string_pretty(data).unwrap_or_default();
         let target = if self.path.is_symlink() {
-            std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone())
+            // A dangling link cannot be canonicalized; follow it one hop,
+            // relative to the link's directory, so the link is not replaced.
+            std::fs::canonicalize(&self.path)
+                .or_else(|_| {
+                    std::fs::read_link(&self.path)
+                        .map(|dest| self.path.parent().unwrap_or(Path::new(".")).join(dest))
+                })
+                .unwrap_or_else(|_| self.path.clone())
         } else {
             self.path.clone()
         };
@@ -439,6 +446,26 @@ mod tests {
             .filter(|e| e.file_name() != "settings.json")
             .collect();
         assert!(leftovers.is_empty(), "temp file left behind: {leftovers:?}");
+    }
+
+    /// A dangling symlink cannot be canonicalized; the write still goes to
+    /// the link's target (relative to the link's directory), not over the link.
+    #[cfg(unix)]
+    #[test]
+    fn test_write_through_a_dangling_symlink_keeps_the_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("dotfiles")).unwrap();
+        let link = tmp.path().join("settings.json");
+        std::os::unix::fs::symlink("dotfiles/settings.json", &link).unwrap();
+        assert!(!link.exists(), "the link must dangle");
+
+        let (r, _du) = make_inner(tmp.path(), false);
+        r.atomic_write(&json!({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:8787"}}));
+
+        assert!(link.is_symlink(), "settings.json must stay a symlink");
+        let real = tmp.path().join("dotfiles").join("settings.json");
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
+        assert_eq!(stored["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8787");
     }
 
     #[test]

@@ -200,6 +200,9 @@ zstd = "0.14"
 
 [dev-dependencies]
 filetime = "0.2"
+# HTTP/2 TLS upstream for the no-retry-after-TLS-error test; already in the
+# tree via reqwest's http2 feature.
+h2 = "0.4"
 headroom-simulators = { path = "../headroom-simulators" }
 hyper = { workspace = true, features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }

@@ -41,10 +41,14 @@ pub(crate) fn is_retryable_transport_error(e: &reqwest::Error) -> bool {
     (e.is_request() || e.is_body()) && !is_tls_record_error(e)
 }
 
-/// Whether a rustls error sits in `e`'s source chain. tokio-rustls hands
-/// rustls failures to hyper as `io::Error(InvalidData, rustls::Error)`, and
+/// Whether `e`'s source chain holds a TLS failure. tokio-rustls hands rustls
+/// failures to hyper as `io::Error(InvalidData, rustls::Error)`, and
 /// `io::Error::source` skips its payload, so each `io::Error` is opened with
-/// `get_ref`.
+/// `get_ref`. On HTTP/2, h2 rebuilds that error as
+/// `io::Error::new(kind, String)`, dropping the rustls type, so an
+/// `InvalidData` kind counts too. Stale-pool failures (hyper's
+/// `IncompleteMessage`/`ChannelClosed`, `BrokenPipe`, `ConnectionReset`,
+/// `UnexpectedEof`) carry other kinds and stay retryable.
 fn is_tls_record_error(e: &reqwest::Error) -> bool {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
     while let Some(err) = cur {
@@ -52,9 +56,10 @@ fn is_tls_record_error(e: &reqwest::Error) -> bool {
             return true;
         }
         if let Some(io) = err.downcast_ref::<std::io::Error>()
-            && io
-                .get_ref()
-                .is_some_and(|inner| inner.is::<rustls::Error>())
+            && (io.kind() == std::io::ErrorKind::InvalidData
+                || io
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<rustls::Error>()))
         {
             return true;
         }
@@ -579,6 +584,101 @@ mod tests {
         );
         assert!(super::is_tls_record_error(&e), "no rustls error in {e:?}");
         assert!(!super::is_retryable_transport_error(&e));
+    }
+
+    /// The same failure over HTTP/2, which production upstreams negotiate.
+    /// h2 rebuilds the io error as `io::Error::new(kind, String)`, so the
+    /// `rustls::Error` is gone from the chain; only the `InvalidData` kind
+    /// survives.
+    async fn h2_tls_error_after_request_written() -> reqwest::Error {
+        crate::tls::install_process_crypto_provider();
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = ck.cert.der().clone();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+        let mut config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key)
+            .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            // A second handle on the same socket, for the raw garbage write
+            // while h2 owns the TLS stream.
+            let std_tcp = tcp.into_std().unwrap();
+            let raw = tokio::net::TcpStream::from_std(std_tcp.try_clone().unwrap()).unwrap();
+            let tcp = tokio::net::TcpStream::from_std(std_tcp).unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+            let mut conn = h2::server::handshake(tls).await.unwrap();
+            let (req, respond) = conn.accept().await.unwrap().unwrap();
+            tokio::spawn(async move { while conn.accept().await.is_some() {} });
+            let mut body = req.into_body();
+            let mut seen = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                let _ = body.flow_control().release_capacity(chunk.len());
+                seen.extend_from_slice(&chunk);
+            }
+            assert!(seen.ends_with(b"END-OF-BODY"), "body cut short");
+            let mut record = vec![0x17, 0x03, 0x03, 0x00, 0x20];
+            record.extend_from_slice(&[0xAB; 32]);
+            let mut raw = raw;
+            raw.write_all(&record).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            drop(respond);
+        });
+
+        let client = crate::ssl_context::client_builder()
+            .tls_certs_only([reqwest::Certificate::from_der(cert_der.as_ref()).unwrap()])
+            .build()
+            .unwrap();
+        let resp = client
+            .post(format!("https://localhost:{port}/v1/messages"))
+            .body("{\"x\":1}END-OF-BODY")
+            .send()
+            .await;
+        resp.expect_err("a corrupt record must fail the request")
+    }
+
+    #[tokio::test]
+    async fn h2_tls_error_after_the_request_was_written_is_not_retried() {
+        let e = h2_tls_error_after_request_written().await;
+        assert!(
+            !e.is_connect() && e.is_request(),
+            "expected a post-handshake request error, got {e:?}"
+        );
+        assert!(super::is_tls_record_error(&e), "no TLS error in {e:?}");
+        assert!(!super::is_retryable_transport_error(&e));
+    }
+
+    /// A pooled connection the server closed after reading the request:
+    /// hyper's `IncompleteMessage`, the stale-pool case retries exist for.
+    #[tokio::test]
+    async fn a_connection_closed_before_the_response_is_still_retried() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !seen.ends_with(b"END-OF-BODY") {
+                let n = tcp.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                seen.extend_from_slice(&buf[..n]);
+            }
+        });
+        let e = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/"))
+            .body("END-OF-BODY")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(e.is_request(), "expected a request error, got {e:?}");
+        assert!(!super::is_tls_record_error(&e), "{e:?}");
+        assert!(super::is_retryable_transport_error(&e));
     }
 
     #[tokio::test]

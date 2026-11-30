@@ -1328,9 +1328,10 @@ impl MemoryHandler {
             }
         };
 
-        if !owns_memory(backend.as_ref(), memory_id, &effective_user_id).await {
+        let Some(owner) = visible_owner(backend.as_ref(), memory_id, &effective_user_id).await
+        else {
             return not_found(memory_id);
-        }
+        };
 
         let update_reason = reason.unwrap_or("no reason");
         match backend
@@ -1348,20 +1349,13 @@ impl MemoryHandler {
             Err(_e) => {
                 // Fallback: delete old, save new. Ownership was checked above;
                 // nothing deleted means the id went away, so save no stray copy.
+                // The copy keeps the original's partition: a project session
+                // replacing a shared memory must not move it into the project.
                 if !backend.delete_memory(memory_id).await.unwrap_or(false) {
                     return not_found(memory_id);
                 }
                 match backend
-                    .save_memory(
-                        new_content,
-                        &effective_user_id,
-                        0.5,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
+                    .save_memory(new_content, &owner, 0.5, None, None, None, None, None)
                     .await
                 {
                     Ok(memory) => serde_json::json!({
@@ -1400,7 +1394,10 @@ impl MemoryHandler {
             }
         };
 
-        if !owns_memory(backend.as_ref(), memory_id, &effective_user_id).await {
+        if visible_owner(backend.as_ref(), memory_id, &effective_user_id)
+            .await
+            .is_none()
+        {
             return not_found(memory_id);
         }
         let deleted = backend.delete_memory(memory_id).await.unwrap_or(false);
@@ -1677,16 +1674,22 @@ impl MemoryHandler {
 
 // ─── Free functions ──────────────────────────────────────────────────────
 
-/// Whether `memory_id` exists and `user_id` may change it (upstream
-/// `48df6df4`). `memory_update` and `memory_delete` take an id from the
-/// model, and the store is shared by every user: without this, an id that
-/// belongs to someone else is overwritten or deleted. A failed lookup counts
-/// as not owned.
-async fn owns_memory(backend: &dyn MemoryBackend, memory_id: &str, user_id: &str) -> bool {
-    matches!(
-        backend.get_memory(memory_id).await,
-        Ok(Some(memory)) if super::router::visible_to(&memory.user_id, user_id)
-    )
+/// The owner's partition of `memory_id` when it exists and `user_id` may
+/// change it (upstream `48df6df4`). `memory_update` and `memory_delete` take
+/// an id from the model, and the store is shared by every user: without this,
+/// an id that belongs to someone else is overwritten or deleted. A failed
+/// lookup counts as not owned.
+async fn visible_owner(
+    backend: &dyn MemoryBackend,
+    memory_id: &str,
+    user_id: &str,
+) -> Option<String> {
+    match backend.get_memory(memory_id).await {
+        Ok(Some(memory)) if super::router::visible_to(&memory.user_id, user_id) => {
+            Some(memory.user_id)
+        }
+        _ => None,
+    }
 }
 
 /// The answer for an id the caller cannot see: the same whether it is missing

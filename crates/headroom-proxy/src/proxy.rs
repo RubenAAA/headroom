@@ -31,6 +31,7 @@ pub use self::{
     reasoning::*, replay::*, request_transforms::*, sse::*, state::*, tool_pairing::*, upstream::*,
 };
 
+pub(crate) use forward::body_carries_memory_tools;
 pub(crate) use memory_continuation::{
     MemoryToolContext, handle_memory_response, memory_tool_context,
 };

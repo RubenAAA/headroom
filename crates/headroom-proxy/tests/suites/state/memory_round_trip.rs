@@ -7,8 +7,10 @@
 
 use std::sync::Arc;
 
+use headroom_proxy::memory::backend::{MemoryBackend, MemorySearchResult};
 use headroom_proxy::memory::ctx_backend::CtxMemoryBackend;
 use headroom_proxy::memory::handler::{MemoryConfig, MemoryHandler, MemoryMode};
+use headroom_proxy::memory::models::Memory;
 use headroom_proxy::memory::tool_adapter::Provider;
 use serde_json::json;
 
@@ -692,4 +694,147 @@ async fn a_user_can_still_update_and_delete_their_own_memory() {
     )
     .await;
     assert_eq!(payload(&deleted)["status"], "deleted", "{deleted}");
+}
+
+/// A project session of one user cannot see a sibling project's memory, so it
+/// can neither update nor delete it: only its own partition and the shared
+/// one are visible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sibling_projects_memory_cannot_be_updated_or_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let handler = handler(dir.path());
+    let saved = call_as(
+        &handler,
+        "u1::b-0000000000000000",
+        "memory_save",
+        json!({"content": "project b pins the parser crate to the 0.4 series"}),
+    )
+    .await;
+    let id = payload(&saved)["memory_id"].as_str().unwrap().to_string();
+
+    let sibling = "u1::a-0000000000000000";
+    let updated = call_as(
+        &handler,
+        sibling,
+        "memory_update",
+        json!({"memory_id": id, "new_content": "project a was here"}),
+    )
+    .await;
+    assert_eq!(payload(&updated)["status"], "not_found", "{updated}");
+    let deleted = call_as(&handler, sibling, "memory_delete", json!({"memory_id": id})).await;
+    assert_eq!(payload(&deleted)["status"], "not_found", "{deleted}");
+
+    let listed = call_as(&handler, "u1::b-0000000000000000", "memory_list", json!({})).await;
+    assert!(
+        listed.contains(&id) && listed.contains("0.4 series"),
+        "project b's memory must be untouched: {listed}"
+    );
+}
+
+/// A store whose `update_memory` always fails, so `memory_update` takes its
+/// delete-and-save fallback.
+struct FailingUpdate(Arc<CtxMemoryBackend>);
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+#[async_trait::async_trait]
+impl MemoryBackend for FailingUpdate {
+    async fn save_memory(
+        &self,
+        content: &str,
+        user_id: &str,
+        importance: f64,
+        facts: Option<&[String]>,
+        entities: Option<&[String]>,
+        extracted_entities: Option<&[serde_json::Value]>,
+        relationships: Option<&[serde_json::Value]>,
+        extracted_relationships: Option<&[serde_json::Value]>,
+    ) -> Result<Memory, BoxError> {
+        self.0
+            .save_memory(
+                content,
+                user_id,
+                importance,
+                facts,
+                entities,
+                extracted_entities,
+                relationships,
+                extracted_relationships,
+            )
+            .await
+    }
+    async fn search_memories(
+        &self,
+        query: &str,
+        user_id: &str,
+        top_k: usize,
+        include_related: bool,
+    ) -> Result<Vec<MemorySearchResult>, BoxError> {
+        self.0
+            .search_memories(query, user_id, top_k, include_related)
+            .await
+    }
+    async fn update_memory(
+        &self,
+        _memory_id: &str,
+        _new_content: &str,
+        _user_id: &str,
+        _reason: Option<&str>,
+    ) -> Result<Memory, BoxError> {
+        Err("update unsupported".into())
+    }
+    async fn delete_memory(&self, memory_id: &str) -> Result<bool, BoxError> {
+        self.0.delete_memory(memory_id).await
+    }
+    async fn get_memory(&self, memory_id: &str) -> Result<Option<Memory>, BoxError> {
+        self.0.get_memory(memory_id).await
+    }
+    async fn clear_user(&self, user_id: &str) -> Result<usize, BoxError> {
+        self.0.clear_user(user_id).await
+    }
+    async fn close(&self) -> Result<(), BoxError> {
+        self.0.close().await
+    }
+}
+
+/// When the store cannot update in place, the replacement keeps the original
+/// memory's owner. A project session updating a shared memory must not move
+/// it into the project's partition, where every other project stops seeing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_fallback_keeps_the_memory_in_its_owners_partition() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(CtxMemoryBackend::open(dir.path()).expect("open the FTS store"));
+    let mut handler = handler(dir.path());
+    handler.set_backend(Arc::new(FailingUpdate(Arc::clone(&store))));
+    let shared = store
+        .save_memory(
+            "u1 prefers squash merges",
+            "u1",
+            0.5,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let updated = call_as(
+        &handler,
+        "u1::api-0000000000000000",
+        "memory_update",
+        json!({"memory_id": shared.id, "new_content": "u1 prefers rebase merges"}),
+    )
+    .await;
+    let updated = payload(&updated);
+    assert_eq!(updated["status"], "updated", "{updated}");
+    assert_eq!(updated["note"], "Replaced via delete+save", "{updated}");
+    let new_id = updated["memory_id"].as_str().unwrap();
+    let replacement = store.get_memory(new_id).await.unwrap().unwrap();
+    assert_eq!(replacement.content, "u1 prefers rebase merges");
+    assert_eq!(
+        replacement.user_id, "u1",
+        "the shared memory must stay shared"
+    );
 }

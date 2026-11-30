@@ -190,7 +190,18 @@ async fn stats_disabled_gated_routes_fall_through_to_upstream() {
 #[tokio::test]
 async fn stats_withholds_projects_and_codex_quota_from_untrusted_callers() {
     let upstream = MockServer::start().await;
-    let proxy = start_proxy_with(&upstream.uri(), |_| {}).await;
+    // A quota on record, so the gate (not an empty store) is what withholds it.
+    let proxy = start_proxy_with_state(
+        &upstream.uri(),
+        |_| {},
+        |state| {
+            state
+                .codex_rate_limits
+                .record_rate_limits("gpt-5.5", json!({"primary": {"used_percent": 42.0}}));
+            state
+        },
+    )
+    .await;
     let client = reqwest::Client::new();
     let get = |host: Option<&'static str>| {
         let mut req = client.get(format!("{}/stats", proxy.url()));
@@ -218,16 +229,20 @@ async fn stats_withholds_projects_and_codex_quota_from_untrusted_callers() {
                 .replace('\\', "\\\\")
         )
     );
-    let limits = client
-        .get(format!("{}/codex-limits", proxy.url()))
-        .header("host", "attacker.example")
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
-    assert_eq!(limits, serde_json::json!({"observed_at": null}));
+    let limits = |host: Option<&'static str>| {
+        let mut req = client.get(format!("{}/codex-limits", proxy.url()));
+        if let Some(h) = host {
+            req = req.header("host", h);
+        }
+        async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let local_limits = limits(None).await;
+    assert!(local_limits["observed_at"].is_u64(), "{local_limits}");
+    assert_eq!(local_limits["rate_limits"]["primary"]["used_percent"], 42.0);
+    assert_eq!(
+        limits(Some("attacker.example")).await,
+        serde_json::json!({"observed_at": null})
+    );
     // Aggregates stay public.
     assert!(remote["persistent_savings"].get("lifetime").is_some());
     assert!(remote.get("cost").is_some());

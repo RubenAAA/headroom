@@ -253,6 +253,11 @@ pub async fn handle_messages(
     let offload = state.config.ctx_offload_zen
         || classify_upstream(&upstream, is_chatgpt_auth) != UpstreamKind::OpenCodeZen
         || crate::routed::transforms::spark_offload_min_bytes(&state, &parsed).is_some();
+    // Read before `parsed` moves into the transforms: the proxy owns memory
+    // calls only when the transformed body carries memory tools the client's
+    // did not, the rule `forward::proxy_injected_memory_tools` applies on the
+    // Claude path (upstream `fda75de5`).
+    let client_declared_memory_tools = crate::proxy::body_carries_memory_tools(&parsed);
     let prepared = match prepare_turn(
         &state,
         parsed,
@@ -269,13 +274,8 @@ pub async fn handle_messages(
     };
     let parsed = prepared.parsed;
     let egress_lane_key = prepared.ctx_report.lane_key.clone();
-    // Read before the report moves on: the proxy runs only memory tools it
-    // injected on this turn (upstream `fda75de5`).
-    let memory_tools_injected = prepared
-        .ctx_report
-        .transforms_applied
-        .iter()
-        .any(|t| t == "memory_tools");
+    let memory_tools_injected =
+        !client_declared_memory_tools && crate::proxy::body_carries_memory_tools(&parsed);
 
     // A target selects the Responses shape; a `:chat:` route keeps Chat
     // Completions and gets its upstream model name set after translation.

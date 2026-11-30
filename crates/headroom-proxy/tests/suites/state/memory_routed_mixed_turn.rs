@@ -180,6 +180,14 @@ async fn upstream(
 }
 
 async fn run_turn(mixed: bool, with_text: bool) -> (String, Vec<String>) {
+    run_turn_with(mixed, with_text, |_| {}).await
+}
+
+async fn run_turn_with(
+    mixed: bool,
+    with_text: bool,
+    configure: impl FnOnce(&mut headroom_proxy::config::Config),
+) -> (String, Vec<String>) {
     let dir = TempDir::new().unwrap();
     let rounds = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -207,6 +215,7 @@ async fn run_turn(mixed: bool, with_text: bool) -> (String, Vec<String>) {
                 auth_env: Some("none".to_string()),
                 chat: false,
             }];
+            configure(config);
         },
         |state| state,
     )
@@ -305,5 +314,29 @@ async fn mixed_turn_answers_memory_in_place_without_continuing() {
     assert!(
         !client_saw.contains("memory_search"),
         "the proxy call must never reach the client: {client_saw}"
+    );
+}
+
+/// The proxy owns a memory call only when the body it forwarded carries memory
+/// tools the client's did not, the rule the Claude path applies
+/// (`proxy_injected_memory_tools`). Here injection runs and then tool pruning
+/// drops what it added, so the model was offered no proxy memory tools: its
+/// `memory_search` call must reach the client, with no continuation sent.
+#[tokio::test]
+async fn pruned_memory_tools_leave_the_call_to_the_client() {
+    let (client_saw, upstream_saw) = run_turn_with(false, false, |config| {
+        config.tool_prune_policy.keep_names = ["Read".to_string()].into();
+    })
+    .await;
+
+    assert!(
+        !upstream_saw[0].contains("memory_save"),
+        "pruning must have dropped the injected tools: {}",
+        upstream_saw[0]
+    );
+    assert_eq!(upstream_saw.len(), 1, "no continuation may be sent");
+    assert!(
+        client_saw.contains("\"name\":\"memory_search\""),
+        "the call must reach the client: {client_saw}"
     );
 }
