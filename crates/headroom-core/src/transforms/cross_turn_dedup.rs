@@ -508,7 +508,7 @@ pub fn dedup_messages_with_user_text(
                     if obj.get("type").and_then(Value::as_str) != Some("tool_result") {
                         continue;
                     }
-                    let protected = frozen || obj.contains_key("cache_control");
+                    let protected = frozen || crate::cache_control::carries_cache_control(block);
                     let (text, sub) = match obj.get("content") {
                         Some(Value::String(t)) => (t.as_str(), None),
                         // List content (MCP and most Anthropic tool results):
@@ -1039,6 +1039,40 @@ mod tests {
                 .unwrap()
                 .contains("same as msg ")
         );
+    }
+
+    /// A `cache_control` marker on the text sub-block of a list-content
+    /// tool_result protects the block the same as one on the block itself
+    /// (upstream #4898). Control: the same block unmarked folds. Frozen count
+    /// 0 is the `--cache-control-auto-frozen disabled` path, where this
+    /// per-block check is the only guard.
+    #[test]
+    fn dedup_messages_never_rewrites_nested_cache_control_tool_result() {
+        let span = code("", 12);
+        let tr = |tid: &str, text: String, marked: bool| {
+            let mut sub = serde_json::json!({"type": "text", "text": text});
+            if marked {
+                sub["cache_control"] = serde_json::json!({"type": "ephemeral"});
+            }
+            serde_json::json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": tid, "content": [sub]},
+            ]})
+        };
+        for marked in [false, true] {
+            let mut messages = vec![
+                tr("t1", format!("a\n{span}"), false),
+                tr("t2", format!("b\n{span}"), marked),
+            ];
+            let before = messages[1].clone();
+            dedup_messages(&mut messages, 0);
+            let later = messages[1]["content"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert_eq!(later.contains("same as msg "), !marked, "marked={marked}");
+            if marked {
+                assert_eq!(messages[1], before);
+            }
+        }
     }
 
     /// OpenAI-shaped `role: "tool"` messages carry their text as a plain string

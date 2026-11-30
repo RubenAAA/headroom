@@ -139,7 +139,9 @@ pub fn compute_frozen_count(parsed: &Value) -> usize {
 /// - String content: `messages[i].content` is a JSON string. No
 ///   block list, so no `cache_control` marker possible.
 /// - Block list: `messages[i].content` is an array. Each block is
-///   an object that MAY have a top-level `cache_control` field.
+///   an object that MAY have a top-level `cache_control` field, and a
+///   `tool_result` block MAY carry one on a sub-block of its list
+///   content (see [`block_markers`]).
 fn walk_messages(parsed: &Value, highest_message_index: &mut Option<usize>) {
     let Some(messages) = parsed.get("messages").and_then(Value::as_array) else {
         return;
@@ -161,7 +163,7 @@ fn walk_messages(parsed: &Value, highest_message_index: &mut Option<usize>) {
             continue;
         };
         for block in blocks {
-            if let Some(marker) = block.get("cache_control") {
+            for marker in block_markers(block) {
                 let ttl = extract_ttl(marker);
                 tracing::debug!(
                     field = "messages",
@@ -180,6 +182,27 @@ fn walk_messages(parsed: &Value, highest_message_index: &mut Option<usize>) {
     }
 
     ttl_walk.warn_if_violated("messages");
+}
+
+/// The `cache_control` markers a message content block carries: its own, plus
+/// any on a sub-block of a `tool_result`'s list content. The Messages API
+/// accepts the marker there too, and rewriting the `tool_result` would drop
+/// it just the same (upstream #4898).
+fn block_markers(block: &Value) -> impl Iterator<Item = &Value> {
+    let nested = (block.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .then(|| block.get("content").and_then(Value::as_array))
+        .flatten()
+        .into_iter()
+        .flatten()
+        .filter_map(|sub| sub.get("cache_control"));
+    block.get("cache_control").into_iter().chain(nested)
+}
+
+/// Whether a message content block holds a client `cache_control` breakpoint,
+/// on itself or nested in a `tool_result`'s list content. Such a block may
+/// already be cached under that key, so it must not be rewritten.
+pub(crate) fn carries_cache_control(block: &Value) -> bool {
+    block_markers(block).next().is_some()
 }
 
 /// Walk `parsed.system` for `cache_control` markers. Logs at
@@ -330,6 +353,36 @@ mod tests {
             ],
         });
         assert_eq!(compute_frozen_count(&body), 1);
+    }
+
+    #[test]
+    fn marker_nested_in_tool_result_content_is_frozen() {
+        // Upstream #4898: the Messages API accepts the marker on a sub-block
+        // of a tool_result's list content; it pins the prefix the same way.
+        let body = json!({
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Read", "input": {}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [
+                        {"type": "text", "text": "out", "cache_control": {"type": "ephemeral"}},
+                    ]},
+                ]},
+                {"role": "assistant", "content": "a"},
+            ],
+        });
+        assert_eq!(compute_frozen_count(&body), 3);
+        let block = &body["messages"][2]["content"][0];
+        assert!(carries_cache_control(block));
+        // Only a tool_result's content counts; an unmarked one does not.
+        assert!(!carries_cache_control(
+            &json!({"type": "tool_result", "content": [{"type": "text", "text": "x"}]})
+        ));
+        assert!(!carries_cache_control(
+            &json!({"type": "text", "content": [{"cache_control": {}}]})
+        ));
     }
 
     #[test]
