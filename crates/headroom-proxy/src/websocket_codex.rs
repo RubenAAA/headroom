@@ -696,6 +696,9 @@ impl OutcomeSink for CodexWsOutcomeSink {
     fn record_request(&self, outcome: &RequestOutcome) {
         let tool_schema_saved =
             crate::tool_schema_savings::tool_schema_saved_from_tags(&outcome.tags).max(0);
+        // Same read-only range as the HTTP sink.
+        let (output_tokens_saved, output_tokens_saved_high) =
+            crate::proxy::output_savings_range(outcome);
         let rec = headroom_core::savings_tracker::RequestRecord {
             model: &outcome.model,
             input_tokens: outcome.original_tokens,
@@ -713,9 +716,8 @@ impl OutcomeSink for CodexWsOutcomeSink {
             total_input_tokens: None,
             total_input_cost_usd: None,
             timestamp: None,
-            // Same read-only estimate as the HTTP sink.
-            output_tokens_saved: headroom_core::output_savings::get_recorder()
-                .estimate_request_savings(&outcome.transforms_applied, outcome.output_tokens),
+            output_tokens_saved,
+            output_tokens_saved_high: Some(output_tokens_saved_high),
             // Durable lifetime metrics, as on the HTTP sink.
             output_tokens: outcome.output_tokens,
             attempted_input_tokens: outcome.attempted_input_tokens,
@@ -760,9 +762,9 @@ impl OutcomeSink for CodexWsOutcomeSink {
         // worker stalls every other request that thread is driving, so hand it
         // to the blocking pool the way `record_savings_ledger` already does.
         let transforms = transforms.to_vec();
+        let recorder = crate::proxy::output_savings_recorder();
         tokio::task::spawn_blocking(move || {
-            headroom_core::output_savings::get_recorder()
-                .record_from_labels(&transforms, output_tokens);
+            recorder.record_from_labels(&transforms, output_tokens);
         });
     }
 

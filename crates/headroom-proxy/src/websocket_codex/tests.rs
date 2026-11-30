@@ -657,3 +657,68 @@ fn close_without_frame_reads_as_1005() {
         (4001, "bye".to_string())
     );
 }
+
+/// A shaped WebSocket turn books its output-savings range into the lifetime
+/// totals, the same as an HTTP request (upstream `00436a8b`).
+#[tokio::test]
+async fn ws_turns_book_the_output_savings_range() {
+    use headroom_core::output_savings::{
+        SavingsRecorder, register_modelled_factors, stratum_label,
+    };
+
+    // A level no other test registers: the factor table is process-global.
+    const LEVEL: i32 = 42;
+    register_modelled_factors(LEVEL, 0.20, 0.40).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let recorder: &'static SavingsRecorder = Box::leak(Box::new(SavingsRecorder::new(
+        dir.path().join("output_savings.json"),
+        10_000,
+    )));
+    let shaped = vec![
+        format!("output_shaper:verbosity:L{LEVEL}"),
+        stratum_label("treatment", "gpt|b1|v2"),
+    ];
+    // One recorded observation unlocks the modelled tier.
+    assert!(recorder.record_from_labels(&shaped, 700));
+    crate::proxy::TEST_OUTPUT_RECORDER.with(|c| c.set(Some(recorder)));
+
+    let mut ctx = outcome_ctx();
+    let tracker = Arc::new(headroom_core::savings_tracker::SavingsTracker::new(
+        Some(dir.path().join("proxy_savings.json")),
+        false,
+    ));
+    ctx.state.savings_tracker = tracker.clone();
+    let mut t = SessionTotals {
+        model: "gpt-5".into(),
+        ..Default::default()
+    };
+    let usage = ResponsesUsage {
+        input_tokens: 100,
+        output_tokens: 800,
+        ..Default::default()
+    };
+    // Two shaped turns, then a holdout turn that books nothing.
+    for labels in [
+        shaped.clone(),
+        shaped.clone(),
+        vec![stratum_label("control", "gpt|b1|v2")],
+    ] {
+        t.add_labels(labels);
+        t.add_usage(&usage);
+        emit_per_turn_outcome(&ctx, &mut t);
+    }
+    crate::proxy::TEST_OUTPUT_RECORDER.with(|c| c.set(None));
+
+    let lt = tracker.snapshot()["lifetime"].clone();
+    // 800 observed at r = 0.20 and 0.40: 200 and 533 per shaped turn.
+    assert_eq!(lt["output_tokens_saved"], json!(400));
+    assert_eq!(lt["output_tokens_saved_high"], json!(1066));
+    let rate = headroom_core::pricing::lookup("gpt-5")
+        .unwrap()
+        .output_cost_per_token;
+    assert!(rate > 0.0);
+    let low = lt["output_savings_usd"].as_f64().unwrap();
+    let high = lt["output_savings_usd_high"].as_f64().unwrap();
+    assert!((low - 400.0 * rate).abs() < 1e-9, "low {low}");
+    assert!((high - 1066.0 * rate).abs() < 1e-9, "high {high}");
+}

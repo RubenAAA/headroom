@@ -1174,6 +1174,95 @@ fn output_savings_are_clamped_and_default_to_zero() {
     assert_eq!(snap["lifetime"]["output_savings_usd"], json!(0.0));
 }
 
+// ─── Output-savings range (upstream `00436a8b`) ─────────────────────
+
+fn shaped_turn(low: i64, high: Option<i64>) -> RequestRecord<'static> {
+    RequestRecord {
+        model: "claude-sonnet-4",
+        input_tokens: 100,
+        output_tokens: 800,
+        output_tokens_saved: low,
+        output_tokens_saved_high: high,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_fresh_tracker_has_the_range_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let snap = tracker(&dir.path().join("s.json")).snapshot();
+    assert_eq!(snap["lifetime"]["output_tokens_saved_high"], json!(0));
+    assert_eq!(snap["lifetime"]["output_savings_usd_high"], json!(0.0));
+}
+
+#[test]
+fn the_output_savings_range_accumulates_in_tokens_and_dollars() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = tracker(&dir.path().join("s.json"));
+    t.record_request(&shaped_turn(200, Some(533)));
+    t.record_request(&shaped_turn(200, Some(533)));
+    // A point estimate: the high end equals the low end.
+    t.record_request(&shaped_turn(100, None));
+    // A high end below the low end cannot invert the band.
+    t.record_request(&shaped_turn(50, Some(10)));
+    let lt = &t.snapshot()["lifetime"];
+    assert_eq!(lt["output_tokens_saved"], json!(550));
+    assert_eq!(lt["output_tokens_saved_high"], json!(1216));
+    // claude-sonnet-4 output: $15 per million tokens.
+    let low = lt["output_savings_usd"].as_f64().unwrap();
+    let high = lt["output_savings_usd_high"].as_f64().unwrap();
+    assert!((low - 550.0 * 15e-6).abs() < 1e-9, "low {low}");
+    assert!((high - 1216.0 * 15e-6).abs() < 1e-9, "high {high}");
+}
+
+#[test]
+fn an_unshaped_request_adds_nothing_to_the_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = tracker(&dir.path().join("s.json"));
+    t.record_request(&shaped_turn(0, Some(0)));
+    t.record_request(&shaped_turn(0, None));
+    let lt = &t.snapshot()["lifetime"];
+    assert_eq!(lt["output_tokens_saved_high"], json!(0));
+    assert_eq!(lt["output_savings_usd_high"], json!(0.0));
+}
+
+#[test]
+fn the_output_savings_range_survives_a_restart_and_a_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("proxy_savings.json");
+    {
+        let t = tracker(&path);
+        t.record_request(&shaped_turn(200, Some(533)));
+    }
+    let t = tracker(&path);
+    assert_eq!(
+        t.snapshot()["lifetime"]["output_tokens_saved_high"],
+        json!(533)
+    );
+    // A turn the draining proxy journals keeps its high end.
+    t.begin_handoff();
+    t.record_request(&shaped_turn(200, Some(533)));
+    let next = tracker(&path);
+    assert_eq!(next.absorb_handoff(), 1);
+    let lt = &next.snapshot()["lifetime"];
+    assert_eq!(lt["output_tokens_saved"], json!(400));
+    assert_eq!(lt["output_tokens_saved_high"], json!(1066));
+}
+
+#[test]
+fn a_state_file_without_the_range_keys_loads_with_high_equal_to_low() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("proxy_savings.json");
+    std::fs::write(
+        &path,
+        r#"{"schema_version":4,"lifetime":{"requests":3,"output_tokens_saved":300,"output_savings_usd":0.0045}}"#,
+    )
+    .unwrap();
+    let lt = &tracker(&path).snapshot()["lifetime"];
+    assert_eq!(lt["output_tokens_saved_high"], json!(300));
+    assert_eq!(lt["output_savings_usd_high"], json!(0.0045));
+}
+
 #[test]
 fn rollup_buckets_carry_output_deltas_like_python() {
     // Slice #2: per-bucket output rollup mirrors Python `_build_rollup`.

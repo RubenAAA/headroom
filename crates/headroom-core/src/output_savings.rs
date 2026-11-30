@@ -603,6 +603,15 @@ impl SavingsLedger {
     /// measurement still reports, since it displaces nothing, but only while
     /// it covers the traffic.
     pub fn best_estimate_with_level(&self, level: Option<i32>) -> SavingsEstimate {
+        self.select_tier(level).0
+    }
+
+    /// [`Self::best_estimate_with_level`], plus the cluster gate the measured
+    /// tier used: `Some(min_clusters)` for a measured estimate, `None` for
+    /// any other tier. A per-request booking needs it to tell whether the
+    /// request's own stratum is part of the measurement, since the headline
+    /// leaves out strata that are not.
+    pub fn select_tier(&self, level: Option<i32>) -> (SavingsEstimate, Option<usize>) {
         let labelled: i64 = self.treatment.values().map(|t| t.qn).sum();
         let covers =
             |m: &SavingsEstimate| m.n_requests as f64 >= MEASURED_MIN_COVERAGE * labelled as f64;
@@ -610,23 +619,46 @@ impl SavingsLedger {
             && (measured.ci_high_pct - measured.ci_low_pct) / 2.0 <= MEASURED_MAX_CI_HALF_WIDTH_PCT
             && covers(&measured)
         {
-            return measured;
+            return (measured, Some(MEASURED_SUPERSEDE_MIN_CLUSTERS));
         }
         let estimated = self.estimate_from_baseline();
         if estimated.n_requests > 0 {
-            return estimated;
+            return (estimated, None);
         }
         if let Some(measured) = self.estimate_from_holdout()
             && covers(&measured)
         {
-            return measured;
+            return (measured, Some(MEASURED_MIN_CLUSTERS));
         }
         if let Some(level) = level
             && let Some(modelled) = self.estimate_from_model(level)
         {
-            return modelled;
+            return (modelled, None);
         }
-        estimated
+        (estimated, None)
+    }
+
+    /// Tokens one request in stratum `key` saved, from that stratum's own A/B:
+    /// its control mean minus `output_tokens`, floored at zero.
+    ///
+    /// `None` when the stratum is not part of the measurement at
+    /// `min_clusters`, by the same test [`Self::estimate_from_holdout`]
+    /// applies, so a stratum the headline leaves out is never credited.
+    pub fn measured_stratum_saving(
+        &self,
+        key: &str,
+        output_tokens: i64,
+        min_clusters: usize,
+    ) -> Option<i64> {
+        let t = self.treatment.get(key)?;
+        let c = self.control.get(key)?;
+        if c.qn == 0 || t.qn == 0 {
+            return None;
+        }
+        if c.clusters.len() < min_clusters || t.clusters.len() < min_clusters {
+            return None;
+        }
+        Some(((c.qmean() - output_tokens as f64).round_ties_even() as i64).max(0))
     }
 
     /// Write the ledger, leaving either the old file or the new one behind.
@@ -756,6 +788,26 @@ fn shaped_level(labels: &[String]) -> Option<i32> {
     })
 }
 
+/// Output tokens one shaped request saved, from its level's benchmark factors.
+///
+/// `(low, high)` at the conservative and optimistic factor, with the same
+/// inversion as [`SavingsLedger::estimate_from_model`]: observed output is
+/// already shaped, so `saved = observed * r / (1 - r)`. `(0, 0)` when the
+/// request was not shaped or its level has no registered factors.
+pub fn modelled_request_savings(labels: &[String], output_tokens: i64) -> (i64, i64) {
+    let Some(level) = shaped_level(labels) else {
+        return (0, 0);
+    };
+    if output_tokens <= 0 {
+        return (0, 0);
+    }
+    let Some((lo_r, hi_r)) = modelled_table().lock().unwrap().get(&level).copied() else {
+        return (0, 0);
+    };
+    let saved = |r: f64| (output_tokens as f64 * r / (1.0 - r)).round_ties_even() as i64;
+    (saved(lo_r), saved(hi_r))
+}
+
 /// Encode (arm, stratum) as a transforms_applied label.
 pub fn stratum_label(arm: &str, key: &str) -> String {
     let prefix = if arm == "treatment" {
@@ -868,55 +920,78 @@ impl SavingsRecorder {
         true
     }
 
-    /// Per-request output tokens saved, for the savings rollup.
+    /// Per-request output tokens saved as `(low, high)`, for the savings
+    /// rollup (upstream `00436a8b`).
     ///
-    /// For a treatment request, the synthetic-control estimate
-    /// `baseline_mean(stratum) - output_tokens`; 0 for control, unknown
-    /// strata, or when no shaping label is present.
+    /// Only a request that was actually shaped saves anything. The treatment
+    /// stratum label is attached before shaping is attempted, so it alone
+    /// does not prove a request was steered (level 0, a non-array `system`);
+    /// as in [`Self::record_from_labels`], only an
+    /// `output_shaper:verbosity:L<n>` label does. A holdout (control) request
+    /// saved nothing. Zero output means the provider reported no usage, not a
+    /// silent reply, so it books nothing either.
     ///
-    /// The treatment stratum label is attached before shaping is attempted,
-    /// so it alone does not prove a request was steered (level 0, a
-    /// non-array `system`). As in [`Self::record_from_labels`], only an
-    /// `output_shaper:verbosity:L<n>` label does (upstream `00436a8b`). Zero
-    /// output means the provider reported no usage, not a silent reply, so
-    /// it books nothing either.
+    /// The tier is whatever [`SavingsLedger::select_tier`] picks for the
+    /// request's level, so lifetime dollars come from the same tier as the
+    /// `/stats` percentage:
+    ///
+    /// * measured: this stratum's control mean minus the observed output,
+    ///   low = high, and 0 for a stratum outside the measurement (the
+    ///   headline leaves it out too);
+    /// * estimated: the learned baseline for this stratum, low = high (0
+    ///   where the stratum has no baseline);
+    /// * modelled: the level's benchmark factors, a low-high band.
+    ///
+    /// With no factors registered the modelled tier never appears.
     ///
     /// Read-only: unlike [`Self::record_from_labels`] it does not mutate the
     /// ledger, so the two compose without double-counting.
     ///
-    /// The delta is **clamped at zero here**, which is deliberate and is not
-    /// in tension with the tier-1 rule in
-    /// [`SavingsLedger::estimate_from_baseline`], which sums *signed* deltas
-    /// precisely so that chattier-than-baseline turns pull the headline down.
-    /// This method feeds something else: the per-request savings rollup,
-    /// which flows to the savings tracker — an accumulate-only surface that
-    /// floors again at its own boundary (`savings_tracker` records
-    /// `output_tokens_saved` through `.max(0)`). Keeping the floor here makes
-    /// that boundary explicit rather than relying on every downstream caller
-    /// to reapply it.
-    pub fn estimate_request_savings(&self, labels: &[String], output_tokens: i64) -> i64 {
-        if output_tokens <= 0 || shaped_level(labels).is_none() {
-            return 0;
+    /// Each end is **clamped at zero here**, which is deliberate and is not
+    /// in tension with the rule in [`SavingsLedger::estimate_from_baseline`],
+    /// which sums *signed* deltas so that chattier-than-baseline turns pull
+    /// the headline down. This feeds the savings tracker, an
+    /// accumulate-only surface that floors again at its own boundary.
+    pub fn request_savings_range(&self, labels: &[String], output_tokens: i64) -> (i64, i64) {
+        if output_tokens <= 0 {
+            return (0, 0);
         }
-        for label in labels {
-            let Some((arm, key)) = parse_stratum_label(label) else {
-                continue;
-            };
-            if arm != "treatment" {
-                return 0;
+        let Some(level) = shaped_level(labels) else {
+            return (0, 0);
+        };
+        let key = match labels.iter().find_map(|l| parse_stratum_label(l)) {
+            Some(("treatment", key)) => Some(key),
+            Some(_) => return (0, 0),
+            None => None,
+        };
+        let st = self.state.lock().unwrap();
+        let (tier, min_clusters) = st.ledger.select_tier(Some(level));
+        match tier.kind.as_str() {
+            "modelled" => {
+                drop(st);
+                modelled_request_savings(labels, output_tokens)
             }
-            let (mean, _var, n) = {
-                let st = self.state.lock().unwrap();
-                st.ledger.baseline.lookup(&key)
-            };
-            if n <= 0 {
-                return 0;
+            "measured" => {
+                let point = key
+                    .zip(min_clusters)
+                    .and_then(|(k, m)| st.ledger.measured_stratum_saving(&k, output_tokens, m))
+                    .unwrap_or(0);
+                (point, point)
             }
-            // `round_ties_even` matches Python's `round()`, which is
-            // banker's rounding — plain `.round()` would differ on exact .5.
-            return ((mean - output_tokens as f64).round_ties_even() as i64).max(0);
+            _ => {
+                let Some(key) = key else {
+                    return (0, 0);
+                };
+                let (mean, _var, n) = st.ledger.baseline.lookup(&key);
+                if n <= 0 {
+                    return (0, 0);
+                }
+                // `round_ties_even` matches Python's `round()`, which is
+                // banker's rounding — plain `.round()` would differ on exact .5.
+                let point = ((mean - output_tokens as f64).round_ties_even() as i64).max(0);
+                (point, point)
+            }
         }
-        0
     }
 
     /// Adopt the on-disk baseline (written by `learn --verbosity --apply`) when
@@ -1416,7 +1491,7 @@ mod tests {
         assert_eq!(echo_ratio("aa bb cc", "xx yy zz", 2), 0.0);
     }
 
-    // ─── estimate_request_savings (upstream addition) ────────────────────
+    // ─── request_savings_range, estimated tier ────────────────────
     //
     // Expected values were produced by running Python's
     // `SavingsRecorder.estimate_request_savings` on the same baseline.
@@ -1436,7 +1511,7 @@ mod tests {
     }
 
     #[test]
-    fn estimate_request_savings_matches_python() {
+    fn request_savings_range_matches_python() {
         let dir = tempfile::tempdir().unwrap();
         let key = "claude|b1|v2";
         let rec = recorder_with_baseline(dir.path().join("e.json"), key, &[90, 100, 110]);
@@ -1445,16 +1520,16 @@ mod tests {
         let ctrl = stratum_label("control", key);
 
         // Treatment: baseline mean 100 minus what we actually emitted.
-        assert_eq!(rec.estimate_request_savings(&shaped, 60), 40);
+        assert_eq!(rec.request_savings_range(&shaped, 60), (40, 40));
         // No saving when we matched or exceeded the baseline — never negative.
-        assert_eq!(rec.estimate_request_savings(&shaped, 100), 0);
+        assert_eq!(rec.request_savings_range(&shaped, 100), (0, 0));
         // Control and unlabelled requests never claim a saving.
-        assert_eq!(rec.estimate_request_savings(&[ctrl], 60), 0);
-        assert_eq!(rec.estimate_request_savings(&[], 60), 0);
+        assert_eq!(rec.request_savings_range(&[ctrl], 60), (0, 0));
+        assert_eq!(rec.request_savings_range(&[], 60), (0, 0));
         // Non-shaping labels are skipped, not treated as a stratum.
         assert_eq!(
-            rec.estimate_request_savings(&["router:something".to_string()], 60),
-            0
+            rec.request_savings_range(&["router:something".to_string()], 60),
+            (0, 0)
         );
     }
 
@@ -1470,24 +1545,27 @@ mod tests {
         let conv = conversation_label("c1");
 
         assert_eq!(
-            rec.estimate_request_savings(&[treat.clone(), conv.clone()], 60),
-            0
+            rec.request_savings_range(&[treat.clone(), conv.clone()], 60),
+            (0, 0)
         );
         // A malformed level is not proof of shaping either.
         let bogus = "output_shaper:verbosity:Lx".to_string();
-        assert_eq!(rec.estimate_request_savings(&[treat.clone(), bogus], 60), 0);
+        assert_eq!(
+            rec.request_savings_range(&[treat.clone(), bogus], 60),
+            (0, 0)
+        );
         // Shaped, label on either side of the stratum label.
         let shaped = "output_shaper:verbosity:L1".to_string();
         assert_eq!(
-            rec.estimate_request_savings(&[shaped.clone(), treat.clone(), conv], 60),
-            40
+            rec.request_savings_range(&[shaped.clone(), treat.clone(), conv], 60),
+            (40, 40)
         );
         // No reported usage is not a silent reply.
-        assert_eq!(rec.estimate_request_savings(&[treat, shaped], 0), 0);
+        assert_eq!(rec.request_savings_range(&[treat, shaped], 0), (0, 0));
     }
 
     #[test]
-    fn estimate_request_savings_is_read_only() {
+    fn request_savings_range_is_read_only() {
         // It must not mutate the ledger, or it would double-count against
         // `record_from_labels`.
         let dir = tempfile::tempdir().unwrap();
@@ -1497,7 +1575,7 @@ mod tests {
             let st = rec.state.lock().unwrap();
             serde_json::to_string(&st.ledger).unwrap()
         };
-        rec.estimate_request_savings(
+        rec.request_savings_range(
             &[
                 stratum_label("treatment", key),
                 "output_shaper:verbosity:L2".to_string(),
@@ -1512,7 +1590,7 @@ mod tests {
     }
 
     #[test]
-    fn estimate_request_savings_rounds_half_to_even_like_python() {
+    fn request_savings_range_rounds_half_to_even_like_python() {
         // Python's `round()` is banker's rounding: round(0.5) == 0 and
         // round(1.5) == 2. Plain `.round()` would give 1 and 2.
         let dir = tempfile::tempdir().unwrap();
@@ -1523,8 +1601,8 @@ mod tests {
             "output_shaper:verbosity:L2".to_string(),
         ];
         // mean = 100.5
-        assert_eq!(rec.estimate_request_savings(&treat, 100), 0);
-        assert_eq!(rec.estimate_request_savings(&treat, 99), 2);
+        assert_eq!(rec.request_savings_range(&treat, 100), (0, 0));
+        assert_eq!(rec.request_savings_range(&treat, 99), (2, 2));
     }
 
     #[test]
@@ -1538,11 +1616,11 @@ mod tests {
         let shaped = "output_shaper:verbosity:L2".to_string();
         let sibling = stratum_label("treatment", "claude|b1|v9");
         assert_eq!(
-            rec.estimate_request_savings(&[sibling, shaped.clone()], 60),
-            40
+            rec.request_savings_range(&[sibling, shaped.clone()], 60),
+            (40, 40)
         );
         let other = stratum_label("treatment", "zz|b|v");
-        assert_eq!(rec.estimate_request_savings(&[other, shaped], 60), 0);
+        assert_eq!(rec.request_savings_range(&[other, shaped], 60), (0, 0));
     }
 
     /// A truncating write leaves a half-file behind on a crash, and `load`
@@ -1661,6 +1739,151 @@ mod tests {
         assert!(register_modelled_factors(3, 0.2, 0.5).is_ok());
         // Re-registering a level replaces it.
         assert!(register_modelled_factors(3, 0.3, 0.6).is_ok());
+        clear_modelled_factors();
+    }
+
+    // ─── request_savings_range across tiers (upstream `00436a8b`) ──────
+
+    fn recorder_with_ledger(path: PathBuf, ledger: SavingsLedger) -> SavingsRecorder {
+        let rec = SavingsRecorder::new(path, 10_000);
+        rec.state.lock().unwrap().ledger = ledger;
+        rec
+    }
+
+    fn shaped_at(level: i32, key: &str) -> Vec<String> {
+        vec![
+            stratum_label("treatment", key),
+            format!("output_shaper:verbosity:L{level}"),
+        ]
+    }
+
+    #[test]
+    fn modelled_tier_books_the_factor_band() {
+        let _guard = modelled_test_lock();
+        clear_modelled_factors();
+        register_modelled_factors(3, 0.20, 0.40).unwrap();
+        let mut l = SavingsLedger::default();
+        l.record("treatment", "k", 700, None);
+        let dir = tempfile::tempdir().unwrap();
+        let rec = recorder_with_ledger(dir.path().join("m.json"), l);
+        // 800 observed: 800*0.2/0.8 = 200 and 800*0.4/0.6 = 533.3.
+        assert_eq!(
+            rec.request_savings_range(&shaped_at(3, "k"), 800),
+            (200, 533)
+        );
+        // A level with no factors books nothing.
+        assert_eq!(rec.request_savings_range(&shaped_at(2, "k"), 800), (0, 0));
+        clear_modelled_factors();
+    }
+
+    #[test]
+    fn one_control_observation_without_a_baseline_keeps_the_modelled_tier() {
+        let _guard = modelled_test_lock();
+        clear_modelled_factors();
+        register_modelled_factors(3, 0.20, 0.50).unwrap();
+        let mut l = SavingsLedger::default();
+        l.record("treatment", "k", 700, Some("t1"));
+        l.record("control", "k", 1000, Some("c1"));
+        let dir = tempfile::tempdir().unwrap();
+        let rec = recorder_with_ledger(dir.path().join("m.json"), l);
+        assert_eq!(
+            rec.request_savings_range(&shaped_at(3, "k"), 800),
+            (200, 800)
+        );
+        clear_modelled_factors();
+    }
+
+    #[test]
+    fn modelled_tier_books_nothing_for_control_unshaped_or_unreported_output() {
+        let _guard = modelled_test_lock();
+        clear_modelled_factors();
+        register_modelled_factors(3, 0.20, 0.40).unwrap();
+        let mut l = SavingsLedger::default();
+        l.record("treatment", "k", 700, None);
+        let dir = tempfile::tempdir().unwrap();
+        let rec = recorder_with_ledger(dir.path().join("m.json"), l);
+        // A holdout request was never steered.
+        let control = [
+            stratum_label("control", "k"),
+            "output_shaper:verbosity:L3".to_string(),
+        ];
+        assert_eq!(rec.request_savings_range(&control, 800), (0, 0));
+        // The treatment label alone is no proof of shaping.
+        assert_eq!(
+            rec.request_savings_range(&[stratum_label("treatment", "k")], 800),
+            (0, 0)
+        );
+        // No reported usage.
+        assert_eq!(rec.request_savings_range(&shaped_at(3, "k"), 0), (0, 0));
+        clear_modelled_factors();
+    }
+
+    #[test]
+    fn measured_tier_credits_only_strata_inside_the_measurement() {
+        let _guard = modelled_test_lock();
+        clear_modelled_factors();
+        register_modelled_factors(3, 0.20, 0.40).unwrap();
+        let mut l = SavingsLedger::default();
+        for i in 0..10 {
+            l.record("control", "a", 100, Some(&format!("c{i}")));
+            l.record("treatment", "a", 70, Some(&format!("t{i}")));
+        }
+        // Stratum b has treatment but no control, so it is outside the
+        // measurement; two requests keep the measured strata above coverage.
+        l.record("treatment", "b", 70, Some("tb0"));
+        l.record("treatment", "b", 70, Some("tb1"));
+        assert_eq!(l.select_tier(Some(3)).0.kind, "measured");
+        let dir = tempfile::tempdir().unwrap();
+        let rec = recorder_with_ledger(dir.path().join("m.json"), l);
+        // A's control mean 100 minus the 60 this request emitted.
+        assert_eq!(rec.request_savings_range(&shaped_at(3, "a"), 60), (40, 40));
+        assert_eq!(rec.request_savings_range(&shaped_at(3, "b"), 60), (0, 0));
+        clear_modelled_factors();
+    }
+
+    #[test]
+    fn a_baseline_outranks_the_factors() {
+        let _guard = modelled_test_lock();
+        clear_modelled_factors();
+        register_modelled_factors(3, 0.20, 0.40).unwrap();
+        let mut l = SavingsLedger::default();
+        l.baseline.observe("k", 1000);
+        l.baseline.observe("k", 1000);
+        l.record("treatment", "k", 700, None);
+        let dir = tempfile::tempdir().unwrap();
+        let rec = recorder_with_ledger(dir.path().join("m.json"), l);
+        assert_eq!(
+            rec.request_savings_range(&shaped_at(3, "k"), 800),
+            (200, 200)
+        );
+        clear_modelled_factors();
+    }
+
+    #[test]
+    fn no_factors_and_no_baseline_books_nothing() {
+        let _guard = modelled_test_lock();
+        clear_modelled_factors();
+        let mut l = SavingsLedger::default();
+        l.record("treatment", "k", 700, None);
+        let dir = tempfile::tempdir().unwrap();
+        let rec = recorder_with_ledger(dir.path().join("m.json"), l);
+        assert_eq!(rec.request_savings_range(&shaped_at(3, "k"), 800), (0, 0));
+    }
+
+    #[test]
+    fn modelled_request_savings_inverts_each_end() {
+        let _guard = modelled_test_lock();
+        clear_modelled_factors();
+        register_modelled_factors(3, 0.20, 0.40).unwrap();
+        assert_eq!(
+            modelled_request_savings(&shaped_at(3, "k"), 800),
+            (200, 533)
+        );
+        assert_eq!(modelled_request_savings(&shaped_at(4, "k"), 800), (0, 0));
+        assert_eq!(
+            modelled_request_savings(&[stratum_label("treatment", "k")], 800),
+            (0, 0)
+        );
         clear_modelled_factors();
     }
 }

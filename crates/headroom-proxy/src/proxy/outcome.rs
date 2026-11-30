@@ -45,6 +45,39 @@ pub(super) fn provider_billed_input_tokens(
     }
 }
 
+/// Output tokens one shaped request saved, as `(low, high)` (upstream
+/// `00436a8b`). Shared by the HTTP and Codex WebSocket sinks.
+///
+/// Read-only: `record_output_savings` does the ledger mutation, so the two
+/// compose without double-counting. That record runs on the blocking pool,
+/// so it may land after this read. Only the first shaped request into an
+/// empty ledger can tell: the modelled tier needs one recorded observation
+/// and books 0 until it has one.
+pub(crate) fn output_savings_range(
+    outcome: &headroom_core::request_outcome::RequestOutcome,
+) -> (i64, i64) {
+    output_savings_recorder()
+        .request_savings_range(&outcome.transforms_applied, outcome.output_tokens)
+}
+
+/// The output-savings recorder the sinks book into: the process-wide one.
+pub(crate) fn output_savings_recorder() -> &'static headroom_core::output_savings::SavingsRecorder {
+    #[cfg(test)]
+    if let Some(recorder) = TEST_OUTPUT_RECORDER.with(std::cell::Cell::get) {
+        return recorder;
+    }
+    headroom_core::output_savings::get_recorder()
+}
+
+// The process-wide recorder reads and writes the user's workspace ledger, so
+// a sink test points this thread at a recorder of its own instead.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_OUTPUT_RECORDER: std::cell::Cell<
+        Option<&'static headroom_core::output_savings::SavingsRecorder>,
+    > = const { std::cell::Cell::new(None) };
+}
+
 impl ProxyOutcomeSink {
     /// Build a sink from the shared trackers on [`AppState`].
     pub(crate) fn from_state(state: &AppState) -> Self {
@@ -64,6 +97,7 @@ impl headroom_core::request_outcome::OutcomeSink for ProxyOutcomeSink {
         // deferral, so every existing number reproduces exactly there.
         let tool_schema_saved =
             crate::tool_schema_savings::tool_schema_saved_from_tags(&outcome.tags).max(0);
+        let (output_tokens_saved, output_tokens_saved_high) = output_savings_range(outcome);
         let rec = headroom_core::savings_tracker::RequestRecord {
             model: &outcome.model,
             // `original_tokens` is a savings baseline. Cost and usage must
@@ -84,10 +118,8 @@ impl headroom_core::request_outcome::OutcomeSink for ProxyOutcomeSink {
             total_input_tokens: None,
             total_input_cost_usd: None,
             timestamp: None,
-            // Read-only counterfactual estimate; `record_output_savings` did
-            // the ledger mutation, so the two compose without double-counting.
-            output_tokens_saved: headroom_core::output_savings::get_recorder()
-                .estimate_request_savings(&outcome.transforms_applied, outcome.output_tokens),
+            output_tokens_saved,
+            output_tokens_saved_high: Some(output_tokens_saved_high),
             // Durable lifetime metrics only. The outcome has carried these all
             // along; forwarding them is what lets the persisted blob say
             // whether the cache is working, not just whether we compressed.
@@ -182,9 +214,9 @@ impl headroom_core::request_outcome::OutcomeSink for ProxyOutcomeSink {
         // worker stalls every other request that thread is driving, so hand it
         // to the blocking pool the way `record_savings_ledger` already does.
         let transforms = transforms.to_vec();
+        let recorder = output_savings_recorder();
         tokio::task::spawn_blocking(move || {
-            headroom_core::output_savings::get_recorder()
-                .record_from_labels(&transforms, output_tokens);
+            recorder.record_from_labels(&transforms, output_tokens);
         });
     }
 
@@ -1047,5 +1079,78 @@ mod offload_savings_tests {
         o.model = "claude-opus-5".into();
         o.routed_from_model = Some("claude-haiku-4-5".into());
         assert_eq!(offload_savings(&o).unwrap().saved_usd, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod output_savings_range_tests {
+    use super::*;
+    use headroom_core::output_savings::{
+        SavingsRecorder, register_modelled_factors, stratum_label,
+    };
+    use headroom_core::request_outcome::{OutcomeSink, RequestOutcome};
+
+    /// A level no other test registers: the factor table is process-global.
+    const LEVEL: i32 = 41;
+
+    fn turn(labels: Vec<String>) -> RequestOutcome {
+        RequestOutcome {
+            model: "claude-sonnet-4".into(),
+            provider: "anthropic".into(),
+            status_code: 200,
+            output_tokens: 800,
+            transforms_applied: labels,
+            ..Default::default()
+        }
+    }
+
+    fn shaped(arm: &str) -> Vec<String> {
+        vec![
+            format!("output_shaper:verbosity:L{LEVEL}"),
+            stratum_label(arm, "claude|b1|v2"),
+        ]
+    }
+
+    /// The HTTP sink books each shaped turn's factor band into the lifetime
+    /// totals `/stats` and `/stats-lifetime` serve, and nothing for a holdout
+    /// or an unsteered turn.
+    #[test]
+    fn the_http_sink_books_the_output_savings_range() {
+        register_modelled_factors(LEVEL, 0.20, 0.40).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let recorder: &'static SavingsRecorder = Box::leak(Box::new(SavingsRecorder::new(
+            dir.path().join("output_savings.json"),
+            10_000,
+        )));
+        // One recorded observation unlocks the modelled tier.
+        assert!(recorder.record_from_labels(&shaped("treatment"), 700));
+        TEST_OUTPUT_RECORDER.with(|c| c.set(Some(recorder)));
+
+        let savings_tracker = Arc::new(headroom_core::savings_tracker::SavingsTracker::new(
+            Some(dir.path().join("proxy_savings.json")),
+            false,
+        ));
+        let sink = ProxyOutcomeSink {
+            cost_tracker: Arc::new(headroom_core::cost_tracker::CostTracker::new(
+                None, "monthly",
+            )),
+            savings_tracker: savings_tracker.clone(),
+            request_logger: Arc::new(crate::request_logger::RequestLogger::new(None)),
+        };
+        sink.record_request(&turn(shaped("treatment")));
+        sink.record_request(&turn(shaped("treatment")));
+        sink.record_request(&turn(shaped("control")));
+        sink.record_request(&turn(vec![stratum_label("treatment", "claude|b1|v2")]));
+        TEST_OUTPUT_RECORDER.with(|c| c.set(None));
+
+        let lt = savings_tracker.stats_preview(20)["lifetime"].clone();
+        // 800 observed at r = 0.20 and 0.40: 200 and 533 per shaped turn.
+        assert_eq!(lt["output_tokens_saved"], serde_json::json!(400));
+        assert_eq!(lt["output_tokens_saved_high"], serde_json::json!(1066));
+        // claude-sonnet-4 output: $15 per million tokens.
+        let low = lt["output_savings_usd"].as_f64().unwrap();
+        let high = lt["output_savings_usd_high"].as_f64().unwrap();
+        assert!((low - 400.0 * 15e-6).abs() < 1e-9, "low {low}");
+        assert!((high - 1066.0 * 15e-6).abs() < 1e-9, "high {high}");
     }
 }

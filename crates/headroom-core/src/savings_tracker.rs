@@ -370,6 +370,13 @@ struct Lifetime {
     output_tokens_saved: i64,
     #[serde(default)]
     output_savings_usd: f64,
+    /// High end of the output-savings range (upstream `00436a8b`). Equal to
+    /// the low end above for a point estimate; above it only when the saving
+    /// was modelled from a benchmark band.
+    #[serde(default)]
+    output_tokens_saved_high: i64,
+    #[serde(default)]
+    output_savings_usd_high: f64,
     /// Emitted output priced at the output rate (upstream `c766bdb2`): the
     /// output half of the bill, so a share-of-bill rate whose numerator holds
     /// output savings has a denominator that holds output spend.
@@ -398,6 +405,8 @@ impl Default for Lifetime {
             total_input_cost_usd: 0.0,
             output_tokens_saved: 0,
             output_savings_usd: 0.0,
+            output_tokens_saved_high: 0,
+            output_savings_usd_high: 0.0,
             total_output_cost_usd: 0.0,
             offload_savings_usd: 0.0,
             cache_read_tokens: 0,
@@ -570,6 +579,9 @@ fn upstream_rate_limit_source() -> String {
 /// A field added later needs no `#[serde(default)]` when it is an `Option`:
 /// serde reads a missing `Option` as `None`, so older journal lines still
 /// load. Any other type needs one, like `source` on `RateLimited`.
+// An op lives only between `divert` and its journal line, so `Request`
+// outgrowing the other variants costs nothing worth boxing it for.
+#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum HandoffOp {
@@ -597,6 +609,7 @@ enum HandoffOp {
         total_input_cost_usd: Option<f64>,
         timestamp: DateTime<Utc>,
         output_tokens_saved: i64,
+        output_tokens_saved_high: Option<i64>,
         output_tokens: i64,
         attempted_input_tokens: i64,
         cache_write_5m_tokens: i64,
@@ -682,10 +695,15 @@ pub struct RequestRecord<'a> {
     pub total_input_cost_usd: Option<f64>,
     pub timestamp: Option<DateTime<Utc>>,
     /// Output tokens the shaper avoided generating, from
-    /// [`crate::output_savings::SavingsRecorder::estimate_request_savings`].
+    /// [`crate::output_savings::SavingsRecorder::request_savings_range`]
+    /// (its low end).
     /// Priced at the model's OUTPUT rate, and kept separate from
     /// `tokens_saved` (an input-side figure) so the two never mix.
     pub output_tokens_saved: i64,
+    /// High end of the output-savings range, from the same call. `None`
+    /// means a point estimate: the high end equals `output_tokens_saved`.
+    /// Lifetime totals only; history, rollups and OTel book the low end.
+    pub output_tokens_saved_high: Option<i64>,
 
     // ── Fields below feed the durable lifetime metrics only ──────────────
     // `RequestOutcome` has carried these all along; the tracker used to drop
@@ -869,6 +887,15 @@ impl SavingsTracker {
         let delta_output_tokens_saved = coerce_int(rec.output_tokens_saved).max(0);
         let delta_output_savings_usd =
             estimate_output_savings_usd(rec.model, delta_output_tokens_saved);
+        // Never below the low end, so the band cannot invert. Priced from the
+        // same per-model output rate as the low end.
+        let delta_output_tokens_saved_high = rec
+            .output_tokens_saved_high
+            .map_or(delta_output_tokens_saved, |high| {
+                coerce_int(high).max(delta_output_tokens_saved)
+            });
+        let delta_output_savings_usd_high =
+            estimate_output_savings_usd(rec.model, delta_output_tokens_saved_high);
         // Emitted output, disjoint from `output_tokens_saved`, priced from the
         // same table so spend and savings agree even for an unpriced model.
         let delta_output_cost_usd =
@@ -909,6 +936,7 @@ impl SavingsTracker {
             total_input_cost_usd: rec.total_input_cost_usd,
             timestamp: ts,
             output_tokens_saved: rec.output_tokens_saved,
+            output_tokens_saved_high: rec.output_tokens_saved_high,
             output_tokens: rec.output_tokens,
             attempted_input_tokens: rec.attempted_input_tokens,
             cache_write_5m_tokens: rec.cache_write_5m_tokens,
@@ -946,6 +974,11 @@ impl SavingsTracker {
         st.lifetime.output_tokens_saved += delta_output_tokens_saved;
         st.lifetime.output_savings_usd =
             round_n(st.lifetime.output_savings_usd + delta_output_savings_usd, 6);
+        st.lifetime.output_tokens_saved_high += delta_output_tokens_saved_high;
+        st.lifetime.output_savings_usd_high = round_n(
+            st.lifetime.output_savings_usd_high + delta_output_savings_usd_high,
+            6,
+        );
         st.lifetime.total_output_cost_usd =
             round_n(st.lifetime.total_output_cost_usd + delta_output_cost_usd, 6);
         st.lifetime.offload_savings_usd = round_n(
@@ -1789,6 +1822,17 @@ impl SavingsTracker {
                 .and_then(Value::as_f64)
                 .map(coerce_float)
                 .unwrap_or(0.0),
+            // Raised to the low end below once history has repaired it.
+            output_tokens_saved_high: lr
+                .and_then(|l| l.get("output_tokens_saved_high"))
+                .and_then(Value::as_i64)
+                .map(coerce_int)
+                .unwrap_or(0),
+            output_savings_usd_high: lr
+                .and_then(|l| l.get("output_savings_usd_high"))
+                .and_then(Value::as_f64)
+                .map(coerce_float)
+                .unwrap_or(0.0),
             total_output_cost_usd: lr
                 .and_then(|l| l.get("total_output_cost_usd"))
                 .and_then(Value::as_f64)
@@ -1841,6 +1885,18 @@ impl SavingsTracker {
         lifetime.total_input_cost_usd = round_n(lifetime.total_input_cost_usd, 6);
         lifetime.output_savings_usd = round_n(lifetime.output_savings_usd, 6);
         lifetime.total_output_cost_usd = round_n(lifetime.total_output_cost_usd, 6);
+        // History checkpoints carry only the low end. A file written before
+        // the range existed, or a low end the history repair above raised,
+        // would otherwise leave the band inverted.
+        lifetime.output_tokens_saved_high = lifetime
+            .output_tokens_saved_high
+            .max(lifetime.output_tokens_saved);
+        lifetime.output_savings_usd_high = round_n(
+            lifetime
+                .output_savings_usd_high
+                .max(lifetime.output_savings_usd),
+            6,
+        );
 
         let mut st = State {
             lifetime,
@@ -2023,6 +2079,7 @@ impl SavingsTracker {
                 total_input_cost_usd,
                 timestamp,
                 output_tokens_saved,
+                output_tokens_saved_high,
                 output_tokens,
                 attempted_input_tokens,
                 cache_write_5m_tokens,
@@ -2048,6 +2105,7 @@ impl SavingsTracker {
                     total_input_cost_usd,
                     timestamp: Some(timestamp),
                     output_tokens_saved,
+                    output_tokens_saved_high,
                     output_tokens,
                     attempted_input_tokens,
                     cache_write_5m_tokens,
@@ -2219,6 +2277,8 @@ fn lifetime_value(l: &Lifetime) -> Value {
         "total_input_cost_usd": l.total_input_cost_usd,
         "output_tokens_saved": l.output_tokens_saved,
         "output_savings_usd": l.output_savings_usd,
+        "output_tokens_saved_high": l.output_tokens_saved_high,
+        "output_savings_usd_high": l.output_savings_usd_high,
         "total_output_cost_usd": l.total_output_cost_usd,
         "offload_savings_usd": l.offload_savings_usd,
         "cache_read_tokens": l.cache_read_tokens,
