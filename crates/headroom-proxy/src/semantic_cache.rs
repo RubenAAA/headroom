@@ -256,7 +256,6 @@ const KEY_SKIP_FIELDS: &[&str] = &[
     "metadata",               // caller bookkeeping (`user_id`), upstream skips it
     "user",                   // abuse-tracking id
     "safety_identifier",      // abuse-tracking id
-    "store",                  // server-side retention
     "service_tier",           // billing lane, upstream skips it
     "prompt_cache_key",       // provider prompt-cache routing hint
     "prompt_cache_retention", // provider prompt-cache TTL
@@ -1085,6 +1084,10 @@ mod cache_key_field_tests {
             ("max_output_tokens", json!(10), json!(20)),
             ("max_completion_tokens", json!(10), json!(20)),
             ("previous_response_id", json!("resp_a"), json!("resp_b")),
+            // A store:false reply carries a response id the server never
+            // kept; serving it to a store:true caller breaks the next
+            // previous_response_id chain.
+            ("store", json!(false), json!(true)),
         ];
         for (field, a, b) in cases {
             assert_ne!(
@@ -1109,7 +1112,6 @@ mod cache_key_field_tests {
             ("stream", json!(false)),
             ("metadata", json!({"user_id": "u-123"})),
             ("user", json!("u-123")),
-            ("store", json!(true)),
             ("service_tier", json!("auto")),
             ("prompt_cache_key", json!("pk")),
             ("cache_control", json!({"type": "ephemeral"})),
