@@ -184,6 +184,34 @@ async fn stats_disabled_gated_routes_fall_through_to_upstream() {
     );
 }
 
+/// Per-project savings and the Codex quota are operator data: a caller the
+/// dashboard gate refuses (here a non-loopback `Host`, as a rebinding page
+/// would send) gets the aggregates without them (upstream `5d44855c`).
+#[tokio::test]
+async fn stats_withholds_projects_and_codex_quota_from_untrusted_callers() {
+    let upstream = MockServer::start().await;
+    let proxy = start_proxy_with(&upstream.uri(), |_| {}).await;
+    let client = reqwest::Client::new();
+    let get = |host: Option<&'static str>| {
+        let mut req = client.get(format!("{}/stats", proxy.url()));
+        if let Some(h) = host {
+            req = req.header("host", h);
+        }
+        async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+
+    let local = get(None).await;
+    assert!(local.get("codex_rate_limits").is_some());
+    assert!(local["persistent_savings"].get("projects").is_some());
+
+    let remote = get(Some("attacker.example")).await;
+    assert!(remote.get("codex_rate_limits").is_none(), "{remote}");
+    assert!(remote["persistent_savings"].get("projects").is_none());
+    // Aggregates stay public.
+    assert!(remote["persistent_savings"].get("lifetime").is_some());
+    assert!(remote.get("cost").is_some());
+}
+
 #[tokio::test]
 async fn anthropic_non_streaming_response_records_usage() {
     let upstream = MockServer::start().await;

@@ -25,11 +25,11 @@ pub async fn handle_stats(
 ) -> Json<serde_json::Value> {
     let cost_stats = state.cost_tracker.stats();
     let savings_preview = state.savings_tracker.stats_preview(20);
-    // Per-request metadata (ids, providers, models, errors) is sensitive:
-    // loopback callers see recent rows; network callers only with an
-    // explicit dashboard-CIDR grant plus same-origin provenance. Aggregates
-    // below are served to everyone (port of upstream's `include_sensitive`
-    // split). Per-row tool-schema component (upstream `server.py:4180`):
+    // Per-request metadata (ids, providers, models, errors), per-project
+    // savings and the Codex quota are sensitive: loopback callers see them;
+    // network callers only with an explicit dashboard-CIDR grant plus
+    // same-origin provenance. Aggregates below are served to everyone
+    // (port of upstream's `include_sensitive` split). Per-row tool-schema component (upstream `server.py:4180`):
     // rows stay message-only by design (`tokens_saved` untouched); the
     // additive deferral/hook-shrink share rides alongside so readers can
     // headline without guessing.
@@ -154,6 +154,18 @@ pub async fn handle_stats(
             .snapshot()
             .map(|s| s.to_json()),
     });
+    // Per-project savings name the operator's working directories, and the
+    // Codex quota is account data: same tier as the recent rows above
+    // (upstream `5d44855c`). /stats-lifetime gates `projects` the same way.
+    if !can_view && let Some(obj) = val.as_object_mut() {
+        obj.remove("codex_rate_limits");
+        if let Some(preview) = obj
+            .get_mut("persistent_savings")
+            .and_then(|v| v.as_object_mut())
+        {
+            preview.remove("projects");
+        }
+    }
     // Native savings ledger (upstream stats feature): merge its payload in
     // when recording. Keys are disjoint from the tracker payload above
     // except `recent_requests`, where the fork's request-log rows win —
