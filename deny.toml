@@ -10,6 +10,12 @@ ignore = [
     # pulled in by fastembed and image (ml feature), so nothing of it ships
     # at runtime.
     { id = "RUSTSEC-2024-0436", reason = "compile-time only, via fastembed/image" },
+    # chrono and humantime (which wraps it) are unmaintained, no known
+    # vulnerability. chrono also comes in through calamine and gcp_auth, so
+    # dropping it means a move to jiff or time across both crates and both
+    # dependencies. Revisit when calamine and gcp_auth move.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no vuln; also via calamine, gcp_auth" },
+    { id = "RUSTSEC-2026-0542", reason = "unmaintained, no vuln; wraps chrono" },
 ]
 
 [licenses]
