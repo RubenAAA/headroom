@@ -187,25 +187,55 @@ Two reviews of the ported commits, then fixes:
 - `9d6add56`: `into_response` kept under the complexity bar; the
   `--compression-mode` help describes the wider live zone.
 
-Left open:
+Second round, on the items left open after the first:
+
+- `ff590908`: a non-ASCII `x-headroom-base-url` on Gemini routes answers
+  400 instead of falling back to the default upstream with the client's
+  key. A TLS error after the request went out answers 502 with no
+  `Retry-After`, as upstream `854a6965`; `096d95b6` does the same for the
+  routed replay and Zen-hold re-sends. The Vertex non-Google refusal names
+  `--vertex-allow-non-google-upstream`, and startup warns when it would
+  refuse.
+- `01fd9fe2`: tail placement and the client-marker count see
+  `cache_control` nested in `tool_result` content, so such a client stays
+  within four markers. Claude Code sends none; its bytes are unchanged.
+  Also the lossless half of `c21b0813`: cold recompaction skips read
+  lifecycle under `--lossless`; read maturation knows the hashless notice.
+  Upstream's cold recompaction now never runs read lifecycle (its router
+  is lossless); ours still does when not `--lossless`, to keep cold-turn
+  bytes as they were.
+- `682c2343`: the `aws-*` part of upstream's cargo group `8c206ddf`, which
+  the merge had missed.
+- `0ef117ab`: `cargo deny` ignores RUSTSEC-2026-0543/0542 (`chrono`,
+  `humantime` unmaintained, no vulnerability, no fixed release; `chrono`
+  also comes through `calamine` and `gcp_auth`). They failed the pre-push
+  gate on `main` too.
+- `32d88852`: port of `cbcf8d8d`, the pre-push gate skips a delete-only
+  push.
+
+Declined, with reason:
 
 - A failed or incomplete WS turn's usage lands in the next turn's outcome.
   Upstream does the same on purpose: the tokens were billed.
-- Nested `cache_control` markers are invisible to breakpoint counting and
-  replay (`prefix_replay/breakpoints.rs:471`). Claude Code sends none.
-- One ML deadline per request is spent oldest message first now that the
-  live zone spans several messages.
-- `resolve_gemini_upstream` reads a non-ASCII header as absent; a TLS error
-  after the handshake answers 503 with `Retry-After`, where Python answers
-  502.
-- The origin list is read from the environment on each request; a listed
-  origin still cannot make preflighted requests.
-- `--enable-vertex-native` on the default upstream answers 502 unless
-  `--vertex-allow-non-google-upstream` is also set.
-- `e15e342d`'s upstream header is 102 characters, so `make ci-precheck`'s
-  commitlint step fails on the merge range. Upstream history, left as is.
-- `cargo deny` flags `chrono` and `humantime` as unmaintained
-  (RUSTSEC-2026-0543, -0542); same versions as `main`.
+- One ML deadline per request is spent oldest message first in
+  `live_zone`. Production runs `all_messages`.
+- The origin list is read from the environment per request (cheap); a
+  listed origin cannot make preflighted requests (no client needs it).
+- `e15e342d`'s header is 102 characters, so `make ci-precheck`'s commitlint
+  step fails on this merge range. Upstream history.
+- `00436a8b` dollar range (a feature), `pyo3` 0.30 (optional),
+  `a3afd43e` shaper default L2 → L3 (policy; ours stays L2).
+- `45713906` partial: `HfTokenizer::from_pretrained`
+  (`tokenizer/hf_impl.rs:128`) downloads `main` unpinned, but nothing in
+  the proxy calls it.
+- `cache_key_fingerprint` in `proxy/replay.rs` counts only top-level
+  markers; logging only.
+
+An independent audit confirmed all 32 ALREADY-THERE calls (one partial,
+above) and 110 of the 116 commits this doc does not name as N/A; the rest
+are `cbcf8d8d`, `a3afd43e`, `5df3d946`, `8c206ddf` (handled above), and
+`d320ad53`, `70ba7213` (already there). `f5c42176`'s `hide_env_values`
+landed in `8f3592ff`.
 
 ## ALREADY-THERE
 
