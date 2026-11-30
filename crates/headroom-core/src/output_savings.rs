@@ -745,6 +745,17 @@ const CONVERSATION_LABEL_CHARS: usize = 12;
 // request, so its presence is the per-request proof that shaping happened.
 const SHAPED_LABEL_PREFIX: &str = "output_shaper:verbosity:";
 
+/// The verbosity level a request was shaped at, from its
+/// `output_shaper:verbosity:L<n>` label, or `None` if it was not shaped.
+fn shaped_level(labels: &[String]) -> Option<i32> {
+    labels.iter().find_map(|l| {
+        l.strip_prefix(SHAPED_LABEL_PREFIX)?
+            .strip_prefix('L')?
+            .parse()
+            .ok()
+    })
+}
+
 /// Encode (arm, stratum) as a transforms_applied label.
 pub fn stratum_label(arm: &str, key: &str) -> String {
     let prefix = if arm == "treatment" {
@@ -863,6 +874,13 @@ impl SavingsRecorder {
     /// `baseline_mean(stratum) - output_tokens`; 0 for control, unknown
     /// strata, or when no shaping label is present.
     ///
+    /// The treatment stratum label is attached before shaping is attempted,
+    /// so it alone does not prove a request was steered (level 0, a
+    /// non-array `system`). As in [`Self::record_from_labels`], only an
+    /// `output_shaper:verbosity:L<n>` label does (upstream `00436a8b`). Zero
+    /// output means the provider reported no usage, not a silent reply, so
+    /// it books nothing either.
+    ///
     /// Read-only: unlike [`Self::record_from_labels`] it does not mutate the
     /// ledger, so the two compose without double-counting.
     ///
@@ -877,6 +895,9 @@ impl SavingsRecorder {
     /// that boundary explicit rather than relying on every downstream caller
     /// to reapply it.
     pub fn estimate_request_savings(&self, labels: &[String], output_tokens: i64) -> i64 {
+        if output_tokens <= 0 || shaped_level(labels).is_none() {
+            return 0;
+        }
         for label in labels {
             let Some((arm, key)) = parse_stratum_label(label) else {
                 continue;
@@ -1420,15 +1441,13 @@ mod tests {
         let key = "claude|b1|v2";
         let rec = recorder_with_baseline(dir.path().join("e.json"), key, &[90, 100, 110]);
         let treat = stratum_label("treatment", key);
+        let shaped = [treat.clone(), "output_shaper:verbosity:L2".to_string()];
         let ctrl = stratum_label("control", key);
 
         // Treatment: baseline mean 100 minus what we actually emitted.
-        assert_eq!(
-            rec.estimate_request_savings(std::slice::from_ref(&treat), 60),
-            40
-        );
+        assert_eq!(rec.estimate_request_savings(&shaped, 60), 40);
         // No saving when we matched or exceeded the baseline — never negative.
-        assert_eq!(rec.estimate_request_savings(&[treat], 100), 0);
+        assert_eq!(rec.estimate_request_savings(&shaped, 100), 0);
         // Control and unlabelled requests never claim a saving.
         assert_eq!(rec.estimate_request_savings(&[ctrl], 60), 0);
         assert_eq!(rec.estimate_request_savings(&[], 60), 0);
@@ -1437,6 +1456,34 @@ mod tests {
             rec.estimate_request_savings(&["router:something".to_string()], 60),
             0
         );
+    }
+
+    #[test]
+    fn unsteered_treatment_request_books_no_saving() {
+        // The treatment arm label lands before shaping is tried. A request
+        // the shaper left alone (level 0, unknown level, non-array `system`)
+        // carries no `output_shaper:verbosity:L<n>` label and saved nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let key = "claude|b1|v2";
+        let rec = recorder_with_baseline(dir.path().join("u.json"), key, &[90, 100, 110]);
+        let treat = stratum_label("treatment", key);
+        let conv = conversation_label("c1");
+
+        assert_eq!(
+            rec.estimate_request_savings(&[treat.clone(), conv.clone()], 60),
+            0
+        );
+        // A malformed level is not proof of shaping either.
+        let bogus = "output_shaper:verbosity:Lx".to_string();
+        assert_eq!(rec.estimate_request_savings(&[treat.clone(), bogus], 60), 0);
+        // Shaped, label on either side of the stratum label.
+        let shaped = "output_shaper:verbosity:L1".to_string();
+        assert_eq!(
+            rec.estimate_request_savings(&[shaped.clone(), treat.clone(), conv], 60),
+            40
+        );
+        // No reported usage is not a silent reply.
+        assert_eq!(rec.estimate_request_savings(&[treat, shaped], 0), 0);
     }
 
     #[test]
@@ -1450,7 +1497,13 @@ mod tests {
             let st = rec.state.lock().unwrap();
             serde_json::to_string(&st.ledger).unwrap()
         };
-        rec.estimate_request_savings(&[stratum_label("treatment", key)], 60);
+        rec.estimate_request_savings(
+            &[
+                stratum_label("treatment", key),
+                "output_shaper:verbosity:L2".to_string(),
+            ],
+            60,
+        );
         let after = {
             let st = rec.state.lock().unwrap();
             serde_json::to_string(&st.ledger).unwrap()
@@ -1465,13 +1518,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let key = "m|b|v";
         let rec = recorder_with_baseline(dir.path().join("r.json"), key, &[100, 101]);
-        let treat = stratum_label("treatment", key);
+        let treat = [
+            stratum_label("treatment", key),
+            "output_shaper:verbosity:L2".to_string(),
+        ];
         // mean = 100.5
-        assert_eq!(
-            rec.estimate_request_savings(std::slice::from_ref(&treat), 100),
-            0
-        );
-        assert_eq!(rec.estimate_request_savings(&[treat], 99), 2);
+        assert_eq!(rec.estimate_request_savings(&treat, 100), 0);
+        assert_eq!(rec.estimate_request_savings(&treat, 99), 2);
     }
 
     #[test]
@@ -1482,10 +1535,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rec =
             recorder_with_baseline(dir.path().join("f.json"), "claude|b1|v2", &[90, 100, 110]);
+        let shaped = "output_shaper:verbosity:L2".to_string();
         let sibling = stratum_label("treatment", "claude|b1|v9");
-        assert_eq!(rec.estimate_request_savings(&[sibling], 60), 40);
+        assert_eq!(
+            rec.estimate_request_savings(&[sibling, shaped.clone()], 60),
+            40
+        );
         let other = stratum_label("treatment", "zz|b|v");
-        assert_eq!(rec.estimate_request_savings(&[other], 60), 0);
+        assert_eq!(rec.estimate_request_savings(&[other, shaped], 60), 0);
     }
 
     /// A truncating write leaves a half-file behind on a crash, and `load`
