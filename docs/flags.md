@@ -939,7 +939,7 @@ Options:
           
           A Zen 429 kills the Claude Code turn (and its subagents) the moment it arrives, but it is also the signal `zen-rotate-watch.sh` rotates the VPN exit on (cooldown 120s, drain up to 90s). With the hold on, the proxy waits — bounded by `--retry-zen-hold-budget-ms` — so the turn lands on the fresh exit instead of dying before the rotation.
           
-          [env: HEADROOM_RETRY_ZEN_HOLD=]
+          [env: HEADROOM_RETRY_ZEN_HOLD=false]
           [default: true]
           [possible values: true, false]
 
