@@ -47,17 +47,20 @@ pub(crate) fn classify_upstream(upstream: &url::Url, is_chatgpt_auth: bool) -> U
     }
 }
 
-/// The configured base without a trailing slash or `/v1`, so callers append
-/// exactly one `/v1/...` path. Upstreams may be configured either as the API
-/// root (`https://api.openai.com`) or already including `/v1` — without the
-/// strip the latter doubles into `.../v1/v1/chat/completions`, which
-/// OpenAI 404s on. Single site: translation and the sidecar shared
-/// copy-pasted variants before.
-pub(crate) fn strip_v1_base(upstream: &url::Url) -> &str {
-    upstream
-        .as_str()
-        .trim_end_matches('/')
-        .trim_end_matches("/v1")
+/// The OpenAI-compatible endpoint `/v1{rest}` under the configured base.
+/// Upstreams may be configured as the API root (`https://api.openai.com`) or
+/// already carrying a version: `/v1`, or a vendor's own such as Zhipu's
+/// `/api/paas/v4`. A versioned base keeps its version and gets `rest` alone;
+/// appending `/v1` would give `.../v1/v1/...` or `.../v4/v1/...`, which
+/// 404 (upstream `92165d26`). Single site: translation and the sidecar
+/// shared copy-pasted variants before.
+pub(crate) fn v1_endpoint(upstream: &url::Url, rest: &str) -> String {
+    let base = upstream.as_str().trim_end_matches('/');
+    if crate::upstream_path::ends_in_version_segment(upstream.path()) {
+        format!("{base}{rest}")
+    } else {
+        format!("{base}/v1{rest}")
+    }
 }
 
 impl UpstreamKind {
@@ -65,7 +68,7 @@ impl UpstreamKind {
     pub(crate) fn responses_url(&self, upstream: &url::Url) -> String {
         match self {
             UpstreamKind::ChatGptSubscription => crate::codex::codex_endpoint().to_string(),
-            _ => format!("{}/v1/responses", strip_v1_base(upstream)),
+            _ => v1_endpoint(upstream, "/responses"),
         }
     }
 
@@ -74,7 +77,7 @@ impl UpstreamKind {
     /// target serves chat-completions today (see
     /// [`warn_ambiguous_codex`](UpstreamKind::warn_ambiguous_codex)).
     pub(crate) fn chat_url(&self, upstream: &url::Url) -> String {
-        format!("{}/v1/chat/completions", strip_v1_base(upstream))
+        v1_endpoint(upstream, "/chat/completions")
     }
 
     /// True when a Chat-shaped request on this upstream is an ambiguous
@@ -778,6 +781,27 @@ mod tests {
 
     fn header(h: &HeaderMap, name: &str) -> Option<String> {
         h.get(name).and_then(|v| v.to_str().ok()).map(String::from)
+    }
+
+    /// Upstream `92165d26`: a vendor base with its own version (Zhipu's
+    /// `/api/paas/v4`) keeps it, with no `/v1` stacked on.
+    #[test]
+    fn versioned_base_keeps_its_own_version() {
+        let zhipu: url::Url = "https://open.bigmodel.cn/api/paas/v4".parse().unwrap();
+        let generic = classify_upstream(&zhipu, false);
+        assert_eq!(
+            generic.chat_url(&zhipu),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            generic.responses_url(&zhipu),
+            "https://open.bigmodel.cn/api/paas/v4/responses"
+        );
+        let unversioned: url::Url = "https://gw.example/api".parse().unwrap();
+        assert_eq!(
+            generic.chat_url(&unversioned),
+            "https://gw.example/api/v1/chat/completions"
+        );
     }
 
     #[test]

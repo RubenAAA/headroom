@@ -154,10 +154,7 @@ pub(crate) async fn try_routed_sidecar(
     }
     let (upstream_url, openai_bytes) = match target.as_deref() {
         Some(target) => (
-            format!(
-                "{}/v1/responses",
-                crate::routed::quirks::strip_v1_base(&upstream)
-            ),
+            crate::routed::quirks::v1_endpoint(&upstream, "/responses"),
             sidecar_request_bytes(&shrunk, target, &upstream)?,
         ),
         None => (
