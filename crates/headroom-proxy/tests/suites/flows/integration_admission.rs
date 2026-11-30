@@ -90,6 +90,46 @@ async fn request_rate_limits_messages_per_credential() {
     proxy.shutdown().await;
 }
 
+/// Gemini `countTokens` counts against the request rate (upstream
+/// `c2292ed0`); it generates nothing, so a spent budget does not refuse it.
+#[tokio::test]
+async fn request_rate_limits_gemini_count_tokens_but_not_the_budget() {
+    let upstream = ok_upstream().await;
+    let proxy = start_proxy_with_state(
+        &upstream.uri(),
+        |c| {
+            c.rate_limit_enabled = true;
+            c.rate_limit_rpm = 2;
+            c.budget_limit_usd = Some(0.01);
+        },
+        |state| {
+            state.cost_tracker.record_tokens(
+                "claude-sonnet-4",
+                &headroom_core::cost_tracker::TokenRecord {
+                    tokens_sent: 1_000_000,
+                    uncached_tokens: 1_000_000,
+                    ..Default::default()
+                },
+            );
+            state
+        },
+    )
+    .await;
+    let url = format!("{}/v1beta/models/gemini-2.5-pro:countTokens", proxy.url());
+    let body = json!({"contents": [{"parts": [{"text": "hi"}]}]});
+
+    for _ in 0..2 {
+        assert_eq!(post(&url, "key-a", &body).await.status(), 200);
+    }
+    let refused = post(&url, "key-a", &body).await;
+    assert_eq!(refused.status(), 429);
+    let message: Value = refused.json().await.unwrap();
+    let message = message["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("Request rate limited"), "{message}");
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 2);
+    proxy.shutdown().await;
+}
+
 /// A request larger than the whole token bucket is admitted once, not
 /// refused forever, and the debt it leaves refuses the next one.
 #[tokio::test]

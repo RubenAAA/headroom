@@ -3,11 +3,12 @@
 //! One middleware in front of every generation route — Anthropic Messages
 //! (plain and Foundry), OpenAI Chat Completions and Responses, Gemini
 //! `generateContent`, and Anthropic on Bedrock and Vertex — so no route can
-//! skip a limit. Upstream enforced these
-//! per handler and missed routes more than once (`138736c9` found TPM never
-//! checked, `f734c573` found the budget checked on Anthropic only). Here
-//! `/v1/messages` usually reaches the catch-all rather than a handler, which
-//! is another reason the gate sits in front of routing.
+//! skip a limit. Gemini `countTokens` counts against the request rate only.
+//! Upstream enforced these per handler and missed routes more than once
+//! (`138736c9` found TPM never checked, `f734c573` found the budget checked
+//! on Anthropic only). Here `/v1/messages` usually reaches the catch-all
+//! rather than a handler, which is another reason the gate sits in front of
+//! routing.
 //!
 //! Everything is off unless configured: an RPM or TPM of 0 is unlimited, and
 //! without `--budget-limit-usd` the budget always allows. Internal
@@ -62,6 +63,15 @@ fn vertex_model(path: &str) -> Option<&str> {
 fn gemini_generate_model(path: &str) -> Option<&str> {
     let (model, action) = path.strip_prefix("/v1beta/models/")?.split_once(':')?;
     matches!(action, "generateContent" | "streamGenerateContent").then_some(model)
+}
+
+/// Gemini `countTokens` (`/v1beta/models/<model>:countTokens`). It generates
+/// nothing, so neither the budget nor the token rate applies, but each call
+/// still counts against the request rate (upstream `c2292ed0`).
+fn is_request_rate_only_path(path: &str) -> bool {
+    path.strip_prefix("/v1beta/models/")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(_, action)| action == "countTokens")
 }
 
 /// The bucket a caller's requests count against (port of upstream
@@ -269,7 +279,8 @@ pub(crate) async fn admission_gate(
     req: Request,
     next: Next,
 ) -> Response {
-    if req.method() != Method::POST || !is_generation_path(req.uri().path()) {
+    let rate_only = is_request_rate_only_path(req.uri().path());
+    if req.method() != Method::POST || !(rate_only || is_generation_path(req.uri().path())) {
         return next.run(req).await;
     }
     let limiter = state.rate_limiter.clone();
@@ -300,6 +311,9 @@ pub(crate) async fn admission_gate(
         if !r.allowed {
             return rate_limited(&state, req.uri().path(), "Request", r.wait_seconds);
         }
+    }
+    if rate_only {
+        return next.run(req).await;
     }
     if let Some(refusal) = budget_refusal(&state) {
         return refusal;
