@@ -130,11 +130,11 @@ pub fn compute_cache_partition(headers: &HeaderMap) -> String {
 /// replaced, plus the leading `partition` member: insertion order is
 /// `partition`, `model`, `messages`, then `extra` in
 /// map order, with compact separators and `serde_json` escaping
-/// throughout. `cache_control` members are dropped at any depth; the
-/// marker comment from the old tree walker still applies — a moving
-/// breakpoint must not change the key. The one exception is a key of a
-/// JSON Schema `properties` object, where `cache_control` is a
-/// user-defined property name, not a marker (upstream `b84c4c9f`).
+/// throughout. `cache_control` members are dropped at request-structure
+/// positions (content blocks, `system` entries, tool definitions): a moving
+/// breakpoint must not change the key. Under the keys in
+/// [`LITERAL_PAYLOAD_FIELDS`] the value is written verbatim instead (upstream
+/// `327d9241`).
 fn normalized_key_json(
     partition: &str,
     messages: &[&Value],
@@ -142,17 +142,13 @@ fn normalized_key_json(
     extra: &[(&str, &Value)],
 ) -> Vec<u8> {
     use std::io::Write as _;
-    fn write_stripped<W: std::io::Write>(
-        w: &mut W,
-        v: &Value,
-        in_properties: bool,
-    ) -> std::io::Result<()> {
+    fn write_stripped<W: std::io::Write>(w: &mut W, v: &Value) -> std::io::Result<()> {
         match v {
             Value::Object(map) => {
                 write!(w, "{{")?;
                 let mut first = true;
                 for (k, child) in map.iter() {
-                    if k.as_str() == "cache_control" && !in_properties {
+                    if k.as_str() == "cache_control" {
                         continue;
                     }
                     if !first {
@@ -161,7 +157,13 @@ fn normalized_key_json(
                     first = false;
                     serde_json::to_writer(&mut *w, &k)?;
                     write!(w, ":")?;
-                    write_stripped(w, child, k.as_str() == "properties")?;
+                    if LITERAL_PAYLOAD_FIELDS.contains(&k.as_str()) {
+                        // Compact `serde_json` output, byte-identical to
+                        // what the walker writes for a marker-free value.
+                        serde_json::to_writer(&mut *w, child)?;
+                    } else {
+                        write_stripped(w, child)?;
+                    }
                 }
                 write!(w, "}}")
             }
@@ -171,7 +173,7 @@ fn normalized_key_json(
                     if i > 0 {
                         write!(w, ",")?;
                     }
-                    write_stripped(w, item, false)?;
+                    write_stripped(w, item)?;
                 }
                 write!(w, "]")
             }
@@ -200,33 +202,65 @@ fn normalized_key_json(
             if i > 0 {
                 write!(out, ",")?;
             }
-            write_stripped(&mut out, msg, false)?;
+            write_stripped(&mut out, msg)?;
         }
         write!(out, "]")?;
         for (k, v) in extra.iter().copied() {
             write!(out, ",")?;
             serde_json::to_writer(&mut out, &k)?;
             write!(out, ":")?;
-            write_stripped(&mut out, v, false)?;
+            write_stripped(&mut out, v)?;
         }
         write!(out, "}}")
     })();
     out
 }
 
-/// Fields besides the turn array that change the answer, and so have to
-/// change the key. `instructions` is the Responses API's system prompt —
-/// the counterpart of Anthropic's `system`.
-const KEY_EXTRA_FIELDS: &[&str] = &[
-    "system",
-    "instructions",
-    "tools",
-    "tool_choice",
-    "temperature",
-    "top_p",
-    "top_k",
-    "max_tokens",
-    "stop",
+/// Keys whose value is model-visible payload, not request structure: tool
+/// call arguments, JSON Schema bodies, and their literal values. A
+/// `cache_control` inside them is application data the model reads, so two
+/// requests differing there can get different replies and must not share a
+/// key. Port of upstream `327d9241` (`_LITERAL_PAYLOAD_FIELDS`), which
+/// widened the old `properties`-only exception (upstream `b84c4c9f`).
+const LITERAL_PAYLOAD_FIELDS: &[&str] = &[
+    "arguments",    // OpenAI tool call arguments (object or JSON string)
+    "const",        // JSON Schema literal
+    "default",      // JSON Schema literal
+    "enum",         // JSON Schema literals
+    "example",      // JSON Schema literal
+    "examples",     // JSON Schema literals
+    "input",        // Anthropic `tool_use` input
+    "input_schema", // Anthropic tool definition schema
+    "parameters",   // OpenAI tool definition schema
+    "properties",   // JSON Schema property names and their schemas
+    "schema",       // OpenAI `response_format.json_schema.schema`
+    "text",         // content-block text, when sent as structured data
+];
+
+/// Top-level body fields left out of the key; every other field is keyed.
+///
+/// A denylist, not an allowlist. The old allowlist named nine fields and
+/// missed `thinking`, `output_config`, `stop_sequences`, `response_format`,
+/// `seed`, `audio`, `reasoning`, `previous_response_id` and more, so
+/// non-streaming requests that differed only there were served one another's
+/// reply. Upstream keeps per-handler allowlists and patches them one field at
+/// a time (`3510d80e` added `audio`); providers add answer-shaping fields
+/// faster than a list can follow. An unlisted field here costs at worst a
+/// cache hit, while one missing from an allowlist returns a wrong answer.
+/// Only fields that cannot change the generated reply belong here.
+const KEY_SKIP_FIELDS: &[&str] = &[
+    "model",                  // keyed on its own
+    "messages",               // the turn array, keyed on its own
+    "stream",                 // only non-streaming requests reach the cache
+    "stream_options",         // streaming-only
+    "metadata",               // caller bookkeeping (`user_id`), upstream skips it
+    "user",                   // abuse-tracking id
+    "safety_identifier",      // abuse-tracking id
+    "store",                  // server-side retention
+    "service_tier",           // billing lane, upstream skips it
+    "prompt_cache_key",       // provider prompt-cache routing hint
+    "prompt_cache_retention", // provider prompt-cache TTL
+    "cache_control",          // Anthropic top-level automatic-caching marker
 ];
 
 /// The turn array and extra fields a cache key has to cover, or `None` when
@@ -261,19 +295,30 @@ pub fn cache_key_inputs<'a>(
     parsed: &'a Value,
     upstream: &'a Value,
 ) -> Option<(Vec<&'a Value>, Vec<(&'a str, &'a Value)>)> {
-    let turns: Vec<&Value> = match parsed.get("messages").or_else(|| parsed.get("input")) {
+    let turn_field = if parsed.get("messages").is_some() {
+        "messages"
+    } else {
+        "input"
+    };
+    let turns: Vec<&Value> = match parsed.get(turn_field) {
         Some(Value::Array(items)) => items.iter().collect(),
         // `input` may also be a bare string rather than an array of items.
         Some(s @ Value::String(_)) => vec![s],
         _ => return None,
     };
 
-    let mut extra = vec![("upstream_base_url", upstream)];
-    for key in KEY_EXTRA_FIELDS {
-        if let Some(val) = parsed.get(*key) {
-            extra.push((*key, val));
-        }
-    }
+    let mut fields: Vec<(&str, &Value)> = parsed
+        .as_object()?
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .filter(|(k, _)| *k != turn_field && !KEY_SKIP_FIELDS.contains(k))
+        .collect();
+    // `preserve_order` keeps the client's field order; sort so the same
+    // fields sent in another order still hit.
+    fields.sort_unstable_by_key(|(k, _)| *k);
+    let mut extra = Vec::with_capacity(fields.len() + 1);
+    extra.push(("upstream_base_url", upstream));
+    extra.extend(fields);
     Some((turns, extra))
 }
 
@@ -939,8 +984,9 @@ mod cache_key_marker_tests {
     }
 
     /// `cache_control` as a tool-schema property name is content: two tool
-    /// lists that differ only by it must not share a cached response. A real
-    /// marker on the property's own schema is still dropped.
+    /// lists that differ only by it must not share a cached response. Inside
+    /// a schema a nested `cache_control` is schema data too, not a marker
+    /// (upstream `327d9241`), so it also changes the key.
     #[test]
     fn a_schema_property_named_cache_control_changes_the_key() {
         let schema = |props: Value| {
@@ -960,6 +1006,244 @@ mod cache_key_marker_tests {
             )
         };
         assert_ne!(key(&without), key(&with));
-        assert_eq!(key(&with), key(&marked));
+        assert_ne!(key(&with), key(&marked));
+    }
+}
+
+#[cfg(test)]
+mod cache_key_field_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Key a whole request body the way the forward path does.
+    fn body_key(body: &Value) -> String {
+        let upstream = json!("https://api.example.test/v1/messages");
+        let (turns, extra) = cache_key_inputs(body, &upstream).expect("keyable body");
+        SemanticCache::compute_key(ANONYMOUS_PARTITION, &turns, "m", &extra)
+    }
+
+    fn base() -> Value {
+        json!({
+            "model": "m",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hello"}],
+        })
+    }
+
+    fn with(field: &str, value: Value) -> Value {
+        let mut b = base();
+        b[field] = value;
+        b
+    }
+
+    /// Two bodies identical but for one answer-shaping field must not share a
+    /// cached reply (upstream `3510d80e` audio, plus the Anthropic and OpenAI
+    /// fields the old allowlist missed).
+    #[test]
+    fn answer_shaping_fields_change_the_key() {
+        let cases: &[(&str, Value, Value)] = &[
+            (
+                "thinking",
+                json!({"type": "enabled", "budget_tokens": 1024}),
+                json!({"type": "disabled"}),
+            ),
+            (
+                "output_config",
+                json!({"effort": "low"}),
+                json!({"effort": "high"}),
+            ),
+            ("stop_sequences", json!(["A"]), json!(["B"])),
+            (
+                "response_format",
+                json!({"type": "json_object"}),
+                json!({"type": "text"}),
+            ),
+            ("seed", json!(1), json!(2)),
+            ("n", json!(1), json!(2)),
+            (
+                "audio",
+                json!({"voice": "alloy", "format": "wav"}),
+                json!({"voice": "verse", "format": "wav"}),
+            ),
+            (
+                "audio",
+                json!({"voice": "alloy", "format": "wav"}),
+                json!({"voice": "alloy", "format": "mp3"}),
+            ),
+            ("modalities", json!(["text"]), json!(["text", "audio"])),
+            ("reasoning_effort", json!("low"), json!("high")),
+            (
+                "reasoning",
+                json!({"effort": "low"}),
+                json!({"effort": "high"}),
+            ),
+            (
+                "text",
+                json!({"format": {"type": "text"}}),
+                json!({"format": {"type": "json_object"}}),
+            ),
+            ("max_output_tokens", json!(10), json!(20)),
+            ("max_completion_tokens", json!(10), json!(20)),
+            ("previous_response_id", json!("resp_a"), json!("resp_b")),
+        ];
+        for (field, a, b) in cases {
+            assert_ne!(
+                body_key(&with(field, a.clone())),
+                body_key(&with(field, b.clone())),
+                "{field}: {a} vs {b}"
+            );
+            assert_ne!(
+                body_key(&base()),
+                body_key(&with(field, a.clone())),
+                "{field} present vs absent"
+            );
+        }
+    }
+
+    /// Transport and bookkeeping fields do not change the reply, so they must
+    /// not split the key.
+    #[test]
+    fn transport_fields_do_not_change_the_key() {
+        let k = body_key(&base());
+        for (field, value) in [
+            ("stream", json!(false)),
+            ("metadata", json!({"user_id": "u-123"})),
+            ("user", json!("u-123")),
+            ("store", json!(true)),
+            ("service_tier", json!("auto")),
+            ("prompt_cache_key", json!("pk")),
+            ("cache_control", json!({"type": "ephemeral"})),
+        ] {
+            assert_eq!(k, body_key(&with(field, value)), "{field}");
+        }
+    }
+
+    /// Top-level field order is client noise, not content.
+    #[test]
+    fn top_level_field_order_does_not_change_the_key() {
+        let a: Value = serde_json::from_str(
+            r#"{"model":"m","seed":1,"temperature":0.5,"messages":[{"role":"user","content":"x"}]}"#,
+        )
+        .unwrap();
+        let b: Value = serde_json::from_str(
+            r#"{"messages":[{"role":"user","content":"x"}],"temperature":0.5,"model":"m","seed":1}"#,
+        )
+        .unwrap();
+        assert_eq!(body_key(&a), body_key(&b));
+    }
+
+    /// Upstream `327d9241`: `cache_control` inside tool-call input, tool
+    /// schemas, and `enum`/`const`/`default` values is data the model sees.
+    /// Requests that differ there must not share a key; block-level markers
+    /// are still dropped.
+    #[test]
+    fn literal_cache_control_in_payload_changes_the_key() {
+        let tool_use = |input: Value| {
+            let mut b = base();
+            b["messages"] = json!([
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "cfg", "input": input,
+                     "cache_control": {"type": "ephemeral"}}
+                ]},
+            ]);
+            b
+        };
+        assert_ne!(
+            body_key(&tool_use(json!({"cache_control": "on"}))),
+            body_key(&tool_use(json!({"cache_control": "off"}))),
+            "tool_use input"
+        );
+        assert_ne!(
+            body_key(&tool_use(json!({"cache_control": "on"}))),
+            body_key(&tool_use(json!({}))),
+            "tool_use input present vs absent"
+        );
+
+        let openai_call = |args: Value| {
+            let mut b = base();
+            b["messages"] = json!([{"role": "assistant", "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "cfg", "arguments": args}}
+            ]}]);
+            b
+        };
+        assert_ne!(
+            body_key(&openai_call(json!({"cache_control": 1}))),
+            body_key(&openai_call(json!({"cache_control": 2}))),
+            "structured arguments"
+        );
+
+        let tool_schema = |prop: Value| {
+            with(
+                "tools",
+                json!([{"name": "cfg", "input_schema": {"type": "object",
+                    "properties": {"mode": prop}}}]),
+            )
+        };
+        for (what, a, b) in [
+            (
+                "enum",
+                json!({"enum": [{"cache_control": "a"}]}),
+                json!({"enum": [{"cache_control": "b"}]}),
+            ),
+            (
+                "const",
+                json!({"const": {"cache_control": "a"}}),
+                json!({"const": {"cache_control": "b"}}),
+            ),
+            (
+                "default",
+                json!({"default": {"cache_control": "a"}}),
+                json!({"default": {}}),
+            ),
+            (
+                "nested schema",
+                json!({"type": "object", "cache_control": {"type": "ephemeral"}}),
+                json!({"type": "object"}),
+            ),
+        ] {
+            assert_ne!(
+                body_key(&tool_schema(a)),
+                body_key(&tool_schema(b)),
+                "{what}"
+            );
+        }
+
+        let rf = |default: Value| {
+            with(
+                "response_format",
+                json!({"type": "json_schema", "json_schema": {"name": "x",
+                    "schema": {"type": "object", "default": default}}}),
+            )
+        };
+        assert_ne!(
+            body_key(&rf(json!({"cache_control": 1}))),
+            body_key(&rf(json!({}))),
+            "response_format schema"
+        );
+    }
+
+    /// Block-level markers on system entries, content blocks and tool
+    /// definitions stay out of the key: a moved breakpoint is not new content.
+    #[test]
+    fn block_level_markers_still_do_not_change_the_key() {
+        let body = |marked: bool| {
+            let cc = || json!({"type": "ephemeral"});
+            let mut sys = json!({"type": "text", "text": "be brief"});
+            let mut block = json!({"type": "text", "text": "hello"});
+            let mut tool = json!({"name": "cfg", "input_schema": {"type": "object"}});
+            if marked {
+                sys["cache_control"] = cc();
+                block["cache_control"] = cc();
+                tool["cache_control"] = cc();
+            }
+            let mut b = base();
+            b["system"] = json!([sys]);
+            b["messages"] = json!([{"role": "user", "content": [block]}]);
+            b["tools"] = json!([tool]);
+            b
+        };
+        assert_eq!(body_key(&body(true)), body_key(&body(false)));
     }
 }
