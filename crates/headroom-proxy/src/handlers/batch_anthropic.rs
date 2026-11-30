@@ -757,6 +757,14 @@ async fn run_anthropic_continuation(
             Value::Array(current_messages.clone()),
         );
         body.insert("max_tokens".to_string(), max_tokens.clone());
+        // Upstream `6f9291f7`: the first reply was conditioned on the
+        // request's `system` prompt (string or block list), so replay it
+        // verbatim. Omit it when never captured; Anthropic rejects `null`.
+        if let Some(system) = request_context.extras.get("system")
+            && !system.is_null()
+        {
+            body.insert("system".to_string(), system.clone());
+        }
         if let Some(tools) = &request_context.tools
             && !tools.is_empty()
         {

@@ -471,3 +471,104 @@ async fn results_with_ccr_tool_call_runs_continuation() {
 
     proxy.shutdown().await;
 }
+
+/// Submit one batch request with `params`, fetch its results (one CCR
+/// `tool_use`), and return the body of the continuation POST the proxy
+/// sent to `/v1/messages`.
+async fn continuation_body_for(params: Value) -> Value {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages/batches"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"id":"batch_sys"}"#))
+        .mount(&upstream)
+        .await;
+    let continuation = mount_capture(
+        &upstream,
+        "POST",
+        "/v1/messages",
+        200,
+        r#"{"id":"msg_final","type":"message","role":"assistant","content":[{"type":"text","text":"final answer"}],"stop_reason":"end_turn"}"#,
+    )
+    .await;
+    let results_line = concat!(
+        "{\"custom_id\":\"req-sys\",\"result\":{\"type\":\"succeeded\",\"message\":",
+        "{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[",
+        "{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"headroom_retrieve\",\"input\":{\"hash\":\"abc123def456abc123def456\"}}",
+        "]}}}"
+    );
+    Mock::given(method("GET"))
+        .and(path("/v1/messages/batches/batch_sys/results"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(results_line))
+        .mount(&upstream)
+        .await;
+
+    let proxy = start_proxy_with(&upstream.uri(), |c| {
+        c.enable_batch_api = true;
+        c.compression_mode = headroom_proxy::config::CompressionMode::Off;
+    })
+    .await;
+    let client = reqwest::Client::new();
+    let create = client
+        .post(format!("{}/v1/messages/batches", proxy.url()))
+        .header("content-type", "application/json")
+        .header("x-api-key", "sk-test")
+        .body(
+            serde_json::to_vec(&json!({
+                "requests": [{"custom_id": "req-sys", "params": params}]
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), 200);
+    let resp = client
+        .get(format!(
+            "{}/v1/messages/batches/batch_sys/results",
+            proxy.url()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    proxy.shutdown().await;
+
+    let bytes = continuation
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("a continuation POST reached /v1/messages");
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// Upstream `6f9291f7`: the first batch reply was conditioned on the
+/// request's `system` prompt, so the CCR continuation must replay it
+/// verbatim, block list included.
+#[tokio::test]
+async fn ccr_continuation_replays_captured_system_prompt() {
+    let system = json!([
+        {"type": "text", "text": "You are an invoicing assistant."},
+        {"type": "text", "text": "Always add 20% VAT to totals.", "cache_control": {"type": "ephemeral"}}
+    ]);
+    let body = continuation_body_for(json!({
+        "model": "claude-3-5-sonnet-20241022",
+        "max_tokens": 256,
+        "system": system,
+        "messages": [{"role": "user", "content": "total for 100?"}]
+    }))
+    .await;
+    assert_eq!(body["system"], system);
+    assert_eq!(body["max_tokens"], 256);
+}
+
+/// No captured prompt → no `system` key at all (Anthropic rejects `null`).
+#[tokio::test]
+async fn ccr_continuation_omits_absent_system_prompt() {
+    let body = continuation_body_for(json!({
+        "model": "claude-3-5-sonnet-20241022",
+        "max_tokens": 256,
+        "messages": [{"role": "user", "content": "question"}]
+    }))
+    .await;
+    assert!(body.get("system").is_none(), "{body}");
+}
