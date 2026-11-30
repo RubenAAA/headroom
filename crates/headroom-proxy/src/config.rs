@@ -414,7 +414,8 @@ pub struct CliArgs {
     /// Compression mode policy for `/v1/messages`.
     ///
     /// `off`: byte-faithful passthrough on every request.
-    /// `live_zone`: compress blocks in the latest user message only.
+    /// `live_zone`: compress blocks in the user messages after the last
+    /// assistant turn.
     /// `all_messages`: compress eligible blocks in every user message,
     /// deterministically, so identical content yields identical bytes
     /// wherever it sits in the history.

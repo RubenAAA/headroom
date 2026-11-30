@@ -141,7 +141,7 @@ Options:
       --compression-mode <COMPRESSION_MODE>
           Compression mode policy for `/v1/messages`.
           
-          `off`: byte-faithful passthrough on every request. `live_zone`: compress blocks in the latest user message only. `all_messages`: compress eligible blocks in every user message, deterministically, so identical content yields identical bytes wherever it sits in the history.
+          `off`: byte-faithful passthrough on every request. `live_zone`: compress blocks in the user messages after the last assistant turn. `all_messages`: compress eligible blocks in every user message, deterministically, so identical content yields identical bytes wherever it sits in the history.
           
           Unset is not the same as `off`. When left unset the mode is resolved in [`Config::from_cli`]: `all_messages` if the interception path is on at all, `off` otherwise. Passing `--compression-mode off` explicitly always wins.
           

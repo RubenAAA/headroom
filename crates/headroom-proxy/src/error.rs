@@ -81,12 +81,18 @@ fn drop_url_query(e: &mut reqwest::Error) {
     }
 }
 
+impl ProxyError {
+    fn drop_upstream_url_query(&mut self) {
+        if let ProxyError::Upstream(e) = self {
+            drop_url_query(e);
+        }
+    }
+}
+
 impl IntoResponse for ProxyError {
     fn into_response(mut self) -> Response {
         // Every route's upstream failure is logged below; none may log a key.
-        if let ProxyError::Upstream(e) = &mut self {
-            drop_url_query(e);
-        }
+        self.drop_upstream_url_query();
         // Transport-exhausted turns are transient (VPN rotation RST, wifi
         // flap, corpse-pool first-write failure): 503 + Retry-After so the
         // client's standard retry fires instead of stalling the session.
