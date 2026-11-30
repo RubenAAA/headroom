@@ -56,7 +56,10 @@ fn is_loopback_origin(origin: &str) -> bool {
 
 fn is_listed(origin: &str, listed: &[String]) -> bool {
     let Some(normalized) = normalize_origin(origin) else {
-        return false;
+        // Not http(s)/ws(s) (`vscode-webview://…`, `app://…`): only an exact
+        // listing can allow it.
+        let origin = origin.trim();
+        return listed.iter().any(|a| a.trim().eq_ignore_ascii_case(origin));
     };
     listed
         .iter()
@@ -155,6 +158,17 @@ fn is_refused_browser_request(
             header_str("referer"),
             scheme,
         );
+    }
+    // DNS rebinding: once a page's hostname resolves to 127.0.0.1 its fetches
+    // are same-origin, so a GET carries no Origin and would pass. Browsers
+    // still send `Sec-Fetch-*` (CLIs never do), and the page's `Host` is its
+    // own hostname, not a loopback one.
+    let from_browser = headers.keys().any(|k| k.as_str().starts_with("sec-fetch-"));
+    if from_browser
+        && crate::loopback_guard::is_loopback_host(peer_host)
+        && !crate::loopback_guard::is_loopback_host_header(header_str("host"))
+    {
+        return true;
     }
     let lower = |name: &str| header_str(name).unwrap_or("").to_ascii_lowercase();
     lower("sec-fetch-site") == "cross-site" && lower("sec-fetch-mode") != "navigate"
@@ -303,19 +317,59 @@ mod tests {
             &[]
         ));
         // Same-site fetches and top-level navigations carry Sec-Fetch-Site too.
+        let host = ("host", "localhost:8787");
         assert!(!refused(
-            &[("sec-fetch-site", "same-origin")],
+            &[("sec-fetch-site", "same-origin"), host],
             "127.0.0.1",
             &[]
         ));
-        assert!(!refused(&[("sec-fetch-site", "none")], "127.0.0.1", &[]));
+        assert!(!refused(
+            &[("sec-fetch-site", "none"), host],
+            "127.0.0.1",
+            &[]
+        ));
         assert!(!refused(
             &[
                 ("sec-fetch-site", "cross-site"),
-                ("sec-fetch-mode", "navigate")
+                ("sec-fetch-mode", "navigate"),
+                host
             ],
             "127.0.0.1",
             &[],
+        ));
+    }
+
+    /// A rebound hostname makes the page same-origin: its GET carries no
+    /// Origin, but its `Host` is the page's own name and the browser still
+    /// sends `Sec-Fetch-*`.
+    #[test]
+    fn http_gate_refuses_a_rebound_hostname() {
+        let fetch = ("sec-fetch-site", "same-origin");
+        assert!(refused(
+            &[fetch, ("host", "rebind.example:8787")],
+            "127.0.0.1",
+            &[]
+        ));
+        assert!(refused(&[fetch], "127.0.0.1", &[]));
+        assert!(!refused(&[fetch, ("host", "[::1]:8787")], "::1", &[]));
+        // A CLI sends no Sec-Fetch-*, whatever name it dialled.
+        assert!(!refused(&[("host", "my-box.local:8787")], "127.0.0.1", &[]));
+    }
+
+    #[test]
+    fn non_web_origins_pass_only_when_listed_exactly() {
+        let origin = ("origin", "vscode-webview://abc123");
+        let host = ("host", "127.0.0.1:8787");
+        assert!(refused(&[origin, host], "127.0.0.1", &[]));
+        assert!(!refused(
+            &[origin, host],
+            "127.0.0.1",
+            &["vscode-webview://ABC123"]
+        ));
+        assert!(refused(
+            &[origin, host],
+            "127.0.0.1",
+            &["vscode-webview://other"]
         ));
     }
 

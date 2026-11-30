@@ -237,10 +237,37 @@ pub fn resolve_client_ip(
             .join(",");
         let ip = header_client(&joined, trusted_cidrs);
         if !ip.is_empty() {
-            return ip;
+            return demote_forwarded_loopback(ip, &joined, peer_addr);
         }
     }
     peer_addr.unwrap_or("unknown").to_string()
+}
+
+/// A loopback client buys the token exemption, so a loopback address read
+/// from `X-Forwarded-For` counts only when the request never left the
+/// machine: the peer and every hop are loopback. Otherwise a caller inside a
+/// trusted-gateway CIDR could write `127.0.0.1` itself and have it skipped
+/// to (or fallen back on). Answer with the nearest non-loopback hop instead,
+/// or the peer.
+fn demote_forwarded_loopback(ip: String, joined: &str, peer_addr: Option<&str>) -> String {
+    let is_loopback = |h: &str| crate::loopback_guard::is_loopback_host(Some(h));
+    if !is_loopback(&ip) {
+        return ip;
+    }
+    let hops: Vec<&str> = joined
+        .split(',')
+        .map(|p| hop_address(p.trim()))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if peer_addr.is_some_and(is_loopback) && hops.iter().all(|h| is_loopback(h)) {
+        return ip;
+    }
+    hops.iter()
+        .rev()
+        .find(|h| !is_loopback(h))
+        .map(|h| h.to_string())
+        .or_else(|| peer_addr.map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// A normalized HTTP(S) origin: (scheme, host, port).
@@ -526,6 +553,36 @@ mod tests {
             resolve_client_ip(Some("198.51.100.1"), &h, &gw()),
             "198.51.100.1"
         );
+    }
+
+    fn xff(value: &str) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-forwarded-for", value.parse().unwrap());
+        h
+    }
+
+    /// A caller inside a trusted CIDR writes `127.0.0.1`; its gateway appends
+    /// the caller. Skipping the trusted caller must not land on the forgery.
+    #[test]
+    fn a_trusted_hop_cannot_vouch_for_loopback() {
+        let h = xff("127.0.0.1, 10.1.2.3");
+        assert_eq!(resolve_client_ip(Some("10.0.0.2"), &h, &gw()), "10.1.2.3");
+        // All-trusted fallback to the leftmost, with loopback trusted too.
+        let lb = load_trusted_gateway_cidrs("10.0.0.0/8,127.0.0.0/8").unwrap();
+        assert_eq!(resolve_client_ip(Some("10.0.0.2"), &h, &lb), "10.1.2.3");
+        // Only loopback hops behind a remote peer: the peer is the client.
+        let h = xff("127.0.0.1");
+        assert_eq!(resolve_client_ip(Some("10.0.0.2"), &h, &gw()), "10.0.0.2");
+    }
+
+    /// A local reverse proxy forwarding a local client stays loopback.
+    #[test]
+    fn an_all_loopback_chain_stays_loopback() {
+        let lb = load_trusted_gateway_cidrs("127.0.0.0/8").unwrap();
+        let h = xff("127.0.0.1");
+        assert_eq!(resolve_client_ip(Some("127.0.0.1"), &h, &lb), "127.0.0.1");
+        let h = xff("127.0.0.1, 10.1.2.3");
+        assert_eq!(resolve_client_ip(Some("127.0.0.1"), &h, &lb), "10.1.2.3");
     }
 
     // ── normalize_ip ──────────────────────────────────────────────
