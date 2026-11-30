@@ -303,19 +303,37 @@ impl Inner {
         true
     }
 
-    /// Atomic write: temp file + os.replace, matching Python's `_atomic_write`.
+    /// Atomic write: temp file + rename, matching Python's `fsutil.write_text`
+    /// (upstream `3bae009c`). The file holds the provider's auth token, so
+    /// the temp is created owner-only and then given the existing file's
+    /// mode rather than the umask's. A symlinked settings.json (dotfile
+    /// managers) is written through to its target, so the link survives.
     fn atomic_write(&self, data: &Value) {
-        let pid = std::process::id();
-        let tmp = self
-            .path
-            .with_file_name(format!("settings.json.{pid}.hrtmp"));
+        use std::io::Write;
         let json = serde_json::to_string_pretty(data).unwrap_or_default();
-        if let Err(e) = std::fs::write(&tmp, format!("{json}\n")) {
-            tracing::debug!(error = %e, "cc-switch reconciler: temp write failed");
-            return;
-        }
-        if let Err(e) = std::fs::rename(&tmp, &self.path) {
-            tracing::debug!(error = %e, "cc-switch reconciler: atomic rename failed");
+        let target = if self.path.is_symlink() {
+            std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone())
+        } else {
+            self.path.clone()
+        };
+        let write = || -> std::io::Result<()> {
+            let dir = target.parent().unwrap_or(Path::new("."));
+            // Unique per call: several Headroom processes may reconcile the
+            // same file. Dropped (and removed) on any error below.
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".settings.json.")
+                .suffix(".hrtmp")
+                .tempfile_in(dir)?;
+            tmp.write_all(format!("{json}\n").as_bytes())?;
+            tmp.as_file().sync_all()?;
+            if let Ok(existing) = std::fs::metadata(&target) {
+                tmp.as_file().set_permissions(existing.permissions())?;
+            }
+            tmp.persist(&target).map_err(|e| e.error)?;
+            Ok(())
+        };
+        if let Err(e) = write() {
+            tracing::debug!(error = %e, "cc-switch reconciler: atomic write failed");
             return;
         }
         // Skip the mtime bump caused by our own write so we don't re-process it.
@@ -387,6 +405,40 @@ mod tests {
             captured.as_ref().unwrap().as_str(),
             "https://api.deepseek.com/anthropic"
         );
+    }
+
+    /// Upstream `3bae009c`: the rewrite keeps a 0600 file at 0600 whatever
+    /// the umask, and writes through a symlinked settings.json.
+    #[cfg(unix)]
+    #[test]
+    fn test_rewrite_keeps_mode_and_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().join("dotfiles");
+        std::fs::create_dir(&real_dir).unwrap();
+        write_settings(
+            &real_dir,
+            json!({"env": {"ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic", "ANTHROPIC_AUTH_TOKEN": "sk-x"}}),
+        );
+        let real = real_dir.join("settings.json");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = tmp.path().join("settings.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let (mut r, _du) = make_inner(tmp.path(), false);
+        assert!(r.tick());
+
+        assert!(link.is_symlink(), "settings.json must stay a symlink");
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode {mode:o}");
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
+        assert_eq!(stored["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8787");
+        let leftovers: Vec<_> = std::fs::read_dir(&real_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name() != "settings.json")
+            .collect();
+        assert!(leftovers.is_empty(), "temp file left behind: {leftovers:?}");
     }
 
     #[test]
