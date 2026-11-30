@@ -213,6 +213,12 @@ Second round, on the items left open after the first:
 - `32d88852`: port of `cbcf8d8d`, the pre-push gate skips a delete-only
   push.
 
+- Taken later on request: `66695b3f` the dollar-range half of `00436a8b`
+  (`lifetime.output_tokens_saved_high`, `output_savings_usd_high`);
+  `5115f33e` `pyo3` 0.30.1 (`5df3d946`, no code change); `65b61182`
+  steering default L3 (`a3afd43e`, flags file pins 3; inert while
+  `--output-shaper` is off). The extension hooks of `a3afd43e` are N/A.
+
 Declined, with reason:
 
 - A failed or incomplete WS turn's usage lands in the next turn's outcome.
@@ -223,8 +229,6 @@ Declined, with reason:
   listed origin cannot make preflighted requests (no client needs it).
 - `e15e342d`'s header is 102 characters, so `make ci-precheck`'s commitlint
   step fails on this merge range. Upstream history.
-- `00436a8b` dollar range (a feature), `pyo3` 0.30 (optional),
-  `a3afd43e` shaper default L2 → L3 (policy; ours stays L2).
 - `45713906` partial: `HfTokenizer::from_pretrained`
   (`tokenizer/hf_impl.rs:128`) downloads `main` unpinned, but nothing in
   the proxy calls it.
