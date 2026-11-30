@@ -37,8 +37,9 @@
 //! # Fail-closed guards (mirrors Python)
 //!
 //! * Residual `headroom_retrieve` after handling (max rounds, mixed with a
-//!   client tool call) → 502 with a typed SSE error, never an unanswerable
-//!   call handed to the client.
+//!   client tool call) → 502 JSON error, never an unanswerable call handed
+//!   to the client. Nothing has been sent yet, so the JSON body serves a
+//!   streaming client too (upstream `53a25216`).
 //! * A 200 that is not parseable JSON → 502 JSON error, never a fabricated
 //!   turn.
 
@@ -388,15 +389,6 @@ fn sse_data_events(sse_text: &str) -> Vec<Value> {
     }
     consume(&data_lines, &mut out);
     out
-}
-
-/// The OpenAI wire shape for a post-commit stream error. Port of
-/// `OPENAI_ERROR_FORMAT.sse_event`: `data: {"error": ...}`, no `event:` line.
-pub(crate) fn openai_sse_error_event(error_type: &str, message: &str) -> Bytes {
-    Bytes::from(format!(
-        "data: {}\n\n",
-        json!({"error": {"message": message, "type": error_type}})
-    ))
 }
 
 /// The OpenAI wire shape for a pre-commit JSON error. Port of

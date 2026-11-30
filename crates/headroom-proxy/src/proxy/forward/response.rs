@@ -473,7 +473,11 @@ pub(crate) fn wrap_buffered_success_body(
                     // Handling above did not fully resolve the
                     // retrieve call (max rounds, or mixed with a
                     // client tool call). Fail closed rather than
-                    // stream a call the client cannot act on.
+                    // stream a call the client cannot act on. Nothing
+                    // is on the wire yet, so a plain JSON error under
+                    // the 502 serves a streaming client too; a bare
+                    // `data:` frame lacks the `type` every Responses
+                    // event needs (upstream `53a25216`).
                     tracing::warn!(
                         request_id = %request_id,
                         event = "buffered_responses_ccr_unresolved",
@@ -484,10 +488,9 @@ pub(crate) fn wrap_buffered_success_body(
                     resp_headers.remove(http::header::CONTENT_LENGTH);
                     resp_headers.insert(
                         http::header::CONTENT_TYPE,
-                        http::HeaderValue::from_static("text/event-stream"),
+                        http::HeaderValue::from_static("application/json"),
                     );
-                    Body::from(crate::openai_buffered_ccr::openai_sse_error_event(
-                        "server_error",
+                    Body::from(crate::openai_buffered_ccr::openai_json_error_body(
                         "Unable to safely complete streamed CCR retrieval.",
                     ))
                 } else {
@@ -1526,6 +1529,50 @@ mod header_tag_tests {
                 "smart_crush:3",
                 "output_shaper:verbosity:L2"
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod buffered_ccr_tests {
+    use super::wrap_buffered_success_body;
+    use axum::http::{HeaderMap, StatusCode};
+    use http_body_util::BodyExt;
+
+    /// A retrieve call left standing fails closed with a 502. Nothing is on
+    /// the wire yet, so the error is OpenAI's JSON envelope, not a bare
+    /// `data: {"error": ...}` frame a Responses client parsing by `type`
+    /// rejects (upstream `53a25216`).
+    #[tokio::test]
+    async fn unresolved_retrieve_fails_closed_with_a_json_error() {
+        let body = serde_json::json!({
+            "id": "resp_x",
+            "object": "response",
+            "status": "completed",
+            "output": [{
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "headroom_retrieve",
+                "arguments": "{\"hash\":\"0123456789abcdef01234567\"}",
+            }],
+        });
+        let mut status = StatusCode::OK;
+        let mut headers = HeaderMap::new();
+        let out = wrap_buffered_success_body(
+            serde_json::to_vec(&body).unwrap().into(),
+            true,
+            &mut status,
+            &mut headers,
+            "req-test",
+        );
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(headers["content-type"], "application/json");
+        let bytes = out.collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON error body");
+        assert_eq!(json["error"]["type"], "server_error");
+        assert_eq!(
+            json["error"]["message"],
+            "Unable to safely complete streamed CCR retrieval."
         );
     }
 }
