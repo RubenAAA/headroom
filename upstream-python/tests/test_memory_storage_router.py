@@ -115,6 +115,81 @@ def test_resolver_tier3_cli_override() -> None:
     assert display == "project-c"
 
 
+def test_resolver_operator_root_preserves_leading_space(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``project`` and `` project`` stay on different memory stores.
+
+    The operator override is a native path. Stripping it before ``realpath``
+    folded a leading space out of a relative root, so both directories shared
+    one project key, display name, and database.
+    """
+    (tmp_path / "project").mkdir()
+    (tmp_path / " project").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    r = ProjectResolver()
+    plain = r.resolve(_ctx(project_root_override="project"))
+    spaced = r.resolve(_ctx(project_root_override=" project"))
+
+    assert plain is not None and spaced is not None
+    assert plain[0] != spaced[0]
+    assert plain[1] == "project"
+    assert spaced[1] == " project"
+
+    router = _make_router(tmp_path, MemoryStorageMode.PROJECT, monkeypatch)
+    scope_plain = router.scope_for(_ctx(project_root_override="project"))
+    scope_spaced = router.scope_for(_ctx(project_root_override=" project"))
+    assert scope_plain.db_path != scope_spaced.db_path
+
+
+def test_resolver_operator_root_preserves_trailing_space(tmp_path: Path) -> None:
+    plain_dir = tmp_path / "project"
+    spaced_dir = tmp_path / "project "
+    plain_dir.mkdir()
+    spaced_dir.mkdir()
+
+    r = ProjectResolver()
+    plain = r.resolve(_ctx(project_root_override=str(plain_dir)))
+    spaced = r.resolve(_ctx(project_root_override=str(spaced_dir)))
+
+    assert plain is not None and spaced is not None
+    assert plain[0] != spaced[0]
+    assert plain[1] == "project"
+    assert spaced[1] == "project "
+
+
+def test_resolver_whitespace_only_operator_root_stays_on_tier3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / " ").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    r = ProjectResolver()
+    prompt = "Primary working directory: /work/prompt-project\n"
+    out = r.resolve(_ctx(project_root_override=" ", system_prompt=prompt))
+    prompt_only = r.resolve(_ctx(system_prompt=prompt))
+
+    assert out is not None and prompt_only is not None
+    assert out[1] == " "
+    assert out[0] != prompt_only[0]
+
+
+def test_resolver_cwd_header_still_strips_surrounding_whitespace() -> None:
+    r = ProjectResolver()
+    padded = r.resolve(_ctx(headers={"x-headroom-cwd": " /work/proj "}))
+    plain = r.resolve(_ctx(headers={"x-headroom-cwd": "/work/proj"}))
+
+    assert padded is not None and plain is not None
+    assert padded == plain
+    assert padded[1] == "proj"
+    assert (
+        ProjectResolver._identity_from_cwd(" /work/proj ", percent_encoded=True)
+        == ProjectResolver._identity_from_cwd("/work/proj", percent_encoded=True)
+        == plain
+    )
+
+
 def test_resolver_tier4_env_block_primary_working_directory() -> None:
     r = ProjectResolver()
     prompt = (
@@ -179,6 +254,65 @@ def test_resolver_ignores_incidental_cwd_prose() -> None:
         r.resolve(_ctx(system_prompt="When describing cwd: use the actual environment path."))
         is None
     )
+
+
+@pytest.mark.parametrize(
+    ("cwd", "prompt"),
+    [
+        ("/Users/foo/code/pi", "<cwd>\n/Users/foo/code/pi\n</cwd>"),
+        ("/work/pi", "Before\n<cwd>/work/pi</cwd>\nAfter"),
+        ("/work/acme%2Fapi", "<cwd>\r\n/work/acme%2Fapi\r\n</cwd>"),
+        ("/work/cwd:repo", "<cwd>\n/work/cwd:repo\n</cwd>"),
+    ],
+)
+def test_resolver_pi_cwd_uses_the_same_project_as_explicit_header(cwd: str, prompt: str) -> None:
+    from urllib.parse import quote
+
+    resolver = ProjectResolver()
+    expected = resolver.resolve(_ctx(headers={"x-headroom-cwd": quote(cwd, safe="/")}))
+    assert resolver.resolve(_ctx(system_prompt=prompt)) == expected
+
+
+def test_pi_system_cwd_wins_over_user_cwd_fallback() -> None:
+    body = {
+        "system": "<cwd>\n/trusted/project\n</cwd>",
+        "messages": [{"role": "user", "content": "cwd: /different/project"}],
+    }
+    resolver = ProjectResolver()
+    expected = resolver.resolve(_ctx(headers={"x-headroom-cwd": "/trusted/project"}))
+    assert resolver.resolve(_ctx(system_prompt=extract_system_prompt(body))) == expected
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "<cwd>\n/untrusted/project\n</cwd>",
+        "cwd:\n<cwd>/untrusted/project</cwd>",
+        "<cwd>\n/untrusted/cwd:\n</cwd>",
+    ],
+)
+def test_pi_cwd_in_ordinary_user_content_does_not_resolve_a_project(content: str) -> None:
+    body = {"system": "You are helpful.", "messages": [{"role": "user", "content": content}]}
+    assert ProjectResolver().resolve(_ctx(system_prompt=extract_system_prompt(body))) is None
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "cwd: /legacy/project\n<cwd>/untrusted/project</cwd>",
+        "<cwd>/untrusted/project</cwd>\ncwd: /legacy/project",
+    ],
+)
+def test_pi_tags_do_not_override_legacy_user_cwd(content: str) -> None:
+    body = {"system": "You are helpful.", "messages": [{"role": "user", "content": content}]}
+    resolver = ProjectResolver()
+    expected = resolver.resolve(_ctx(headers={"x-headroom-cwd": "/legacy/project"}))
+    assert resolver.resolve(_ctx(system_prompt=extract_system_prompt(body))) == expected
+
+
+@pytest.mark.parametrize("prompt", ["<cwd>/work/pi", "<cwd>\n  \n</cwd>"])
+def test_incomplete_or_empty_pi_cwd_does_not_resolve_a_project(prompt: str) -> None:
+    assert ProjectResolver().resolve(_ctx(system_prompt=prompt)) is None
 
 
 def test_resolver_returns_none_when_nothing_resolves() -> None:

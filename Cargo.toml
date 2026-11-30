@@ -102,7 +102,7 @@ reqwest = { version = "0.13", default-features = false, features = [
   "json",
   "rustls",
 ] }
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 # `preserve_order` makes `serde_json::Value::Object` use IndexMap so JSON
 # parse order is preserved through Value→string→Value round-trips. The

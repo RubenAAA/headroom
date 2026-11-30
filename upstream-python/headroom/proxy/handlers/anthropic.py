@@ -6,6 +6,7 @@ Contains all Anthropic Messages API handlers including batch operations.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import copy
 import json
 import logging
@@ -40,7 +41,7 @@ from headroom.ccr.marker_resolution import resolve_markers_in_response
 from headroom.ccr.tool_calls import has_ccr_retrieve_tool
 from headroom.config import resolve_omlx_target_api_url
 from headroom.copilot_auth import apply_copilot_api_auth, is_copilot_upstream_url
-from headroom.log_safety import describe_exception
+from headroom.log_safety import describe_exception, safe_id
 from headroom.pipeline import PipelineStage, summarize_routing_markers
 from headroom.proxy import public_errors
 from headroom.proxy.anthropic_wire import (
@@ -62,7 +63,12 @@ from headroom.proxy.buffered_ccr_response import (
     buffered_ccr_asgi_call,
 )
 from headroom.proxy.compression_decision import CompressionDecision
-from headroom.proxy.handlers._debug_dump import _debug_dump_mode, _redact_debug_value
+from headroom.proxy.handlers._debug_dump import (
+    _debug_dump_mode,
+    _redact_debug_value,
+    redact_dump_headers,
+    write_owner_only_json,
+)
 from headroom.proxy.handlers._failure_logging import log_hook_failure, log_request_failure
 from headroom.proxy.helpers import (
     extract_tags,
@@ -192,6 +198,7 @@ def _build_outbound_anthropic_headers(
         _select_extra_headers_for_destination(extra_headers, routed_to_omlx=routed_to_omlx),
         upstream_url=upstream_url,
         config=config,
+        provider="anthropic",
     )
 
 
@@ -433,7 +440,9 @@ def _looks_like_sse_response(response: httpx.Response) -> bool:
     content_type = (response.headers.get("content-type") or "").lower()
     if "text/event-stream" in content_type:
         return True
-    head = response.content[:64].lstrip()
+    # A stream may open with one UTF-8 BOM ahead of its first field (#4255).
+    # Skip it before taking the 64-byte window, so the BOM does not shrink it.
+    head = response.content.removeprefix(codecs.BOM_UTF8)[:64].lstrip()
     return head.startswith(b"event:") or head.startswith(b"data:")
 
 
@@ -720,25 +729,6 @@ class AnthropicHandlerMixin:
         except Exception:
             canonical = str(tool)
         return (name, canonical)
-
-    @staticmethod
-    def _server_memory_tool_names(tools: Any, client_tools: Any) -> frozenset[str]:
-        """Memory tools in ``tools`` that the proxy injected and must run itself.
-
-        A memory tool the client declared stays the client's: its calls are
-        forwarded, not withheld.
-        """
-        from headroom.proxy.memory_handler import MEMORY_TOOL_NAMES, NATIVE_MEMORY_TOOL_NAME
-
-        client_tool_names = {t.get("name") for t in client_tools or [] if isinstance(t, dict)}
-        return frozenset(
-            name
-            for t in tools or []
-            if isinstance(t, dict)
-            and isinstance(name := t.get("name"), str)
-            and (name in MEMORY_TOOL_NAMES or name == NATIVE_MEMORY_TOOL_NAME)
-            and name not in client_tool_names
-        )
 
     def _can_salvage_buffered_upstream(self, resp_json: Any) -> bool:
         """May this upstream response be relayed when post-processing failed?
@@ -1659,7 +1649,13 @@ class AnthropicHandlerMixin:
                     request, headers, routed_to_omlx=routed_to_omlx
                 )
                 backend = (
-                    None if routed_to_omlx else resolver_for(self).for_request(request, body=body)
+                    None
+                    if routed_to_omlx
+                    else resolver_for(self).for_request(
+                        request,
+                        body=body,
+                        upstream_url=upstream_base_url or self.ANTHROPIC_API_URL,
+                    )
                 )
                 if backend is not None:
                     if model_override and not body.get("model"):
@@ -2029,7 +2025,7 @@ class AnthropicHandlerMixin:
                     # cache turn is indistinguishable from a turn that died
                     # silently, which is exactly how #3019 stayed invisible.
                     logger.info(
-                        f"[{request_id}] RESPONSE-CACHE-HIT: model={model} "
+                        f"[{request_id}] RESPONSE-CACHE-HIT: model={safe_id(model)} "
                         f"bytes={len(cached.response_body)} "
                         f"age_s={(datetime.now() - cached.created_at).total_seconds():.0f} "
                         f"hits={cached.hit_count}"
@@ -2837,7 +2833,7 @@ class AnthropicHandlerMixin:
                                 "[%s] Compression skipped: reason=cache_mode_prefix_mismatch "
                                 "model=%s current_len=%d previous_len=%d",
                                 request_id,
-                                model,
+                                safe_id(model),
                                 len(original_client_messages),
                                 len(previous_original_messages),
                             )
@@ -3379,18 +3375,16 @@ class AnthropicHandlerMixin:
                 except Exception as e:
                     logger.debug(f"[{request_id}] Traffic learner: {e}")
 
-            # Memory: Inject context and tools — gated on MemoryDecision.
-            # ``inject`` is False under bypass, missing handler, missing
-            # user_id, or HEADROOM_MEMORY_INJECTION_MODE=disabled.
-            # Pre-PR-this the gate was a raw conjunction that silently
-            # ignored bypass; now bypass is honoured here on Anthropic
-            # /v1/messages just as on /v1/responses.
+            # Gate both context and tools on request policy and storage scope.
+            # Missing scope also blocks replay of previously injected definitions.
             memory_context_injected = False
             memory_tools_injected = False
             # Memory tools this proxy injected and must execute itself; the
             # streaming path withholds their calls from the client.
             server_memory_tool_names: frozenset[str] = frozenset()
-            if memory_decision.inject:
+            if memory_decision.inject and not self.memory_handler.is_project_unresolved(
+                memory_request_ctx
+            ):
                 if self.memory_handler.config.inject_context and is_cache_mode(self.config.mode):
                     # Cache mode never injects context, so the next-turn prefix
                     # bytes stay byte-equal to this turn's bytes. Skip the search
@@ -3482,14 +3476,8 @@ class AnthropicHandlerMixin:
                     except Exception as e:
                         logger.warning(f"[{request_id}] Memory: Context injection failed: {e!r}")
 
-                # Inject memory tools — PR-A7 (P0-6) routes through
-                # `apply_session_sticky_memory_tools` so tool list bytes
-                # stay byte-stable across turns: once a session injects,
-                # every subsequent turn replays the same canonical bytes.
-                # `inject_this_turn` is True iff memory is enabled this
-                # turn (i.e. memory_handler.config.inject_tools and we
-                # have a memory_user_id, which the outer guard at line
-                # 1192 already enforces).
+                # Within an available scope, keep memory tool bytes stable across
+                # turns. Missing scope skips this block even when golden bytes exist.
                 from headroom.proxy.helpers import (
                     apply_session_sticky_memory_tools,
                 )
@@ -3510,9 +3498,11 @@ class AnthropicHandlerMixin:
                 )
                 if mem_tools_injected:
                     memory_tools_injected = True
-                    server_memory_tool_names = self._server_memory_tool_names(
-                        tools, _original_tools
+                    from headroom.proxy.memory_handler import (
+                        server_memory_tool_names as _server_memory_tool_names,
                     )
+
+                    server_memory_tool_names = _server_memory_tool_names(tools, _original_tools)
                     tool_names = [
                         t.get("name") or t.get("type", "")
                         for t in tools
@@ -3882,6 +3872,7 @@ class AnthropicHandlerMixin:
             # registry check keeps this a no-op when no hook is registered.
             from headroom.proxy.turn_hooks import (
                 TurnContext,
+                conversation_from,
                 registered_turn_hooks,
                 run_request_hooks,
             )
@@ -3903,6 +3894,14 @@ class AnthropicHandlerMixin:
                     tags=tags,
                     count_messages=tokenizer.count_messages,
                     count_tools=_count_tool_tokens,
+                    # Claude Code sends one session id on every request and
+                    # retry of a session; other clients may send Headroom's.
+                    conversation=conversation_from(
+                        "claude-code", request.headers.get("x-claude-code-session-id")
+                    )
+                    or conversation_from(
+                        "headroom-session", request.headers.get("x-headroom-session-id")
+                    ),
                 )
                 # Snapshot BEFORE the hook (same tokenizer) so we can tell whether the
                 # hook itself folded — comparing against the pipeline's optimized_tokens
@@ -4265,7 +4264,13 @@ class AnthropicHandlerMixin:
             from headroom.proxy.route_advice import resolver_for
 
             request_backend = (
-                None if force_direct else resolver_for(self).for_request(request, body=body)
+                None
+                if force_direct
+                else resolver_for(self).for_request(
+                    request,
+                    body=body,
+                    upstream_url=upstream_base_url or self.ANTHROPIC_API_URL,
+                )
             )
             if request_backend is not None:
                 # Route through Bedrock backend
@@ -4950,7 +4955,7 @@ class AnthropicHandlerMixin:
                                 f"status={response.status_code} "
                                 f"error_type={err_type} "
                                 f"error_msg={err_msg!r} "
-                                f"model={model} "
+                                f"model={safe_id(model)} "
                                 f"compressed={'yes' if transforms_applied else 'no'} "
                                 f"transforms={transforms_applied} "
                                 f"original_tokens={original_tokens} "
@@ -4970,21 +4975,12 @@ class AnthropicHandlerMixin:
                                     from headroom import paths as _hr_paths
 
                                     debug_dir = _hr_paths.debug_400_dir()
-                                    debug_dir.mkdir(parents=True, exist_ok=True)
                                     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
                                     debug_file = debug_dir / f"{ts}_{request_id}.json"
 
-                                    # Sanitize headers (redact API keys)
-                                    safe_headers = {}
-                                    _sensitive_header_names = {"x-api-key", "authorization"} | {
-                                        k.lower()
-                                        for k in (self.config.anthropic_extra_headers or {})
-                                    }
-                                    for k, v in headers.items():
-                                        if k.lower() in _sensitive_header_names:
-                                            safe_headers[k] = v[:12] + "..." if v else ""
-                                        else:
-                                            safe_headers[k] = v
+                                    safe_headers = redact_dump_headers(
+                                        headers, self.config.anthropic_extra_headers or {}
+                                    )
 
                                     # In redacted mode, elide prompt/tool/system
                                     # content but keep structure, roles, and lengths.
@@ -5031,8 +5027,7 @@ class AnthropicHandlerMixin:
                                         "system_prompt": system_prompt,
                                     }
 
-                                    with open(debug_file, "w") as f:
-                                        json.dump(debug_payload, f, indent=2, default=str)
+                                    write_owner_only_json(debug_file, debug_payload)
 
                                     logger.warning(
                                         f"[{request_id}] Debug dump ({dump_mode}): {debug_file}"
@@ -5346,6 +5341,7 @@ class AnthropicHandlerMixin:
                                     memory_user_id,
                                     "anthropic",
                                     request_context=memory_request_ctx,
+                                    tool_names=server_memory_tool_names,
                                 )
 
                                 turn_content = resp_json.get("content") or []

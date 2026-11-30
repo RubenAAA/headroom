@@ -16,6 +16,7 @@ import logging
 import os
 import random
 import re
+import ssl
 import threading
 import time
 import warnings
@@ -30,6 +31,7 @@ from urllib.parse import urlsplit, urlunsplit
 from headroom import fileperms as _fileperms
 from headroom import paths as _paths
 from headroom.cache.compression_cache import _is_tool_result_message
+from headroom.log_safety import LOG_FORMAT, SingleLineFormatter
 from headroom.proxy import (
     diagnostic_decode_policy,
     memory_injection_mode_policy,
@@ -1767,6 +1769,30 @@ def overload_retry_is_futile(response: httpx.Response, max_ms: int, retries_left
 RETRYABLE_OVERLOAD_STATUSES: frozenset[int] = frozenset({429, 529})
 
 
+class RequestWriteTrace:
+    """httpcore ``trace`` extension that records a failed request write.
+
+    httpcore maps an ``ssl.SSLError`` to ``ConnectError`` only during the
+    handshake. Later, a corrupt TLS record surfaces as a raw ``ssl.SSLError``
+    that says nothing about whether upstream received the request. It is safe
+    to retry only when it was raised while the request was still being written
+    (``send_request_headers`` / ``send_request_body`` failed): upstream then
+    never had a complete request to run. Raised after the write, upstream may
+    already have accepted, and billed, the POST, so it is not replayed.
+    """
+
+    def __init__(self) -> None:
+        self.write_failed = False
+
+    async def __call__(self, event: str, info: dict[str, Any]) -> None:
+        if event.endswith((".send_request_headers.failed", ".send_request_body.failed")):
+            self.write_failed = True
+
+    def forbids_retry(self, exc: BaseException) -> bool:
+        """True for a raw TLS error raised after the request was fully written."""
+        return isinstance(exc, ssl.SSLError) and not self.write_failed
+
+
 async def request_with_transient_retry(
     client: httpx.AsyncClient,
     *,
@@ -2059,9 +2085,7 @@ def _setup_file_logging(
         )
         handler.set_name(_PROXY_LOG_HANDLER_NAME)
         handler.setLevel(level)
-        handler.setFormatter(
-            logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
-        )
+        handler.setFormatter(SingleLineFormatter(LOG_FORMAT))
         for stale in existing:
             headroom_logger.removeHandler(stale)
             stale.close()
@@ -2183,6 +2207,7 @@ def merge_extra_headers(
     *,
     upstream_url: str | None,
     config: Any = None,
+    provider: str | None = None,
 ) -> dict[str, str]:
     """Merge configured extra headers into ``headers``, overriding same-named keys.
 
@@ -2201,14 +2226,16 @@ def merge_extra_headers(
     Pass ``None`` when the caller is going to its configured target with no
     per-request override. Anything else is checked against
     ``upstream_trust.is_trusted_upstream``; an undesignated host still gets its
-    request proxied, just without these headers.
+    request proxied, just without these headers. ``provider`` (``"openai"`` or
+    ``"anthropic"``) limits the designated origins to that provider's own, so
+    one provider's extras never go to the other's API.
     """
     if not extra:
         return headers
     if upstream_url is not None:
         from headroom.proxy.upstream_trust import is_trusted_upstream, warn_untrusted_once
 
-        if not is_trusted_upstream(upstream_url, config):
+        if not is_trusted_upstream(upstream_url, config, provider):
             warn_untrusted_once(upstream_url)
             return headers
     # HTTP header names are case-insensitive: drop any existing key that
@@ -3224,7 +3251,7 @@ def _zstd_bounded(raw: bytes) -> bytes:
 
 
 def _brotli_bounded(raw: bytes) -> bytes:
-    """Feed brotli input in slices, checking the cap after each one."""
+    """Feed brotli input in slices, pulling at most one chunk of output per step."""
     import brotli
 
     decompressor_cls = getattr(brotli, "Decompressor", None)
@@ -3237,16 +3264,36 @@ def _brotli_bounded(raw: bytes) -> bytes:
         )
 
     decompressor = decompressor_cls()
+    can_accept_more = getattr(decompressor, "can_accept_more_data", None)
+    if can_accept_more is None:
+        # Before brotli 1.2.0, process() has no output limit: one small input
+        # slice can expand without bound before the size check runs.
+        raise ValueError(
+            "Installed 'brotli' cannot bound decompressed output "
+            "(needs brotli>=1.2.0); upgrade it to accept br request bodies."
+        )
     out = bytearray()
-    for start in range(0, len(raw), _DECOMPRESS_CHUNK_SIZE):
-        out += decompressor.process(raw[start : start + _DECOMPRESS_CHUNK_SIZE])
+
+    def pull(data: bytes) -> bytes:
+        chunk: bytes = decompressor.process(data, output_buffer_limit=_DECOMPRESS_CHUNK_SIZE)
+        out.extend(chunk)
         if len(out) > MAX_DECOMPRESSED_BODY_SIZE:
             raise RequestBodyTooLarge(
                 f"Decompressed brotli request body exceeds "
                 f"{MAX_DECOMPRESSED_BODY_SIZE // (1024 * 1024)}MB"
             )
-    is_finished = getattr(decompressor, "is_finished", None)
-    if is_finished is not None and not is_finished():
+        return chunk
+
+    for start in range(0, len(raw), _DECOMPRESS_CHUNK_SIZE):
+        pull(raw[start : start + _DECOMPRESS_CHUNK_SIZE])
+        # While the decompressor holds unprocessed input it accepts only empty
+        # input; drain its output before feeding the next slice.
+        while not can_accept_more() and pull(b""):
+            pass
+    # All input is in, but output beyond the per-call limit is still pending.
+    while not decompressor.is_finished() and pull(b""):
+        pass
+    if not decompressor.is_finished():
         raise ValueError("Failed to decompress brotli request body: truncated stream")
     return bytes(out)
 
@@ -4008,6 +4055,13 @@ def _tool_search_resident_key(name: Any) -> str:
 # stays as an escape hatch for a future harness that signals deferral by name.
 _CLIENT_TOOL_SEARCH_NAMES: frozenset[str] = frozenset()
 
+# Client-side search tools that can resolve ``defer_loading`` marks. Not a
+# deferral signal on their own (see above), but when marks ARE present, one of
+# these is what resolves them, so the request is coherent rather than orphaned.
+# Claude Code sends ``ToolSearch`` with a deferred ``DeferredToolPlaceholder``
+# and every tool it has loaded, still marked.
+_CLIENT_DEFERRAL_RESOLVER_NAMES: frozenset[str] = frozenset({"toolsearch"})
+
 
 def _client_tool_search_names() -> frozenset[str]:
     """Extra tool names that mean "the client is already deferring".
@@ -4082,7 +4136,9 @@ def request_already_defers_tools(tools: Any) -> bool:
 
     NOT true for a bare client-side tool name such as ``ToolSearch``, which a
     client may send whether or not it is deferring -- see
-    ``_CLIENT_TOOL_SEARCH_NAMES``.
+    ``_CLIENT_TOOL_SEARCH_NAMES``. Paired with ``defer_loading`` marks, such a
+    name is what resolves them, so that request counts as a coherent client
+    deferral and does not log the orphan warning.
 
     Deferring on top of a client that already defers suppresses ITS mechanism
     and inlines the catalog we were trying to keep out, so a miss here costs
@@ -4099,11 +4155,18 @@ def request_already_defers_tools(tools: Any) -> bool:
     """
 
     deferred_without_search_tool = False
+    client_resolver_present = False
     for tool in iter_tool_entries(tools):
         if _is_tool_search_meta_tool(tool):
             return True
         if tool.get("defer_loading") is True:
             deferred_without_search_tool = True
+        elif _tool_search_resident_key(tool.get("name")) in _CLIENT_DEFERRAL_RESOLVER_NAMES:
+            client_resolver_present = True
+    if deferred_without_search_tool and client_resolver_present:
+        # The client defers with its own search tool (Claude Code's
+        # ``ToolSearch``): coherent, nothing to warn about.
+        return True
     if deferred_without_search_tool:
         # Tools marked deferred with no meta-tool we recognize that could
         # resolve them. Two very different causes, and the operator wants to
@@ -4727,7 +4790,16 @@ def strip_unsupported_ccr_retrieve_blocks(messages: Any, tools: Any) -> tuple[An
 
 _OPENAI_TOOL_SEARCH_TYPE = _RESPONSES_TOOL_SEARCH_TYPE
 _OPENAI_TOOL_SEARCH_MIN_TOOLS = 12
-_OPENAI_TOOL_SEARCH_RESIDENT_NAMES = frozenset({"terminal"})
+_OPENAI_TOOL_SEARCH_RESIDENT_NAMES = frozenset(
+    {
+        "terminal",
+        "file_search",
+        "web_search",
+        "code_interpreter",
+        "computer",
+        "image_generation",
+    }
+)
 _OPENAI_TOOL_SEARCH_UNSUPPORTED_CLIENTS = frozenset({"codex", "opencode"})
 # gpt-5.4 is the first model with Responses tool_search (OpenAI docs). Version-
 # gated by default; overridable per deployment via a regex in

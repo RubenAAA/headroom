@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from headroom.log_safety import describe_exception
+from headroom.log_safety import describe_exception, log_token
 from headroom.proxy.conversation_savings import get_conversation_savings
 from headroom.proxy.savings import ItemMeasure, get_item_ledger
 from headroom.proxy.tool_schema_savings_policy import (
@@ -211,6 +211,12 @@ class RequestOutcome:
     #     do not measure items yet.
     savings_measure: ItemMeasure | None = None
     transforms_applied: tuple[str, ...] = ()
+    # shaped_output_tokens: the output the output-savings ledger observes for
+    #     this outcome, when it differs from the billed ``output_tokens``. A
+    #     WebSocket memory continuation is one logical turn billed as several
+    #     upstream requests; its final outcome carries the whole turn's output
+    #     here so the ledger sees one observation. None = use output_tokens.
+    shaped_output_tokens: int | None = None
     waste_signals: dict[str, int] | None = None
     num_messages: int = 0
     turn_id: str | None = None
@@ -588,22 +594,31 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     # observed output tokens to the recorder so it can produce an honest
     # reduction estimate. Best-effort: never let bookkeeping break a response.
     output_tokens_saved_est = 0
+    # High end of the range when the saving is modelled from benchmark factors;
+    # equal to the point estimate otherwise. Only the lifetime totals carry it.
+    output_tokens_saved_high_est = 0
     if any(str(t).startswith("output_shaper:") for t in outcome.transforms_applied):
         try:
             from headroom.proxy.output_savings import get_recorder
 
             _rec = get_recorder()
 
-            def _record_and_estimate() -> int:
-                _rec.record_from_labels(outcome.transforms_applied, outcome.output_tokens)
-                return _rec.estimate_request_savings(
-                    outcome.transforms_applied, outcome.output_tokens
-                )
+            shaped_output = (
+                outcome.output_tokens
+                if outcome.shaped_output_tokens is None
+                else outcome.shaped_output_tokens
+            )
+
+            def _record_and_estimate() -> tuple[int, int]:
+                _rec.record_from_labels(outcome.transforms_applied, shaped_output)
+                return _rec.request_savings_range(outcome.transforms_applied, shaped_output)
 
             # Both calls take the recorder lock, and the every-Nth record also
             # does a full read-modify-write of the ledger file — run them
             # together off the event loop (#18) so a slow flush can't stall it.
-            output_tokens_saved_est = await asyncio.to_thread(_record_and_estimate)
+            output_tokens_saved_est, output_tokens_saved_high_est = await asyncio.to_thread(
+                _record_and_estimate
+            )
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug(
                 "Output savings record/estimate failed for request %s; booking 0: %s",
@@ -665,6 +680,14 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
                     transforms_applied=tuple(str(t) for t in (outcome.transforms_applied or ())),
                     tokens_saved=outcome.tokens_saved,
                     novel_tokens_saved=novel_tokens_saved,
+                    attribution={
+                        dimension: label
+                        for dimension, label in (("project", project), ("client", outcome.client))
+                        if label
+                    },
+                    conversation_key=outcome.conversation_key,
+                    original_tokens=outcome.original_tokens,
+                    output_tokens_saved=output_tokens_saved_est,
                 ),
             )
         except Exception:  # noqa: BLE001 - telemetry must never break a response
@@ -723,6 +746,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         uncached_input_tokens=outcome.uncached_input_tokens,
         attempted_input_tokens=outcome.attempted_input_tokens,
         output_tokens_saved=output_tokens_saved_est,
+        output_tokens_saved_high=output_tokens_saved_high_est,
         project=project,
         client=outcome.client,
         tool_search_saved=tool_search_saved,
@@ -805,7 +829,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     #    a harness was identified — keeps the unidentified-traffic
     #    line unchanged, and gives ``headroom perf --client X``
     #    parsers a clean key to filter on.
-    client_part = f" client={outcome.client}" if outcome.client else ""
+    client_part = f" client={log_token(outcome.client)}" if outcome.client else ""
     # Only when it differs: on every path that reports novel-only savings the
     # two are equal and a second identical number is noise.
     novel_part = (
@@ -830,7 +854,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     encoded_savings = encode(savings_breakdown)
     logger.info(
         f"[{outcome.perf_request_id or outcome.request_id}] PERF "
-        f"model={outcome.model} msgs={outcome.num_messages} "
+        f"model={log_token(outcome.model)} msgs={outcome.num_messages} "
         f"tok_before={outcome.original_tokens} tok_after={outcome.optimized_tokens} "
         f"tok_saved={outcome.tokens_saved} "
         f"{novel_part}"
