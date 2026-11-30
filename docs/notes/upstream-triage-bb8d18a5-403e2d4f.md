@@ -2,8 +2,8 @@
 
 Fetched 2026-11-30; covers v0.44.0 and v0.45.0. Merged as `68dc04a0` on
 `upstream-sync-2026-11-30`; PORT-HIGH and the `99021af2` port landed after it
-(`bd75eb2b`, `e30061d0`, `2fb170c6`, `ae2665a7`, `8f3592ff`). PORT-LOW is
-open. Classes as in
+(`bd75eb2b`, `e30061d0`, `2fb170c6`, `ae2665a7`, `8f3592ff`). PORT-LOW
+landed too; see the table at the end of that section. Classes as in
 [`upstream-triage-fc1ba891-bb8d18a5.md`](upstream-triage-fc1ba891-bb8d18a5.md).
 Python paths map to `upstream-python/headroom/`. Line numbers are at `b9ecd8e9`.
 
@@ -138,6 +138,74 @@ Correctness, minor:
   `f2132710` SSE framer keeps a leading BOM. `ae9d4587` no length check on
   model label. `c489b5f8` WS close codes unlogged, and upstream gets
   `Close(None)` (`websocket_codex.rs:1816`). `cb8414cc` BM25 batch memory.
+
+Landed:
+
+| Upstream | Ours |
+| --- | --- |
+| `3bae009c` | `e82748b2` |
+| `491afe98`, `5023c84e`, `dffc4dcc`, `854a6965` | `3a8f4ce1` |
+| `48df6df4`, `dcd03b9b`, `0f3b0d8a`, `d29c4621` | `b4246894` |
+| `fda75de5` | `0ec70a21` |
+| `5d44855c` | `29d0061c`, `535559aa` (also hides `storage_path`, gates `/codex-limits`) |
+| `7a0f15f5` | `c9c2afd8` |
+| `cf328467`, `4a945007`, `3e0b099d` | `58514af0` |
+| `d58b3ef1` | `f60bc33b` |
+| `18067b1d` | `ebee3d05` |
+| `92165d26` | `d2b3ecc8` (routed lanes only, as upstream) |
+| `00436a8b` | `8b7bd70e` (bug half; the dollar range is not ported) |
+| `403e2d4f`, `c489b5f8` | `3f88705c` |
+| `0511bcd3` | `ed9bc94a` |
+| `c21b0813` | `e11e00f5` (retrieval-hash half; the lossless half is not ported) |
+| `53a25216` | `fee34049` |
+| `c2292ed0` | `efcec0eb` |
+| `f2132710` | `f8770918` |
+| `ae9d4587` | `345d28a7` |
+| `cb8414cc` | `84cca9bf` |
+
+`854a6965`: reqwest cannot tell whether the body went out, so ours retries
+no TLS error at all, where upstream retries those before the write.
+
+## Review after porting
+
+Two reviews of the ported commits, then fixes:
+
+- `8210bd5d`: a loopback peer whose request carries `Sec-Fetch-*` and a
+  non-loopback `Host` is refused (DNS rebinding); a loopback
+  `X-Forwarded-For` entry counts only when the peer and every hop are
+  loopback. `e414a26b` narrows the first rule to `Sec-Fetch-Site` or
+  `Sec-Fetch-Dest`, because Node's fetch sends `Sec-Fetch-Mode` and SDK
+  clients were refused, and accepts `*.localhost`.
+- `2c478181`: the response cache keys on `store`.
+- `3672bf3a`: the Codex WS path now books the output shaper's labels per
+  turn; raw-block SSE readers parse past a leading BOM.
+- `06c7dba0` makes the TLS no-retry rule fire
+  on HTTP/2 (h2 keeps only io kind `InvalidData`), puts `/v1` back for
+  passthrough joins, makes the routed memory continuation agree with the
+  main path, keeps an update fallback in the owner's partition, follows a
+  dangling cc-switch symlink, and gives the `/codex-limits` test teeth.
+- `9d6add56`: `into_response` kept under the complexity bar; the
+  `--compression-mode` help describes the wider live zone.
+
+Left open:
+
+- A failed or incomplete WS turn's usage lands in the next turn's outcome.
+  Upstream does the same on purpose: the tokens were billed.
+- Nested `cache_control` markers are invisible to breakpoint counting and
+  replay (`prefix_replay/breakpoints.rs:471`). Claude Code sends none.
+- One ML deadline per request is spent oldest message first now that the
+  live zone spans several messages.
+- `resolve_gemini_upstream` reads a non-ASCII header as absent; a TLS error
+  after the handshake answers 503 with `Retry-After`, where Python answers
+  502.
+- The origin list is read from the environment on each request; a listed
+  origin still cannot make preflighted requests.
+- `--enable-vertex-native` on the default upstream answers 502 unless
+  `--vertex-allow-non-google-upstream` is also set.
+- `e15e342d`'s upstream header is 102 characters, so `make ci-precheck`'s
+  commitlint step fails on the merge range. Upstream history, left as is.
+- `cargo deny` flags `chrono` and `humantime` as unmaintained
+  (RUSTSEC-2026-0543, -0542); same versions as `main`.
 
 ## ALREADY-THERE
 
