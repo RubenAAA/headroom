@@ -401,7 +401,12 @@ pub fn cold_recompact_messages(
     messages: &[Value],
     compression_store: Option<Arc<dyn CcrStore>>,
 ) -> (Vec<Value>, Vec<String>) {
-    let lifecycle = ReadLifecycleManager::new(ReadLifecycleConfig::default(), compression_store);
+    // No store means retrieval is off (`AppState::ccr_store` withholds it
+    // with `--ccr-inject-marker false`), so a stale-Read notice must not name
+    // a hash nobody can fetch (upstream #4678).
+    let retrieval_markers = compression_store.is_some();
+    let lifecycle = ReadLifecycleManager::new(ReadLifecycleConfig::default(), compression_store)
+        .with_retrieval_markers(retrieval_markers);
     let result = lifecycle.apply(messages, 0);
     let mut out = if result.messages.is_empty() && !messages.is_empty() {
         messages.to_vec()
@@ -723,6 +728,27 @@ mod tests {
         assert_eq!(out[1]["content"][0]["content"].as_str(), Some(big.as_str()));
         // Superseded-read replacement is off by default, so nothing else moved.
         assert_eq!(out.len(), messages.len());
+    }
+
+    /// With no store (retrieval off), a stale Read's notice names no hash
+    /// the model could never fetch (upstream #4678).
+    #[test]
+    fn cold_recompaction_without_a_store_cites_no_hash() {
+        let read = "source line\n".repeat(500);
+        let messages = vec![
+            json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/a.py"}}]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": read}]}),
+            json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t2", "name": "Edit", "input": {"file_path": "/a.py"}}]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t2", "content": "edited"}]}),
+        ];
+        let (out, _) = cold_recompact_messages(&messages, None);
+        let notice = out[1]["content"][0]["content"].as_str().unwrap();
+        assert!(notice.starts_with("[Read content stale: /a.py"), "{notice}");
+        assert!(!notice.contains("hash="), "{notice}");
     }
 
     #[test]

@@ -181,6 +181,7 @@ type ToolMeta = (String, Option<String>, Option<usize>, Option<usize>);
 pub struct ReadLifecycleManager {
     config: ReadLifecycleConfig,
     store: Option<Arc<dyn CcrStore>>,
+    retrieval_markers: bool,
 }
 
 impl ReadLifecycleManager {
@@ -188,7 +189,16 @@ impl ReadLifecycleManager {
         Self {
             config,
             store: compression_store,
+            retrieval_markers: true,
         }
+    }
+
+    /// `false` is for callers that cannot resolve a `Retrieve original: hash=`
+    /// pointer (upstream #4678): a replaced Read then gets the stale or
+    /// superseded notice alone, and nothing is written to the store.
+    pub fn with_retrieval_markers(mut self, retrieval_markers: bool) -> Self {
+        self.retrieval_markers = retrieval_markers;
+        self
     }
 
     /// Apply lifecycle management to messages.
@@ -644,6 +654,15 @@ impl ReadLifecycleManager {
             return (false, content.to_string(), None);
         }
 
+        let file_display = if classification.file_path.is_empty() {
+            "unknown"
+        } else {
+            &classification.file_path
+        };
+        if !self.retrieval_markers {
+            return (true, notice(classification.state, file_display, None), None);
+        }
+
         // Compute CCR hash
         let mut hasher = Sha256::new();
         hasher.update(content.as_bytes());
@@ -667,30 +686,28 @@ impl ReadLifecycleManager {
             return (false, content.to_string(), None);
         }
 
-        let file_display = if classification.file_path.is_empty() {
-            "unknown"
-        } else {
-            &classification.file_path
-        };
-
-        // NOTE: the literal phrase "Retrieve original: hash=" is load-bearing
-        let marker = match classification.state {
-            ReadState::Stale => format!(
-                "[Read content stale: {} was modified after this read — \
-                 re-read the file for current content. \
-                 Retrieve original: hash={}]",
-                file_display, ccr_hash
-            ),
-            ReadState::Superseded => format!(
-                "[Read content superseded: {} was re-read later — \
-                 re-read the file if needed. \
-                 Retrieve original: hash={}]",
-                file_display, ccr_hash
-            ),
-            ReadState::Fresh => unreachable!("fresh reads are never replaced"),
-        };
-
+        let marker = notice(classification.state, file_display, Some(&ccr_hash));
         (true, marker, Some(ccr_hash))
+    }
+}
+
+/// The text a replaced Read becomes. With no hash the notice names no
+/// retrieval route, as there is none to take.
+fn notice(state: ReadState, file_display: &str, ccr_hash: Option<&str>) -> String {
+    // NOTE: the literal phrase "Retrieve original: hash=" is load-bearing
+    let retrieve = ccr_hash
+        .map(|h| format!(" Retrieve original: hash={h}"))
+        .unwrap_or_default();
+    match state {
+        ReadState::Stale => format!(
+            "[Read content stale: {file_display} was modified after this read — \
+             re-read the file for current content.{retrieve}]"
+        ),
+        ReadState::Superseded => format!(
+            "[Read content superseded: {file_display} was re-read later — \
+             re-read the file if needed.{retrieve}]"
+        ),
+        ReadState::Fresh => unreachable!("fresh reads are never replaced"),
     }
 }
 
@@ -861,6 +878,38 @@ mod tests {
         assert!(content.to_lowercase().contains("stale"));
         assert!(content.contains("/src/app.py"));
         assert!(content.contains("hash="));
+    }
+
+    /// Upstream #4678: with retrieval markers off the stale Read still becomes
+    /// a notice, but one that names no hash, and the store is never written.
+    #[test]
+    fn stale_notice_without_retrieval_markers_names_no_hash() {
+        let store = Arc::new(crate::ccr::InMemoryCcrStore::new());
+        let as_dyn: Arc<dyn CcrStore> = store.clone();
+        let mgr = ReadLifecycleManager::new(ReadLifecycleConfig::default(), Some(as_dyn))
+            .with_retrieval_markers(false);
+        let lc = large_content();
+        let messages = vec![
+            make_openai_read("r1", "/src/app.py"),
+            make_openai_tool_result("r1", &lc),
+            make_openai_edit("e1", "/src/app.py"),
+            make_openai_tool_result("e1", "edit success"),
+        ];
+
+        let result = mgr.apply(&messages, 0);
+        assert_eq!(result.reads_stale, 1);
+        let content = result.messages[1]["content"].as_str().unwrap();
+        assert_eq!(
+            content,
+            "[Read content stale: /src/app.py was modified after this read — \
+             re-read the file for current content.]"
+        );
+        assert!(result.ccr_hashes.is_empty());
+        assert_eq!(
+            store.len(),
+            0,
+            "nothing may be stored for a hashless notice"
+        );
     }
 
     /// A marker whose original never reached the store points the model at
