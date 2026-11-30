@@ -57,10 +57,6 @@ pub(crate) fn resolve_ctx_project(
 /// Claude Code opens a user message with reminders, and taking the first text
 /// block matched CCR expansions against the reminder instead of the request.
 pub(crate) fn latest_user_query(body: &serde_json::Value) -> String {
-    let typed = |text: &str| {
-        let text = crate::memory::handler::strip_system_reminders(text);
-        (!text.is_empty()).then_some(text)
-    };
     body.get("messages")
         .and_then(serde_json::Value::as_array)
         .and_then(|messages| {
@@ -68,19 +64,7 @@ pub(crate) fn latest_user_query(body: &serde_json::Value) -> String {
                 if msg.get("role").and_then(serde_json::Value::as_str) != Some("user") {
                     return None;
                 }
-                let parts: Vec<String> = match msg.get("content") {
-                    Some(serde_json::Value::String(s)) => typed(s).into_iter().collect(),
-                    Some(serde_json::Value::Array(blocks)) => blocks
-                        .iter()
-                        .filter(|block| {
-                            block.get("type").and_then(serde_json::Value::as_str) == Some("text")
-                        })
-                        .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
-                        .filter_map(typed)
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                (!parts.is_empty()).then(|| parts.join("\n"))
+                crate::memory::handler::user_typed_text(msg.get("content")?)
             })
         })
         .unwrap_or_default()

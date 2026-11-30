@@ -113,9 +113,11 @@ impl ProjectResolver {
             return Some(ident);
         }
 
-        // Tier 3: CLI-level override.
+        // Tier 3: CLI-level override. A native path: leading and trailing
+        // spaces are part of the directory name, so it is not trimmed
+        // (upstream `d29c4621`).
         if let Some(ref cwd_override) = ctx.project_root_override
-            && let Some(ident) = identity_from_cwd(cwd_override)
+            && let Some(ident) = identity_from_path(cwd_override)
         {
             return Some(ident);
         }
@@ -301,9 +303,14 @@ fn extract_cwd_from_system_prompt(system_prompt: &str) -> Option<String> {
     None
 }
 
-/// Derive `(project_key, display_name)` from a raw cwd path.
+/// Derive `(project_key, display_name)` from a raw cwd path, as client text:
+/// surrounding whitespace is dropped.
 fn identity_from_cwd(raw_cwd: &str) -> Option<(String, String)> {
-    let cwd = raw_cwd.trim();
+    identity_from_path(raw_cwd.trim())
+}
+
+/// [`identity_from_cwd`] for a path taken exactly as given.
+fn identity_from_path(cwd: &str) -> Option<(String, String)> {
     if cwd.is_empty() {
         return None;
     }
@@ -450,6 +457,32 @@ mod tests {
         let (key, display) = result.unwrap();
         assert!(key.starts_with("my-app-"));
         assert_eq!(display, "my-app");
+    }
+
+    /// Upstream `d29c4621`: the operator override is a native path, so a
+    /// leading or trailing space names a different directory. Header text
+    /// still trims.
+    #[test]
+    fn the_project_root_override_keeps_its_spaces() {
+        let key = |root: &str| {
+            ProjectResolver
+                .resolve(&RequestContext {
+                    project_root_override: Some(root.into()),
+                    ..Default::default()
+                })
+                .expect("resolves")
+                .0
+        };
+        assert_ne!(key("/opt/project"), key("/opt/project "));
+        assert_ne!(key("project"), key(" project"));
+        let header = ProjectResolver
+            .resolve(&RequestContext {
+                headers: HashMap::from([("x-headroom-cwd".into(), "  /opt/project  ".into())]),
+                ..Default::default()
+            })
+            .expect("resolves")
+            .0;
+        assert_eq!(header, key("/opt/project"));
     }
 
     #[test]

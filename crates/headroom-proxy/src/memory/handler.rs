@@ -1328,6 +1328,10 @@ impl MemoryHandler {
             }
         };
 
+        if !owns_memory(backend.as_ref(), memory_id, &effective_user_id).await {
+            return not_found(memory_id);
+        }
+
         let update_reason = reason.unwrap_or("no reason");
         match backend
             .update_memory(
@@ -1342,8 +1346,11 @@ impl MemoryHandler {
                 serde_json::json!({"status": "updated", "memory_id": memory.id}).to_string()
             }
             Err(_e) => {
-                // Fallback: delete old, save new
-                let _ = backend.delete_memory(memory_id).await;
+                // Fallback: delete old, save new. Ownership was checked above;
+                // nothing deleted means the id went away, so save no stray copy.
+                if !backend.delete_memory(memory_id).await.unwrap_or(false) {
+                    return not_found(memory_id);
+                }
                 match backend
                     .save_memory(
                         new_content,
@@ -1383,7 +1390,7 @@ impl MemoryHandler {
                 .to_string();
         }
 
-        let (_scope, _effective) = self.resolve_for_request(user_id, request_context);
+        let (_scope, effective_user_id) = self.resolve_for_request(user_id, request_context);
 
         let backend = match self.backend.as_ref() {
             Some(b) => b,
@@ -1393,6 +1400,9 @@ impl MemoryHandler {
             }
         };
 
+        if !owns_memory(backend.as_ref(), memory_id, &effective_user_id).await {
+            return not_found(memory_id);
+        }
         let deleted = backend.delete_memory(memory_id).await.unwrap_or(false);
         serde_json::json!({
             "status": if deleted { "deleted" } else { "not_found" },
@@ -1667,6 +1677,24 @@ impl MemoryHandler {
 
 // ─── Free functions ──────────────────────────────────────────────────────
 
+/// Whether `memory_id` exists and `user_id` may change it (upstream
+/// `48df6df4`). `memory_update` and `memory_delete` take an id from the
+/// model, and the store is shared by every user: without this, an id that
+/// belongs to someone else is overwritten or deleted. A failed lookup counts
+/// as not owned.
+async fn owns_memory(backend: &dyn MemoryBackend, memory_id: &str, user_id: &str) -> bool {
+    matches!(
+        backend.get_memory(memory_id).await,
+        Ok(Some(memory)) if super::router::visible_to(&memory.user_id, user_id)
+    )
+}
+
+/// The answer for an id the caller cannot see: the same whether it is missing
+/// or owned by someone else, so the reply leaks neither.
+fn not_found(memory_id: &str) -> String {
+    serde_json::json!({"status": "not_found", "memory_id": memory_id}).to_string()
+}
+
 /// The latest user message's typed text, the memory search query.
 ///
 /// Claude Code opens a user message with `<system-reminder>` blocks, so taking
@@ -1674,31 +1702,57 @@ impl MemoryHandler {
 /// typed. Reminder spans are cut out and the remaining text joined (upstream
 /// 4e5a67a3, f542b704, 12dca26a).
 fn extract_user_query(messages: &[Value]) -> Option<String> {
-    let typed = |text: &str| {
-        let text = strip_system_reminders(text);
-        (!text.is_empty()).then_some(text)
-    };
     for msg in messages.iter().rev() {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
         if role != "user" {
             continue;
         }
         let content = msg.get("content")?;
-        let parts: Vec<String> = match content {
-            Value::String(s) => typed(s).into_iter().collect(),
-            Value::Array(blocks) => blocks
+        if let Some(text) = user_typed_text(content) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// What the user typed in one message's `content`: text blocks with
+/// `<system-reminder>` spans cut out, joined; `None` when nothing is left.
+///
+/// Claude Code answers a ToolSearch with a `tool_result` holding
+/// `tool_reference` blocks and adds a "Tool loaded." text block beside it.
+/// That note is the harness talking, so it is dropped in that message only
+/// and the search falls back to the real question (upstream `dcd03b9b`).
+pub(crate) fn user_typed_text(content: &Value) -> Option<String> {
+    const TOOL_LOADED_NOTE: &str = "Tool loaded.";
+    let typed = |text: &str| {
+        let text = strip_system_reminders(text);
+        (!text.is_empty()).then_some(text)
+    };
+    let parts: Vec<String> = match content {
+        Value::String(s) => typed(s).into_iter().collect(),
+        Value::Array(blocks) => {
+            let tool_search_load = blocks.iter().any(|block| {
+                block.get("type").and_then(Value::as_str) == Some("tool_result")
+                    && block
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|inner| {
+                            inner.iter().any(|r| {
+                                r.get("type").and_then(Value::as_str) == Some("tool_reference")
+                            })
+                        })
+            });
+            blocks
                 .iter()
                 .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
                 .filter_map(|block| block.get("text").and_then(Value::as_str))
                 .filter_map(typed)
-                .collect(),
-            _ => Vec::new(),
-        };
-        if !parts.is_empty() {
-            return Some(parts.join("\n"));
+                .filter(|text| !(tool_search_load && text == TOOL_LOADED_NOTE))
+                .collect()
         }
-    }
-    None
+        _ => Vec::new(),
+    };
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 /// Remove complete `<system-reminder …>…</system-reminder>` spans and keep the
@@ -1913,6 +1967,43 @@ mod tests {
             extract_user_query(&msgs).as_deref(),
             Some("fix the parser\nthen run the tests")
         );
+    }
+
+    /// Upstream `dcd03b9b`: Claude Code's "Tool loaded." note beside a
+    /// ToolSearch `tool_reference` result is not the question. The search
+    /// falls back to the message the user typed.
+    #[test]
+    fn extract_user_query_skips_the_tool_loaded_note() {
+        let load = |extra: Option<&str>| {
+            let mut content = vec![
+                json!({"type": "tool_result", "tool_use_id": "t1", "content": [
+                    {"type": "tool_reference", "tool_name": "WebFetch"},
+                ]}),
+                json!({"type": "text", "text": "Tool loaded."}),
+            ];
+            if let Some(text) = extra {
+                content.push(json!({"type": "text", "text": text}));
+            }
+            vec![
+                json!({"role": "user", "content": "why is the cache cold?"}),
+                json!({"role": "assistant", "content": "searching"}),
+                json!({"role": "user", "content": content}),
+            ]
+        };
+        assert_eq!(
+            extract_user_query(&load(None)).as_deref(),
+            Some("why is the cache cold?")
+        );
+        // Other text in that turn still counts; only the note goes.
+        assert_eq!(
+            extract_user_query(&load(Some("and the TTL?"))).as_deref(),
+            Some("and the TTL?")
+        );
+        // Without a tool_reference the same words are the user's.
+        let typed = vec![json!({"role": "user", "content": [
+            {"type": "text", "text": "Tool loaded."},
+        ]})];
+        assert_eq!(extract_user_query(&typed).as_deref(), Some("Tool loaded."));
     }
 
     /// A reminder buried mid-block is cut out; the words around it stay.

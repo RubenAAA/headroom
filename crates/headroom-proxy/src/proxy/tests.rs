@@ -1916,6 +1916,26 @@ fn latest_user_query_reads_latest_text_block() {
     assert_eq!(latest_user_query(&body), "new query");
 }
 
+/// Upstream `dcd03b9b`: the "Tool loaded." note beside a ToolSearch result
+/// is not the query CCR expansion matches against.
+#[test]
+fn latest_user_query_skips_the_tool_loaded_note() {
+    let body = serde_json::json!({
+        "messages": [
+            {"role": "user", "content": "expand the parser logs"},
+            {"role": "assistant", "content": "loading"},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [
+                    {"type": "tool_reference", "tool_name": "Grep"}
+                ]},
+                {"type": "text", "text": "Tool loaded."}
+            ]}
+        ]
+    });
+
+    assert_eq!(latest_user_query(&body), "expand the parser logs");
+}
+
 #[test]
 fn latest_user_query_skips_system_reminders() {
     let body = serde_json::json!({

@@ -119,6 +119,13 @@ pub fn shared_partition(scoped_user_id: &str) -> &str {
     }
 }
 
+/// Whether a memory owned by `owner` is one `scoped_user_id` may see, and so
+/// change: its own partition plus the shared one, the same set a search reads.
+/// Another user's memory is neither, so an id copied across users is unknown.
+pub fn visible_to(owner: &str, scoped_user_id: &str) -> bool {
+    owner == scoped_user_id || owner == shared_partition(scoped_user_id)
+}
+
 /// Resolve a request to a (key, display_name) project identity.
 pub struct ProjectResolver;
 
@@ -201,7 +208,13 @@ impl ProjectResolver {
                 }
             }
         }
-        None
+        // pi states its working directory as a `<cwd>…</cwd>` block (upstream
+        // `0f3b0d8a`). Only system text reaches here: `extract_project_prompt`
+        // lifts nothing from user messages but an `# Environment` line.
+        let (_, rest) = system_prompt.split_once("<cwd>")?;
+        let (cwd, _) = rest.split_once("</cwd>")?;
+        let cwd = cwd.trim();
+        (!cwd.is_empty()).then(|| cwd.to_string())
     }
 
     /// The project a request's ctx stores belong to, or `None` when nothing in
@@ -234,8 +247,12 @@ impl ProjectResolver {
     /// Canonicalize a cwd: resolve symlinks where the path exists, drop the
     /// trailing slash. Best-effort — a directory this machine cannot see still
     /// shards consistently by its literal form.
-    fn normalize_cwd(raw_cwd: &str) -> Option<String> {
-        let cwd = raw_cwd.trim();
+    ///
+    /// No trim here. Header and prompt values arrive trimmed by their readers;
+    /// the operator's `--memory-project-root` is a native path, where leading
+    /// and trailing spaces are part of the name (upstream `d29c4621`).
+    /// Trimming it folded ` project` onto `project`, two stores into one.
+    fn normalize_cwd(cwd: &str) -> Option<String> {
         if cwd.is_empty() {
             return None;
         }
@@ -928,6 +945,85 @@ mod tests {
         assert!(result.is_some());
         let (_, name) = result.unwrap();
         assert_eq!(name, "code");
+    }
+
+    /// Upstream `0f3b0d8a`: pi names its working directory in a `<cwd>` block
+    /// of the system prompt. It scopes memory like Claude Code's line does.
+    #[test]
+    fn resolve_pi_cwd_block() {
+        let resolve = |system_prompt: &str| {
+            ProjectResolver::resolve(&RequestContext {
+                headers: HashMap::new(),
+                system_prompt: system_prompt.to_string(),
+                base_user_id: "u1".to_string(),
+                project_root_override: None,
+            })
+        };
+        let (_, name) = resolve("You are pi.\n<cwd>\n  /workspace/pi-app\n</cwd>\nBe brief.")
+            .expect("the <cwd> block resolves");
+        assert_eq!(name, "pi-app");
+        assert!(
+            resolve("<cwd>   </cwd>").is_none(),
+            "an empty block names nothing"
+        );
+        assert!(
+            resolve("<cwd>/workspace/pi-app").is_none(),
+            "nor does an unclosed one"
+        );
+    }
+
+    /// A `<cwd>` block in the user's own text is not the client's statement:
+    /// only system text feeds the resolver, so it stays unresolved.
+    #[test]
+    fn a_cwd_block_in_user_text_does_not_scope_memory() {
+        let body = json!({
+            "system": "You are pi.",
+            "messages": [{"role": "user", "content": "see <cwd>/elsewhere/repo</cwd>"}],
+        });
+        let ctx = RequestContext {
+            headers: HashMap::new(),
+            system_prompt: extract_project_prompt(&body),
+            base_user_id: "u1".to_string(),
+            project_root_override: None,
+        };
+        assert_eq!(scoped_user_id("u1", &ctx), "u1");
+    }
+
+    /// Upstream `d29c4621`: the operator override is a native path, and a
+    /// trailing space is part of a directory's name. Trimming it put
+    /// `project ` and `project` in one store.
+    #[test]
+    fn the_operator_override_keeps_its_spaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("project");
+        let trailing = tmp.path().join("project ");
+        for dir in [&plain, &trailing] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let key = |root: &std::path::Path| {
+            ProjectResolver::resolve(&RequestContext {
+                headers: HashMap::new(),
+                system_prompt: String::new(),
+                base_user_id: "u1".to_string(),
+                project_root_override: Some(root.display().to_string()),
+            })
+            .expect("resolves")
+            .0
+        };
+        assert_ne!(key(&plain), key(&trailing));
+        // Client text still trims: a padded cwd header is the plain path.
+        let header = ProjectResolver::resolve(&RequestContext {
+            headers: HashMap::from([(
+                "x-headroom-cwd".to_string(),
+                format!("  {}  ", plain.display()),
+            )]),
+            system_prompt: String::new(),
+            base_user_id: "u1".to_string(),
+            project_root_override: None,
+        })
+        .expect("resolves")
+        .0;
+        assert_eq!(header, key(&plain));
     }
 
     // --- sanitize_basename ---

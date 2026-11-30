@@ -612,3 +612,84 @@ async fn a_project_path_that_does_not_exist_is_refused() {
         "a mistyped project must not open a partition nobody will search: {out}"
     );
 }
+
+/// The JSON payload of the single tool result [`call_as`] returned.
+fn payload(results: &str) -> serde_json::Value {
+    let results: serde_json::Value = serde_json::from_str(results).unwrap();
+    serde_json::from_str(results[0]["content"].as_str().unwrap()).unwrap()
+}
+
+/// Upstream `48df6df4`: `memory_update` and `memory_delete` take an id from the
+/// model, and one store serves every user. An id that belongs to someone else
+/// must read as unknown, not be overwritten or deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_users_memory_cannot_be_updated_or_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let handler = handler(dir.path());
+    let content = "alice deploys the billing service from the release branch only";
+    let saved = call_as(
+        &handler,
+        "alice",
+        "memory_save",
+        json!({"content": content}),
+    )
+    .await;
+    let id = payload(&saved)["memory_id"].as_str().unwrap().to_string();
+
+    let deleted = call_as(&handler, "bob", "memory_delete", json!({"memory_id": id})).await;
+    assert_eq!(payload(&deleted)["status"], "not_found", "{deleted}");
+    let updated = call_as(
+        &handler,
+        "bob",
+        "memory_update",
+        json!({"memory_id": id, "new_content": "bob was here"}),
+    )
+    .await;
+    assert_eq!(payload(&updated)["status"], "not_found", "{updated}");
+
+    let listed = call_as(&handler, "alice", "memory_list", json!({})).await;
+    assert!(
+        listed.contains(&id) && listed.contains("release branch"),
+        "alice's memory must be untouched: {listed}"
+    );
+    let bobs = call_as(&handler, "bob", "memory_list", json!({})).await;
+    assert!(
+        !bobs.contains("bob was here"),
+        "a refused update must not save a replacement either: {bobs}"
+    );
+}
+
+/// The control for the test above: the owner can still change their memory,
+/// and so can a project session of the same user, whose search reads the
+/// shared partition the memory lives in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_can_still_update_and_delete_their_own_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let handler = handler(dir.path());
+    let saved = call_as(
+        &handler,
+        "alice",
+        "memory_save",
+        json!({"content": "alice prefers squash merges on the api repo"}),
+    )
+    .await;
+    let id = payload(&saved)["memory_id"].as_str().unwrap().to_string();
+
+    let updated = call_as(
+        &handler,
+        "alice",
+        "memory_update",
+        json!({"memory_id": id, "new_content": "alice prefers rebase merges on the api repo"}),
+    )
+    .await;
+    assert_eq!(payload(&updated)["status"], "updated", "{updated}");
+
+    let deleted = call_as(
+        &handler,
+        "alice::api-0000000000000000",
+        "memory_delete",
+        json!({"memory_id": id}),
+    )
+    .await;
+    assert_eq!(payload(&deleted)["status"], "deleted", "{deleted}");
+}
