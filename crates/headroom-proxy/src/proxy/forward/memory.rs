@@ -105,12 +105,28 @@ pub(crate) fn request_carries_memory_tools(forwarded_body: &bytes::Bytes) -> boo
         .and_then(|v| v.as_array())
         .is_some_and(|tools| {
             tools.iter().any(|t| {
-                t.get("name").and_then(|n| n.as_str()).is_some_and(|name| {
-                    crate::memory::tool_adapter::MEMORY_TOOL_NAMES.contains(&name)
-                        || name == crate::memory::tool_adapter::NATIVE_MEMORY_TOOL_NAME
-                })
+                // Flat (Anthropic, Responses) or nested under `function` (Chat).
+                t.get("name")
+                    .or_else(|| t.get("function").and_then(|f| f.get("name")))
+                    .and_then(|n| n.as_str())
+                    .is_some_and(crate::memory::tool_adapter::is_memory_tool_name)
             })
         })
+}
+
+/// Whether the proxy itself put memory tools on this request: the forwarded
+/// body carries them and the client's own body does not.
+///
+/// Upstream `fda75de5`: the proxy runs only the memory tools it injected. A
+/// client that declares a memory-named tool keeps it (injection then adds
+/// none, see `tool_adapter::inject_tools`), so its calls must reach it rather
+/// than be run, hidden and continued here. A turn the proxy offered no memory
+/// tools has no proxy memory calls either.
+pub(crate) fn proxy_injected_memory_tools(
+    client_body: &bytes::Bytes,
+    forwarded_body: &bytes::Bytes,
+) -> bool {
+    request_carries_memory_tools(forwarded_body) && !request_carries_memory_tools(client_body)
 }
 
 /// One memory-continuation send attempt, classified into its loop action.
@@ -623,6 +639,29 @@ mod request_carries_memory_tools_tests {
             "tools": [{"name": "memory", "type": "memory_20250818"}],
         }));
         assert!(request_carries_memory_tools(&b));
+    }
+
+    #[test]
+    fn a_chat_shaped_memory_tool_counts() {
+        let b = body(serde_json::json!({
+            "model": "m",
+            "tools": [{"type": "function", "function": {"name": "memory_save"}}],
+        }));
+        assert!(request_carries_memory_tools(&b));
+    }
+
+    /// Upstream `fda75de5`: only tools the proxy added are the proxy's.
+    #[test]
+    fn only_tools_the_client_did_not_send_were_injected() {
+        let client = body(serde_json::json!({"tools": [{"name": "Read"}]}));
+        let injected = body(serde_json::json!({
+            "tools": [{"name": "Read"}, {"name": "memory_search"}],
+        }));
+        assert!(super::proxy_injected_memory_tools(&client, &injected));
+        // The client's own `memory_search`, forwarded as it came.
+        assert!(!super::proxy_injected_memory_tools(&injected, &injected));
+        // Nothing injected at all.
+        assert!(!super::proxy_injected_memory_tools(&client, &client));
     }
 
     #[test]

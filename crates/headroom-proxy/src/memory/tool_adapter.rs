@@ -25,6 +25,22 @@ pub const NATIVE_MEMORY_TOOL_NAME: &str = "memory";
 pub const NATIVE_MEMORY_TOOL_TYPE: &str = "memory_20250818";
 pub const ANTHROPIC_BETA_HEADER: &str = "context-management-2025-06-27";
 
+/// Whether `name` is one of the proxy's memory tools, custom or native.
+pub fn is_memory_tool_name(name: &str) -> bool {
+    MEMORY_TOOL_NAMES.contains(&name) || name == NATIVE_MEMORY_TOOL_NAME
+}
+
+/// True when the client declared a tool under one of the memory names.
+///
+/// Such a client keeps the whole memory namespace for the request: the proxy
+/// injects none of its own, so it runs none either (upstream `fda75de5`).
+/// Topping up the names the client left free would make the turn half the
+/// client's and half the proxy's under one name set, and the interception
+/// points downstream only learn whether the proxy injected, not which names.
+fn client_claims_memory_names(existing_names: &HashSet<String>) -> bool {
+    existing_names.iter().any(|name| is_memory_tool_name(name))
+}
+
 // ─── Provider type ───────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -375,6 +391,9 @@ pub fn inject_tools(
 
     let mut tools_arr = tools.as_array().cloned().unwrap_or_default();
     let existing_names = get_existing_tool_names(&tools_arr);
+    if client_claims_memory_names(&existing_names) {
+        return (tools.clone(), serde_json::json!({}));
+    }
     let mut beta_headers = serde_json::json!({});
 
     // Anthropic native tool
@@ -412,6 +431,9 @@ pub fn inject_responses_tools(tools: &Value, config: &MemoryToolAdapterConfig) -
     }
     let mut tools_arr = tools.as_array().cloned().unwrap_or_default();
     let existing_names = get_existing_tool_names(&tools_arr);
+    if client_claims_memory_names(&existing_names) {
+        return (tools.clone(), serde_json::json!({}));
+    }
     for schema in responses_tools() {
         let name = schema.get("name").and_then(Value::as_str).unwrap_or("");
         if !existing_names.contains(name) {
@@ -1005,16 +1027,29 @@ mod tests {
         assert!(tools[0].get("name").is_some());
     }
 
+    /// Upstream `fda75de5`: a client that declares any memory-named tool owns
+    /// those names, so the proxy adds none of its own, in any shape.
     #[test]
-    fn inject_tools_skips_existing() {
+    fn inject_tools_leaves_a_client_memory_tool_alone() {
         let config = MemoryToolAdapterConfig {
             use_native_tool: false,
             ..Default::default()
         };
-        let existing = json!([{"name": "memory_save"}]);
+        let existing = json!([{"name": "Read"}, {"name": "memory_save"}]);
         let (tools, _) = inject_tools(&existing, Provider::Anthropic, &config);
-        // 1 existing + 4 new (memory_save skipped) = 5 total
-        assert_eq!(tools.as_array().unwrap().len(), 5);
+        assert_eq!(tools, existing);
+        let chat = json!([{"type": "function", "function": {"name": "memory_search"}}]);
+        let (tools, _) = inject_tools(&chat, Provider::Openai, &config);
+        assert_eq!(tools, chat);
+        let native = MemoryToolAdapterConfig {
+            use_native_tool: true,
+            ..Default::default()
+        };
+        let (tools, headers) = inject_tools(&existing, Provider::Anthropic, &native);
+        assert_eq!(tools, existing);
+        assert_eq!(headers, json!({}));
+        let (tools, _) = inject_responses_tools(&existing, &config);
+        assert_eq!(tools, existing);
     }
 
     // --- get_beta_headers ---

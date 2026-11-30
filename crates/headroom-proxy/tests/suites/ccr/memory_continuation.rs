@@ -186,6 +186,12 @@ async fn upstream_buffered(
 /// understands Anthropic events, so a buffered JSON body routed through it
 /// would be swallowed and the client would see an empty 200.
 async fn run_buffered_turn(dir: &TempDir) -> (String, Vec<String>, usize) {
+    let tools =
+        json!([{"name": "Read", "description": "read a file", "input_schema": {"type": "object"}}]);
+    run_buffered_turn_with_tools(dir, tools).await
+}
+
+async fn run_buffered_turn_with_tools(dir: &TempDir, tools: Value) -> (String, Vec<String>, usize) {
     let rounds = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (addr, _task) = upstream_buffered(Arc::clone(&rounds), Arc::clone(&seen)).await;
@@ -209,7 +215,7 @@ async fn run_buffered_turn(dir: &TempDir) -> (String, Vec<String>, usize) {
         "model": "claude-opus-5",
         "stream": false,
         "messages": [{"role": "user", "content": "what did we learn about the split TTL?"}],
-        "tools": [{"name": "Read", "description": "read a file", "input_schema": {"type": "object"}}],
+        "tools": tools,
     });
     let text = reqwest::Client::new()
         .post(format!("{}/v1/messages", proxy.url()))
@@ -450,5 +456,63 @@ async fn the_continuation_ends_with_a_user_message() {
         Some("user"),
         "continuation must end with the tool result, not a prefill: {}",
         upstream_saw[1]
+    );
+}
+
+/// The client's own tool list, with a `memory_search` of its own beside `Read`.
+fn tools_with_a_client_memory_search() -> Value {
+    json!([
+        {"name": "Read", "description": "read a file", "input_schema": {"type": "object"}},
+        {"name": "memory_search", "description": "the client's notes", "input_schema": {"type": "object"}},
+    ])
+}
+
+/// Upstream `fda75de5`: a client that declares `memory_search` itself owns
+/// it. The proxy adds no memory tools of its own, and the model's call
+/// reaches the client as it came: not run, not hidden, no continuation sent.
+/// Checked streamed with CCR on (where the context used to be built on every
+/// turn) and off.
+#[tokio::test]
+async fn a_client_declared_memory_tool_stays_the_clients_when_streamed() {
+    for ccr in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let (client_saw, upstream_saw, rounds) =
+            run_turn_with_tools_and_ccr(&dir, Some(tools_with_a_client_memory_search()), ccr).await;
+
+        assert_eq!(rounds, 1, "ccr={ccr}: no continuation may be sent");
+        assert!(
+            !upstream_saw[0].contains("memory_save"),
+            "ccr={ccr}: the proxy must add none of its memory tools: {}",
+            upstream_saw[0]
+        );
+        assert!(
+            client_saw.contains("\"type\":\"tool_use\"")
+                && client_saw.contains("\"name\":\"memory_search\""),
+            "ccr={ccr}: the client must get its own call: {client_saw}"
+        );
+    }
+}
+
+/// The buffered arm of the test above.
+#[tokio::test]
+async fn a_client_declared_memory_tool_stays_the_clients_when_buffered() {
+    let dir = TempDir::new().unwrap();
+    let (client_saw, upstream_saw, rounds) =
+        run_buffered_turn_with_tools(&dir, tools_with_a_client_memory_search()).await;
+
+    assert_eq!(rounds, 1, "no continuation may be sent");
+    assert!(
+        !upstream_saw[0].contains("memory_save"),
+        "the proxy must add none of its memory tools: {}",
+        upstream_saw[0]
+    );
+    let body: Value = serde_json::from_str(&client_saw).unwrap();
+    assert!(
+        body["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["type"] == "tool_use" && b["name"] == "memory_search"),
+        "the client must get its own call: {client_saw}"
     );
 }

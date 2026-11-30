@@ -39,16 +39,20 @@ use crate::cache_stabilization::drift_detector::compute_structural_hash;
 use crate::config::Config;
 
 /// Build the memory context for a request, or `None` when memory is off or
-/// uninitialised. Mirrors the gate on the injection site, so the proxy resolves
-/// exactly the turns it injected into.
+/// uninitialised, or when the proxy injected no memory tools on this request
+/// (`proxy_injected`, see `forward::proxy_injected_memory_tools`). Upstream
+/// `fda75de5`: a memory-named call on any other turn is the client's (it
+/// declared the tool) or one nobody offered; either way it reaches the client
+/// untouched rather than being run, hidden and continued here.
 pub(crate) async fn memory_tool_context(
     state: &AppState,
     headers_snapshot: &Option<http::HeaderMap>,
     provider: Option<&str>,
     request_body: &bytes::Bytes,
+    proxy_injected: bool,
 ) -> Option<MemoryToolContext> {
     let handler = state.memory_handler.as_ref()?;
-    if !handler.is_initialized() {
+    if !handler.is_initialized() || !proxy_injected {
         return None;
     }
     let provider = match provider? {

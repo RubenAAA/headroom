@@ -249,6 +249,8 @@ impl RoutedCcr {
     /// Scoped off the client's own request: that is where the system prompt
     /// with the working directory lives, and the memory partition is keyed on
     /// it. The translated body upstream no longer carries it in that shape.
+    /// `memory_tools_injected` says whether this turn's transforms added the
+    /// memory tools; without it the model's memory calls are the client's.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn assemble(
         state: &crate::proxy::AppState,
@@ -261,6 +263,7 @@ impl RoutedCcr {
         responses_shape: bool,
         redact_session_key: &str,
         zen_lane_key: Option<&str>,
+        memory_tools_injected: bool,
     ) -> Option<RoutedCcr> {
         let routed_memory = crate::proxy::memory_tool_context(
             state,
@@ -269,6 +272,7 @@ impl RoutedCcr {
             &serde_json::to_vec(parsed)
                 .map(Bytes::from)
                 .unwrap_or_default(),
+            memory_tools_injected,
         )
         .await;
         let ccr_stores = state.ctx_offload.as_ref().map(|r| r.store.stores());

@@ -269,6 +269,13 @@ pub async fn handle_messages(
     };
     let parsed = prepared.parsed;
     let egress_lane_key = prepared.ctx_report.lane_key.clone();
+    // Read before the report moves on: the proxy runs only memory tools it
+    // injected on this turn (upstream `fda75de5`).
+    let memory_tools_injected = prepared
+        .ctx_report
+        .transforms_applied
+        .iter()
+        .any(|t| t == "memory_tools");
 
     // A target selects the Responses shape; a `:chat:` route keeps Chat
     // Completions and gets its upstream model name set after translation.
@@ -482,6 +489,7 @@ pub async fn handle_messages(
         is_responses,
         &prepared.redact_session_key,
         is_zen.then_some(egress_lane_key.as_str()),
+        memory_tools_injected,
     )
     .await;
 

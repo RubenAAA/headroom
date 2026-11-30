@@ -803,10 +803,10 @@ pub(crate) async fn assemble_response_stream(
     // run them server-side even when CCR is off. Without this the client's
     // stream carries `tool_use` blocks for tools it never declared, and
     // Claude Code answers `No such tool available: memory_save` (every
-    // request streams). The tools scan gates the CCR-off case only: for
-    // CCR-eligible turns the context is built exactly as before (whenever
-    // memory is on, even if this body carries no definitions), so a
-    // hallucinated memory call on those turns keeps the old suppression.
+    // request streams). The tools scan gates the CCR-off case only. On every
+    // turn the context exists only when the proxy injected the memory tools
+    // (upstream `fda75de5`): a memory-named call on any other turn is the
+    // client's, or one nobody offered, and streams through to the client.
     // Non-memory, non-CCR turns stream through untouched exactly as before.
     // Transport guards mirror `ccr_stream_eligible`: the fold only
     // understands Anthropic SSE — a buffered or failed body has no events to
@@ -828,6 +828,7 @@ pub(crate) async fn assemble_response_stream(
             headers_snapshot,
             Some("anthropic"),
             original_buffered,
+            forward::proxy_injected_memory_tools(original_buffered, &continuation_base),
         )
         .await
     } else {
@@ -1349,6 +1350,7 @@ where
                     headers_snapshot,
                     memory_provider,
                     original_buffered,
+                    forward::proxy_injected_memory_tools(original_buffered, continuation_base),
                 )
                 .await;
 
