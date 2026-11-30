@@ -1113,11 +1113,7 @@ async fn try_replay_stripped_resend(
                 request_id = %request_id,
                 "routed upstream connection failed after replay-prefix retry"
             );
-            // Generic body: the transport detail is in the warn above and
-            // must not reach the client (same redaction as `crate::error`).
-            Err(crate::error::transient_response(
-                "upstream transient error".to_string(),
-            ))
+            Err(transport_failure_response(&e))
         }
     }
 }
@@ -1199,13 +1195,26 @@ async fn try_zen_hold(
                         request_id = %request_id,
                         "routed upstream connection failed after Zen rate-limit hold"
                     );
-                    Err(crate::error::transient_response(
-                        "upstream transient error".to_string(),
-                    ))
+                    Err(transport_failure_response(&e))
                 }
             }
         }
     }
+}
+
+/// The client's answer to a re-send that failed in transport. A transient
+/// error gets 503 + Retry-After; one after the request went out (a TLS
+/// record error) gets a bare 502, so the client does not re-send a POST the
+/// provider may have seen. Generic bodies: the detail is in the caller's
+/// warn and must not reach the client (same redaction as `crate::error`).
+fn transport_failure_response(e: &reqwest::Error) -> Response {
+    if crate::proxy::is_retryable_transport_error(e) {
+        return crate::error::transient_response("upstream transient error".to_string());
+    }
+    Response::builder()
+        .status(StatusCode::BAD_GATEWAY)
+        .body(Body::from("upstream request failed"))
+        .expect("static response")
 }
 
 /// What the transport-error arm decided: sleep and re-send, or fail now.
