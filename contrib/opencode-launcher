@@ -121,6 +121,20 @@ done
 # restarts on its own, so nothing here ever kills it — but after a reboot
 # nothing is watching either. Ensure exactly one instance whenever a proxy
 # is up for this session to use.
+# True when every running watcher was started in per-egress mode, so it
+# rotates only its own egress and never the device-wide VPN route. Reads
+# /proc/<pid>/environ; where that's unreadable (no /proc, another user's
+# process) it answers no and the warnings below still fire.
+watchers_in_egress_mode() {
+    local pid found=0
+    for pid in $(pgrep -f "[z]en-rotate-watch\.sh"); do
+        found=1
+        tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null \
+            | grep -qx 'HEADROOM_ZEN_EGRESS_MODE=1' || return 1
+    done
+    [ "$found" = 1 ]
+}
+
 ensure_watcher() {
     local watch="$HOME/.local/bin/zen-rotate-watch.sh"
     if [ "${HEADROOM_DISABLE_ZEN_ROTATE_WATCH:-0}" = "1" ]; then
@@ -132,13 +146,16 @@ ensure_watcher() {
     if [ -n "${HEADROOM_ZEN_HTTP_PROXY_POOL:-}" ]; then
         if [ -z "${HEADROOM_ZEN_EGRESS_ROTATE_COMMAND:-}" ] || [ ! -x "$HEADROOM_ZEN_EGRESS_ROTATE_COMMAND" ]; then
             echo "headroom: Zen egress pool has no executable HEADROOM_ZEN_EGRESS_ROTATE_COMMAND; per-egress 429 and scheduled rotations are disabled (no shared VPN route will be changed)" >&2
-            if pgrep -f "[z]en-rotate-watch\.sh" >/dev/null 2>&1; then
+            if pgrep -f "[z]en-rotate-watch\.sh" >/dev/null 2>&1 && ! watchers_in_egress_mode; then
                 echo "headroom: an existing watcher may still rotate the device-wide VPN route; stop it before relying on isolated egresses" >&2
             fi
             return 0
         fi
         if pgrep -f "[z]en-rotate-watch\.sh" >/dev/null 2>&1; then
-            echo "headroom: an existing watcher may still rotate the device-wide VPN route; restart it in per-egress mode before relying on the Zen pool" >&2
+            # Already watching. Warn only when that watcher could move the
+            # shared VPN route, not on every launch beside a per-egress one.
+            watchers_in_egress_mode \
+                || echo "headroom: an existing watcher may still rotate the device-wide VPN route; restart it in per-egress mode before relying on the Zen pool" >&2
             return 0
         fi
         [ -x "$watch" ] || return 0
