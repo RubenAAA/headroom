@@ -71,8 +71,20 @@ fn timestamp_row_re() -> &'static Regex {
             r"(?x)
             ^\s*\[?(?:
               \d{4}-\d{2}-\d{2}[T\ ]\d{1,2}:\d{2}   # 2026-09-02 14:30 / ISO 8601
+            | \d{4}/\d{2}/\d{2}[T\ ]\d{1,2}:\d{2}   # Go log, nginx error log: 2026/09/02 14:30
             | \d{2}/\d{2}/\d{2,4}[T\ ]\d{1,2}:\d{2}  # 09/02/2026 14:30
             | [A-Z][a-z]{2}\s+\d{1,2}\s+\d{1,2}:\d{2} # syslog: Aug 16 11:02
+            | [IWEF]\d{4}\s+\d{1,2}:\d{2}             # klog/glog: E0902 14:30
+            | [DIWEFA],\ \[\d{4}-\d{2}-\d{2}T\d{2}:\d{2} # Ruby Logger: I, [2026-09-02T14:30
+            # Common/combined access log: 10.0.0.7 - - [02/Sep/2026:14:30:00.
+            # The fields hold no ':', so a `grep -n` row
+            # (`path:12:10.0.0.7 - - [...`) is not claimed. The host takes
+            # name/IPv4 characters only, capped at 255 (DNS names are at most
+            # 253), so a grep row's path or a long unbroken line is not
+            # scanned to its end. ASCII only (upstream's `\w` is Unicode): 255
+            # copies of the Unicode class overflow the regex crate's size
+            # limit, and hosts are ASCII (IDNs travel as punycode).
+            | [A-Za-z0-9_.-]{1,255}\ [^\s:]+\ [^\s:]+\ \[\d{2}/[A-Z][a-z]{2}/\d{4}:\d{2}:\d{2}
             | \d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?(?:\s|\]|$) # bare 15:03:53
             )",
         )
@@ -269,6 +281,14 @@ pub fn fold_repeated_blocks(text: &str) -> String {
 /// no `/` pass through untouched. Exactly reversed by [`search_dir_unheading`];
 /// [`compact_lossless`] verifies the round-trip.
 pub fn search_dir_heading(text: &str) -> String {
+    search_dir_heading_with(text, false)
+}
+
+/// [`search_dir_heading`], where `backslash` also lets a `\` end a directory,
+/// as in the paths Windows tools print (ripgrep, Claude Code's Grep). Reverse
+/// with [`search_dir_unheading_with`] and the same flag.
+pub fn search_dir_heading_with(text: &str, backslash: bool) -> String {
+    let separators: &[char] = if backslash { &['/', '\\'] } else { &['/'] };
     let (lines, had_trailing) = split_keep_trailing(text);
     if lines.is_empty() {
         return text.to_string();
@@ -281,11 +301,12 @@ pub fn search_dir_heading(text: &str) -> String {
         } else {
             grep_row_re().captures(line)
         };
-        let matched = caps.as_ref().filter(|c| c["path"].contains('/'));
+        let matched = caps.as_ref().and_then(|c| {
+            let path = c.name("path")?.as_str();
+            path.rfind(separators).map(|i| (c, path, i + 1))
+        });
         match matched {
-            Some(c) => {
-                let path = &c["path"];
-                let cut = path.rfind('/').expect("path contains '/'") + 1;
+            Some((c, path, cut)) => {
                 let (dir_part, base) = path.split_at(cut);
                 if current_dir.as_deref() != Some(dir_part) {
                     out.push(dir_part.to_string());
@@ -309,6 +330,14 @@ pub fn search_dir_heading(text: &str) -> String {
 /// `base:line:content` data row; it is consumed and re-prefixed onto each
 /// following data row until a non-data line appears.
 pub fn search_dir_unheading(text: &str) -> String {
+    search_dir_unheading_with(text, false)
+}
+
+/// [`search_dir_unheading`] for a fold made by [`search_dir_heading_with`];
+/// `backslash` must match the flag the fold used (a header may then also end
+/// in `\`).
+pub fn search_dir_unheading_with(text: &str, backslash: bool) -> String {
+    let header_ends: &[char] = if backslash { &['/', '\\'] } else { &['/'] };
     let (lines, had_trailing) = split_keep_trailing(text);
     if lines.is_empty() {
         return text.to_string();
@@ -327,7 +356,7 @@ pub fn search_dir_unheading(text: &str) -> String {
             i += 1;
             continue;
         }
-        if line.ends_with('/') && i + 1 < n && dir_data_re().is_match(lines[i + 1]) {
+        if line.ends_with(header_ends) && i + 1 < n && dir_data_re().is_match(lines[i + 1]) {
             current_dir = Some(line);
             i += 1;
             continue;
@@ -724,10 +753,18 @@ pub fn compact_lossless(content: &str, kind: &str) -> String {
             // file fold misses entirely).
             let mut best = content.to_string();
             #[allow(clippy::type_complexity)]
-            let attempts: [(String, fn(&str) -> String); 2] = [
+            let mut attempts: Vec<(String, fn(&str) -> String)> = vec![
                 (search_heading(content), search_unheading),
                 (search_dir_heading(content), search_dir_unheading),
             ];
+            if content.contains('\\') {
+                // Windows tools (ripgrep, Claude Code's Grep) separate path
+                // parts with `\`. An extra candidate, not a replacement: on
+                // mixed `a/b\c.py` rows the `/`-only fold can still be smaller.
+                attempts.push((search_dir_heading_with(content, true), |t| {
+                    search_dir_unheading_with(t, true)
+                }));
+            }
             for (candidate, inverse) in attempts {
                 if inverse(&candidate) == content && candidate.len() < best.len() {
                     best = candidate;
@@ -1045,6 +1082,180 @@ mod tests {
     fn search_rows_without_a_slash_pass_through() {
         let text = "README:1:hello\nREADME:2:world\n";
         assert_eq!(search_dir_unheading(&search_dir_heading(text)), text);
+    }
+
+    // ─── Timestamp guard: more log formats (upstream #4901, #4907) ───────
+
+    fn sixty(row: impl Fn(u32) -> String) -> String {
+        (0..60).map(row).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn go_nginx_klog_access_and_ruby_logs_are_never_folded() {
+        let longest_host = [
+            &"h".repeat(63)[..],
+            &"h".repeat(63),
+            &"h".repeat(63),
+            &"h".repeat(61),
+        ]
+        .join("."); // 253 chars, the DNS maximum
+        let samples = [
+            sixty(|m| format!("2026/09/02 14:{m:02}:10 ERROR upstream timeout req={m}")),
+            sixty(|m| {
+                format!("2026/09/02 14:{m:02}:10 [error] 31#31: *{m} connect() failed (111: refused)")
+            }),
+            sixty(|m| format!("E0902 14:{m:02}:10.000000       1 reflector.go:{m}] failed to list *v1.Pod")),
+            sixty(|m| format!("10.0.0.7 - - [02/Sep/2026:14:{m:02}:10 +0000] \"GET /items/{m} HTTP/1.1\" 500 512")),
+            sixty(|m| format!("{longest_host} - - [02/Sep/2026:14:{m:02}:10 +0000] \"GET /\" 200 5")),
+            ["DEBUG", "INFO", "WARN", "ERROR", "FATAL", "ANY"]
+                .iter()
+                .flat_map(|sev| {
+                    (0..10).map(move |m| {
+                        format!(
+                            "{}, [2026-09-02T14:{m:02}:10.{m:06} #4321] {sev:>5} -- : request {m} handled",
+                            &sev[..1]
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ];
+        for sample in &samples {
+            assert_eq!(
+                compact_lossless(sample, "search"),
+                *sample,
+                "folded: {}",
+                &sample[..80]
+            );
+        }
+    }
+
+    #[test]
+    fn grep_rows_over_those_logs_still_fold() {
+        // `grep -n` output starts with the file path, so it is not a log row.
+        let cases = [
+            (
+                "2026/09/02/api.log",
+                "2026/09/02 14:30:{s} ERROR upstream timeout",
+            ),
+            (
+                "logs/nginx/error.log",
+                "2026/09/02 14:30:{s} [error] 31#31: connect() failed",
+            ),
+            (
+                "logs/controller.log",
+                "E0902 14:30:{s}.000000       1 reflector.go:100] list failed",
+            ),
+            (
+                "/var/log/nginx/access.log",
+                "10.0.0.7 - - [02/Sep/2026:14:30:{s} +0000] \"GET /\" 500",
+            ),
+            (
+                "log/production.log",
+                "I, [2026-09-02T14:30:{s}.000000 #1]  INFO -- : 200 OK",
+            ),
+        ];
+        for (path, row) in cases {
+            let grep = (1..=40)
+                .map(|i| {
+                    format!(
+                        "{path}:{i}:{}",
+                        row.replace("{s}", &format!("{:02}", i % 60))
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let out = compact_lossless(&grep, "search");
+            assert!(out.len() < grep.len(), "{path} did not fold");
+            assert_eq!(out.split('\n').next(), Some(path));
+        }
+    }
+
+    // ─── Windows separators (upstream #4956) ─────────────────────────────
+
+    fn deep_rows() -> String {
+        let groups: [(&str, &[&str]); 3] = [
+            (
+                "transforms",
+                &["anchor", "content", "diff", "log", "search", "smart"],
+            ),
+            ("ccr", &["store", "marker", "resolve", "batch"]),
+            ("signals", &["keyword", "tokens", "budget", "error"]),
+        ];
+        let mut out = String::new();
+        for (folder, names) in groups {
+            for (i, name) in names.iter().enumerate() {
+                out.push_str(&format!(
+                    "crates/headroom-core/src/{folder}/{name}.rs:{}:use std::collections::HashMap;\n",
+                    i + 3
+                ));
+            }
+        }
+        out
+    }
+
+    /// The same grep rows as a Windows tool prints them: `\` in each path.
+    fn windows(rows: &str) -> String {
+        rows.split_inclusive('\n')
+            .map(|row| {
+                let (path, rest) = row.split_once(':').unwrap();
+                format!("{}:{rest}", path.replace('/', "\\"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn search_dir_fold_handles_windows_backslash_paths() {
+        let posix = deep_rows();
+        let win = windows(&posix);
+        let folded = compact_lossless(&win, "search");
+        assert!(folded.len() < win.len(), "should shrink: {folded}");
+        assert_eq!(folded.len(), compact_lossless(&posix, "search").len());
+        assert_eq!(
+            folded.split('\n').next(),
+            Some(r"crates\headroom-core\src\transforms\")
+        );
+        assert_eq!(search_dir_unheading_with(&folded, true), win);
+    }
+
+    #[test]
+    fn windows_rows_whose_content_ends_in_a_backslash_round_trip() {
+        // A shell line continuation in the matched text must not read as a header.
+        let posix: String = (0..12)
+            .map(|i| {
+                format!(
+                    "docs/guides/page_{i}.md:{}:headroom proxy --port 8787 \\\n",
+                    i + 1
+                )
+            })
+            .collect();
+        let win = windows(&posix);
+        let folded = compact_lossless(&win, "search");
+        assert!(folded.len() < win.len());
+        assert_eq!(search_dir_unheading_with(&folded, true), win);
+    }
+
+    #[test]
+    fn slash_fold_keeps_a_line_ending_in_a_backslash_as_text() {
+        let text = "src/app/a.py:1:x\nsrc/app/b.py:2:y\nrun it with \\\nREADME.md:3:z\n";
+        assert_eq!(search_dir_unheading(&search_dir_heading(text)), text);
+    }
+
+    #[test]
+    fn mixed_separators_keep_the_slash_fold_when_it_is_smaller() {
+        // `rg pat headroom/cli headroom/proxy` on Windows prints
+        // `headroom/cli\x.py`. With the folders interleaved, factoring
+        // `headroom/` beats a header per folder.
+        let mixed: String = (0..12)
+            .flat_map(|i| {
+                ["cli", "proxy"]
+                    .map(|folder| format!("headroom/{folder}\\mod_{i}.py:{}:import json\n", i + 1))
+            })
+            .collect();
+        assert_eq!(
+            compact_lossless(&mixed, "search"),
+            search_dir_heading(&mixed)
+        );
     }
 
     // ─── Path listing folding ────────────────────────────────────────────
