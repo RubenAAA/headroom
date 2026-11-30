@@ -113,6 +113,24 @@ fn listed_origins_from_env() -> Vec<String> {
         .collect()
 }
 
+/// A loopback `Host`, counting `*.localhost` names (RFC 6761: they always
+/// resolve to loopback, so no page can rebind one).
+fn is_loopback_name(host: Option<&str>) -> bool {
+    if crate::loopback_guard::is_loopback_host_header(host) {
+        return true;
+    }
+    let Some(host) = host.map(str::trim) else {
+        return false;
+    };
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    name.to_ascii_lowercase()
+        .trim_end_matches('.')
+        .ends_with(".localhost")
+}
+
 /// True for a browser request from a page the proxy does not trust.
 ///
 /// Port of upstream `_is_refused_browser_request`. With a non-empty `Origin`,
@@ -161,12 +179,15 @@ fn is_refused_browser_request(
     }
     // DNS rebinding: once a page's hostname resolves to 127.0.0.1 its fetches
     // are same-origin, so a GET carries no Origin and would pass. Browsers
-    // still send `Sec-Fetch-*` (CLIs never do), and the page's `Host` is its
-    // own hostname, not a loopback one.
-    let from_browser = headers.keys().any(|k| k.as_str().starts_with("sec-fetch-"));
+    // still send `Sec-Fetch-Site` and `Sec-Fetch-Dest`, and the page's `Host`
+    // is its own hostname, not a loopback one. Node's fetch sends only
+    // `Sec-Fetch-Mode`, so SDK clients dialling a loopback alias still pass.
+    // A same-host gateway that keeps a public `Host` must rewrite it.
+    let from_browser =
+        headers.contains_key("sec-fetch-site") || headers.contains_key("sec-fetch-dest");
     if from_browser
         && crate::loopback_guard::is_loopback_host(peer_host)
-        && !crate::loopback_guard::is_loopback_host_header(header_str("host"))
+        && !is_loopback_name(header_str("host"))
     {
         return true;
     }
@@ -352,8 +373,17 @@ mod tests {
         ));
         assert!(refused(&[fetch], "127.0.0.1", &[]));
         assert!(!refused(&[fetch, ("host", "[::1]:8787")], "::1", &[]));
-        // A CLI sends no Sec-Fetch-*, whatever name it dialled.
+        // A CLI sends no Sec-Fetch-*, whatever name it dialled; Node's fetch
+        // sends only Sec-Fetch-Mode.
         assert!(!refused(&[("host", "my-box.local:8787")], "127.0.0.1", &[]));
+        let node = [("sec-fetch-mode", "cors"), ("host", "my-box:8787")];
+        assert!(!refused(&node, "127.0.0.1", &[]));
+        // `*.localhost` always resolves to loopback.
+        let dash = [fetch, ("host", "dash.localhost:8787")];
+        assert!(!refused(&dash, "127.0.0.1", &[]));
+        // A browser navigation sends Sec-Fetch-Dest without Sec-Fetch-Site.
+        let nav = [("sec-fetch-dest", "document"), ("host", "rebind.example")];
+        assert!(refused(&nav, "127.0.0.1", &[]));
     }
 
     #[test]

@@ -247,8 +247,9 @@ pub fn resolve_client_ip(
 /// from `X-Forwarded-For` counts only when the request never left the
 /// machine: the peer and every hop are loopback. Otherwise a caller inside a
 /// trusted-gateway CIDR could write `127.0.0.1` itself and have it skipped
-/// to (or fallen back on). Answer with the nearest non-loopback hop instead,
-/// or the peer.
+/// to (or fallen back on). Answer with the hop that reported the loopback
+/// entry (the one just right of it), or the peer when it sits last: anything
+/// to its left was written by the client.
 fn demote_forwarded_loopback(ip: String, joined: &str, peer_addr: Option<&str>) -> String {
     let is_loopback = |h: &str| crate::loopback_guard::is_loopback_host(Some(h));
     if !is_loopback(&ip) {
@@ -262,9 +263,9 @@ fn demote_forwarded_loopback(ip: String, joined: &str, peer_addr: Option<&str>) 
     if peer_addr.is_some_and(is_loopback) && hops.iter().all(|h| is_loopback(h)) {
         return ip;
     }
-    hops.iter()
-        .rev()
-        .find(|h| !is_loopback(h))
+    let last_loopback = hops.iter().rposition(|h| is_loopback(h));
+    last_loopback
+        .and_then(|i| hops.get(i + 1))
         .map(|h| h.to_string())
         .or_else(|| peer_addr.map(str::to_string))
         .unwrap_or_else(|| "unknown".to_string())
@@ -572,6 +573,9 @@ mod tests {
         assert_eq!(resolve_client_ip(Some("10.0.0.2"), &h, &lb), "10.1.2.3");
         // Only loopback hops behind a remote peer: the peer is the client.
         let h = xff("127.0.0.1");
+        assert_eq!(resolve_client_ip(Some("10.0.0.2"), &h, &gw()), "10.0.0.2");
+        // The client wrote everything left of a last-place loopback entry.
+        let h = xff("203.0.113.9, 127.0.0.1");
         assert_eq!(resolve_client_ip(Some("10.0.0.2"), &h, &gw()), "10.0.0.2");
     }
 
