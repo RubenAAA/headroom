@@ -25,10 +25,12 @@
 set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 
+has_update=0
 while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
     if [[ "$local_sha" == "0000000000000000000000000000000000000000" ]]; then
         continue
     fi
+    has_update=1
     echo "── pre-push (local): verifying $local_ref → $remote_ref"
     # Pushed range, not the working tree: what-to-run maps --base...HEAD,
     # and for the current branch local_sha == HEAD at push time. New
@@ -37,6 +39,11 @@ while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
         PUSH_BASE="$remote_sha"
     fi
 done
+
+# A push that only deletes refs sends no code: nothing to check.
+if [[ "$has_update" == 0 ]]; then
+    exit 0
+fi
 
 cd "$ROOT"
 echo "── pre-push (local): cargo fmt --check"
