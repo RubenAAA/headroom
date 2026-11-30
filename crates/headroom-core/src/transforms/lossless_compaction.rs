@@ -98,13 +98,29 @@ fn dir_data_re() -> &'static Regex {
 /// A whole-line file path: optional `./`/`../` root, >=1 directory segment,
 /// then a basename. No whitespace or ':' (so grep `path:line:content` rows —
 /// handled by [`search_heading`] — are excluded). Directory-only lines (trailing
-/// '/') don't match (empty basename), which keeps the fold unambiguous.
+/// '/') don't match (empty basename), which keeps the fold unambiguous. Markup
+/// is not a path either: no '<', '>' or ';' (`</body>`, `&lt;/body&gt;`), and
+/// every directory segment must hold a word char (checked in [`path_row`]), so
+/// a template closer such as `{{/if}}` is not dir `{{` + base `if}}`.
 fn path_row_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^(?P<dir>(?:\.{0,2}/)?(?:[^/\s:]+/)+)(?P<base>[^/\s:]+)$")
+        Regex::new(r"^(?P<dir>(?:\.{0,2}/)?(?P<segs>(?:[^/\s:<>;]+/)+))(?P<base>[^/\s:<>;]+)$")
             .expect("PATH_ROW_RE is a valid regex")
     })
+}
+
+/// Match a path row: [`path_row_re`] plus the word-char check on each
+/// directory segment, which upstream does with a `(?=[^/]*\w)` lookahead that
+/// the `regex` crate lacks. The root (`/`, `./`, `../`) is exempt, as there.
+/// Only the greedy root choice needs checking: a shorter root moves only '.'
+/// and '/' into the first segment, which cannot add a word char.
+fn path_row(line: &str) -> Option<regex::Captures<'_>> {
+    let caps = path_row_re().captures(line)?;
+    let segs = caps.name("segs")?.as_str();
+    segs.split_terminator('/')
+        .all(|seg| seg.chars().any(|c| c.is_alphanumeric() || c == '_'))
+        .then_some(caps)
 }
 
 fn diff_index_re() -> &'static Regex {
@@ -328,19 +344,30 @@ pub fn search_dir_unheading(text: &str) -> String {
 /// ripgrep-heading form: each parent directory printed once on its own line
 /// (ending in `/`), then the bare basenames beneath it.
 ///
-/// Reversibility is not assumed here — [`compact_lossless`] verifies the exact
-/// round-trip via [`path_unheading`] and discards the fold on any mismatch
-/// (e.g. a stray no-slash line mistaken for a basename), so mixed content is
-/// always safe. Requires >=2 path rows or there is nothing to group.
+/// Every non-empty line must be a path row, and there must be >=2 of them.
+/// Text that merely holds path-shaped lines (a template's `{{/if}}` closers, a
+/// `N/A` table column) passes through: folding it round-trips, but the model
+/// only sees the folded side and reads fragments. Reversibility is not assumed
+/// here — [`compact_lossless`] verifies the exact round-trip via
+/// [`path_unheading`] and discards the fold on any mismatch.
 pub fn path_heading(text: &str) -> String {
     let (lines, had_trailing) = split_keep_trailing(text);
-    if lines.iter().filter(|l| path_row_re().is_match(l)).count() < 2 {
+    let mut matches = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let m = path_row(line);
+        if !line.is_empty() && m.is_none() {
+            // Not a pure listing; stop at the first such line.
+            return text.to_string();
+        }
+        matches.push(m);
+    }
+    if matches.iter().flatten().count() < 2 {
         return text.to_string();
     }
     let mut out: Vec<String> = Vec::new();
     let mut current: Option<String> = None;
-    for line in &lines {
-        match path_row_re().captures(line) {
+    for (line, m) in lines.iter().zip(matches) {
+        match m {
             Some(c) => {
                 let dir = c["dir"].to_string();
                 if current.as_deref() != Some(dir.as_str()) {
@@ -411,12 +438,52 @@ fn remember_position<'a>(
     }
 }
 
+/// Bytes an inverse may still emit (`None` = unlimited). Mirrors Python
+/// `_OutputBudget`.
+///
+/// A line costs its length plus its newline, so the budget also bounds the
+/// line count. Checked before each append, so an oversized expansion is
+/// refused before it is allocated.
+struct OutputBudget(Option<usize>);
+
+impl OutputBudget {
+    fn new(max_bytes: Option<usize>, had_trailing: bool) -> Self {
+        // Without a trailing newline, the join drops the newline charged to
+        // the last line, so one more byte fits.
+        Self(max_bytes.map(|m| m.saturating_add(usize::from(!had_trailing))))
+    }
+
+    /// Charge `bytes` (`None` = the cost overflowed). False once overdrawn.
+    fn take(&mut self, bytes: Option<usize>) -> bool {
+        let Some(left) = self.0.as_mut() else {
+            return true;
+        };
+        match bytes.and_then(|b| left.checked_sub(b)) {
+            Some(rest) => {
+                *left = rest;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// Exact inverse of [`fold_repeated_blocks`].
+///
+/// Unbounded: chained markers can double the output once per marker line.
+/// [`compact_lossless`] uses the bounded form.
 pub fn unfold_repeated_blocks(text: &str) -> String {
+    unfold_repeated_blocks_within(text, None).unwrap_or_else(|| text.to_string())
+}
+
+/// [`unfold_repeated_blocks`], or `None` if the output would exceed
+/// `max_bytes`.
+fn unfold_repeated_blocks_within(text: &str, max_bytes: Option<usize>) -> Option<String> {
     let (lines, had_trailing) = split_keep_trailing(text);
     if lines.is_empty() {
-        return text.to_string();
+        return Some(text.to_string());
     }
+    let mut budget = OutputBudget::new(max_bytes, had_trailing);
     let mut out: Vec<String> = Vec::new();
     for line in &lines {
         if let Some(caps) = block_marker_re().captures(line) {
@@ -427,23 +494,42 @@ pub fn unfold_repeated_blocks(text: &str) -> String {
             // rather than trusted, so a hand-written line cannot corrupt output.
             if dist <= out.len() && length <= dist {
                 let start = out.len() - dist;
+                // Cost the block before copying it; same order of work as
+                // the copy, no extra allocation.
+                let cost = out[start..start + length].iter().map(|l| l.len() + 1).sum();
+                if !budget.take(Some(cost)) {
+                    return None;
+                }
                 let slice: Vec<String> = out[start..start + length].to_vec();
                 out.extend(slice);
                 continue;
             }
         }
+        if !budget.take(Some(line.len() + 1)) {
+            return None;
+        }
         out.push((*line).to_string());
     }
     let out_refs: Vec<&str> = out.iter().map(|s| s.as_str()).collect();
-    join(&out_refs, had_trailing)
+    Some(join(&out_refs, had_trailing))
 }
 
 /// Exact inverse of [`collapse_runs`].
+///
+/// Unbounded: repeat counts come from the text, so a marker line already in
+/// the input can ask for any amount of output. [`compact_lossless`] uses the
+/// bounded form.
 pub fn expand_runs(text: &str) -> String {
+    expand_runs_within(text, None).unwrap_or_else(|| text.to_string())
+}
+
+/// [`expand_runs`], or `None` if the output would exceed `max_bytes`.
+fn expand_runs_within(text: &str, max_bytes: Option<usize>) -> Option<String> {
     let (lines, had_trailing) = split_keep_trailing(text);
     if lines.is_empty() {
-        return text.to_string();
+        return Some(text.to_string());
     }
+    let mut budget = OutputBudget::new(max_bytes, had_trailing);
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     let n = lines.len();
@@ -454,17 +540,23 @@ pub fn expand_runs(text: &str) -> String {
             && let Some(count_str) = caps.get(1)
             && let Ok(count) = count_str.as_str().parse::<usize>()
         {
+            if !budget.take(count.checked_mul(line.len() + 1)) {
+                return None;
+            }
             for _ in 0..count {
                 out.push(line.to_string());
             }
             i += 2;
             continue;
         }
+        if !budget.take(Some(line.len() + 1)) {
+            return None;
+        }
         out.push(line.to_string());
         i += 1;
     }
     let out_refs: Vec<&str> = out.iter().map(|s| s.as_str()).collect();
-    join(&out_refs, had_trailing)
+    Some(join(&out_refs, had_trailing))
 }
 
 /// True if any run-collapse marker line is present.
@@ -613,7 +705,9 @@ pub fn compact_lossless(content: &str, kind: &str) -> String {
             // exactly reversible against the de-ANSI'd baseline.
             let baseline = strip_ansi(content);
             let candidate = collapse_runs(&baseline);
-            if expand_runs(&candidate) != baseline {
+            if expand_runs_within(&candidate, Some(baseline.len())).as_deref()
+                != Some(baseline.as_str())
+            {
                 return content.to_string();
             }
             if candidate.len() < content.len() {
@@ -656,8 +750,16 @@ pub fn compact_lossless(content: &str, kind: &str) -> String {
         "config" => {
             // Structured config (YAML/TOML/INI): single-line runs first, then
             // repeated multi-line stanzas. The inverse applies in reverse order.
-            let candidate = fold_repeated_blocks(&collapse_runs(content));
-            if expand_runs(&unfold_repeated_blocks(&candidate)) != content {
+            // The block inverse must reproduce the run-collapsed text, which
+            // can be longer than the content (a run marker outgrows a short
+            // repeated line), so each inverse is bounded by its own target.
+            // A bound that trips means the input carried marker lines asking
+            // for more than it holds: no round-trip, keep the content.
+            let collapsed = collapse_runs(content);
+            let candidate = fold_repeated_blocks(&collapsed);
+            let restored = unfold_repeated_blocks_within(&candidate, Some(collapsed.len()))
+                .and_then(|u| expand_runs_within(&u, Some(content.len())));
+            if restored.as_deref() != Some(content) {
                 return content.to_string();
             }
             if candidate.len() < content.len() {
@@ -679,7 +781,7 @@ pub fn compact_lossless(content: &str, kind: &str) -> String {
         "text" => {
             // Collapse blank-line runs; reversible against itself.
             let candidate = collapse_runs(content);
-            if expand_runs(&candidate) != content {
+            if expand_runs_within(&candidate, Some(content.len())).as_deref() != Some(content) {
                 return content.to_string();
             }
             if candidate.len() < content.len() {
@@ -1048,5 +1150,135 @@ mod tests {
             compact_lossless(&foldable_grep(), "search"),
             foldable_grep()
         );
+    }
+
+    // ─── Bounded inverses (port of upstream 5503383b) ────────────────────
+    // A marker already present in tool output names its own repeat count, so
+    // an unbounded round-trip check would allocate whatever it asks for. These
+    // inputs ask for terabytes: without the bound the test aborts on OOM.
+
+    #[test]
+    fn hostile_run_count_returns_original() {
+        let text = format!(
+            "{}\n... (repeated 99999999999 times)\ntail\n",
+            "A".repeat(60)
+        );
+        for kind in ["log", "text", "config"] {
+            assert_eq!(compact_lossless(&text, kind), text, "kind {kind}");
+        }
+    }
+
+    #[test]
+    fn chained_block_markers_return_original() {
+        // Each marker doubles the unfolded text: 3 * 2^40 lines if expanded.
+        let mut lines = vec!["a: 1".to_string(), "b: 2".to_string(), "c: 3".to_string()];
+        let mut size: u64 = 3;
+        for _ in 0..40 {
+            lines.push(format!("... (repeats {size} lines from {size} lines back)"));
+            size *= 2;
+        }
+        let text = lines.join("\n") + "\n";
+        assert_eq!(compact_lossless(&text, "config"), text);
+    }
+
+    #[test]
+    fn wide_line_times_small_count_returns_original() {
+        // The line count stays small; the byte count is what explodes (1 MiB
+        // line x 100k = 100 GiB), so the bound must be on bytes, not lines.
+        let wide = "X".repeat(1024 * 1024);
+        let run = format!("{wide}\n... (repeated 100000 times)\ntail\n");
+        for kind in ["log", "text", "config"] {
+            assert_eq!(compact_lossless(&run, kind), run, "kind {kind}");
+        }
+        let block = format!(
+            "{wide}\n{}",
+            "... (repeats 1 lines from 1 lines back)\n".repeat(100_000)
+        );
+        assert_eq!(compact_lossless(&block, "config"), block);
+    }
+
+    #[test]
+    fn bounded_inverses_charge_every_line() {
+        type Inverse = fn(&str, Option<usize>) -> Option<String>;
+        let inverses: [(&str, Inverse); 2] = [
+            ("expand_runs", expand_runs_within),
+            ("unfold_repeated_blocks", unfold_repeated_blocks_within),
+        ];
+        for text in [
+            "a\nb",
+            "a\n... (repeated 2 times)",
+            "a\n... (repeats 5 lines from 1 lines back)",
+            "a\nb\n",
+        ] {
+            for (name, inverse) in inverses {
+                assert_eq!(inverse(text, Some(1)), None, "{name} {text:?}");
+                let full = inverse(text, None).expect("unbounded never trips");
+                // The exact output size fits; one byte less does not.
+                assert_eq!(inverse(text, Some(full.len())), Some(full.clone()));
+                assert_eq!(inverse(text, Some(full.len() - 1)), None, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn config_fold_survives_runs_that_outgrow_their_lines() {
+        // Collapsing `-\n-\n` lengthens it, so the run-collapsed text is
+        // longer than the content. The block inverse must be bounded by that
+        // text, not the content, or this real fold would be thrown away.
+        let stanza = "-\n-\nalpha: 1111111111111\nbeta: 22222222222222\ngamma: 3333333333333\n";
+        let text: String = (0..3).map(|i| format!("name: n{i}\n{stanza}")).collect();
+        assert!(collapse_runs(&text).len() > text.len(), "test premise");
+        let out = compact_lossless(&text, "config");
+        assert!(out.len() < text.len(), "should fold: {out}");
+        assert_eq!(expand_runs(&unfold_repeated_blocks(&out)), text);
+    }
+
+    // ─── Path listings only, never markup (port of upstream 0ccd559d) ────
+
+    #[test]
+    fn markup_closers_are_not_path_rows() {
+        for text in [
+            "</body>\n</html>\n",
+            "&lt;/body&gt;\n&lt;/html&gt;\n",
+            "{{/if}}\n{{/each}}\n",
+            "{/each}\n{/if}\n",
+        ] {
+            assert_eq!(path_heading(text), text, "folded markup: {text:?}");
+            assert_eq!(compact_lossless(text, "paths"), text);
+        }
+    }
+
+    #[test]
+    fn html_page_tail_is_not_folded() {
+        let text = "    <p>done</p>\n  </div>\n</body>\n</html>\n";
+        assert_eq!(path_heading(text), text);
+        assert_eq!(compact_lossless(text, "paths"), text);
+    }
+
+    #[test]
+    fn slashed_values_in_a_column_are_not_folded() {
+        // `N/A` is path-shaped, but the column header is not a path row, so
+        // this is not a pure listing.
+        let text = "status\nN/A\nN/A\nN/A\n";
+        assert_eq!(path_heading(text), text);
+        assert_eq!(compact_lossless(text, "paths"), text);
+    }
+
+    #[test]
+    fn real_path_listing_still_folds_and_round_trips() {
+        let text = "./src/a.rs\n./src/b.rs\n\n../lib/c.rs\n../lib/d.rs\n/usr/lib/libx.so\n/usr/lib/liby.so\n.git/hooks/pre-push\n.git/hooks/pre-commit\nsrc/_gen/x_1.rs\nsrc/_gen/x_2.rs\n";
+        let folded = path_heading(text);
+        assert_eq!(
+            folded,
+            "./src/\na.rs\nb.rs\n\n../lib/\nc.rs\nd.rs\n/usr/lib/\nlibx.so\nliby.so\n.git/hooks/\npre-push\npre-commit\nsrc/_gen/\nx_1.rs\nx_2.rs\n"
+        );
+        assert_eq!(path_unheading(&folded), text);
+        assert_eq!(compact_lossless(text, "paths"), folded);
+    }
+
+    #[test]
+    fn dot_only_directory_segment_is_not_a_path_row() {
+        // `./../x` has a `..` segment after the root: no word char, so no row.
+        assert_eq!(path_heading("./../a/x\n./../a/y\n"), "./../a/x\n./../a/y\n");
     }
 }
