@@ -693,17 +693,20 @@ fn classify_openai_chat_turn(messages: &[Value]) -> TurnKind {
 /// that will not parse, comes back byte-equal, as does a frame the shaper did
 /// not change (a control-arm conversation), so client bytes are only
 /// re-serialized when steering was added.
+///
+/// The labels come back with the frame, steered or not, for the turn's
+/// outcome; a frame that is not a `response.create` has none.
 pub fn shape_response_create_frame(
     raw: String,
     verbosity_level: i32,
     holdout: f64,
     request_id: &str,
-) -> String {
+) -> (String, Vec<String>) {
     let Ok(mut frame) = serde_json::from_str::<Value>(&raw) else {
-        return raw;
+        return (raw, Vec::new());
     };
     if frame.get("type").and_then(Value::as_str) != Some("response.create") {
-        return raw;
+        return (raw, Vec::new());
     }
     let wrapped = frame.get("response").is_some_and(Value::is_object);
     let inner = if wrapped {
@@ -721,9 +724,10 @@ pub fn shape_response_create_frame(
         "output_shaper applied to codex ws frame"
     );
     if !shaped.changed {
-        return raw;
+        return (raw, shaped.labels);
     }
-    serde_json::to_string(&frame).unwrap_or(raw)
+    let text = serde_json::to_string(&frame).unwrap_or(raw);
+    (text, shaped.labels)
 }
 
 /// `/stats` payload for the output-shaping layer (upstream `074f0ae9`).

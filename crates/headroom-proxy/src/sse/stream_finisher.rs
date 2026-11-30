@@ -484,8 +484,8 @@ where
                 None => break,
             };
             framer.push(&chunk);
-            while let Some(raw) = framer.next_raw_block() {
-                let Some(v) = payload(&raw) else {
+            while let Some((raw, parse)) = framer.next_raw_block_with_parse() {
+                let Some(v) = payload(&parse) else {
                     // A keepalive or comment. It carries no data and no
                     // ordering, so it goes straight out even mid-tool-block —
                     // holding it back would risk spending the client's idle
@@ -736,6 +736,17 @@ mod tests {
         const CLOSE: &str = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         let chunks = [START, TEXT_START, TEXT_DELTA, CLOSE];
         assert_eq!(drive(&chunks), chunks.concat());
+    }
+
+    /// A stream may open with a UTF-8 BOM. A `message_start` behind it must
+    /// still be read, and the client still gets the BOM.
+    #[test]
+    fn bom_led_stream_is_read_and_forwarded_as_sent() {
+        let start = "\u{FEFF}data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"output_tokens\":0}}}\n\n";
+        let chunks = [start, TEXT_START, TEXT_DELTA];
+        let out = drive(&chunks);
+        assert!(out.starts_with(&chunks.concat()), "{out}");
+        assert!(out.contains("[truncated"), "message_start unread: {out}");
     }
 
     #[test]

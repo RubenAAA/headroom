@@ -29,7 +29,7 @@
 use serde_json::Value;
 
 use crate::redact::{Escape, MAX_TOKEN_LEN, PREFIX, RestoreTable, hold_from, parse_token};
-use crate::sse::framing::SseFramer;
+use crate::sse::framing::{SseFramer, UTF8_BOM};
 
 /// One step from an event's JSON root towards its streamed text.
 #[derive(Clone, Copy)]
@@ -136,7 +136,15 @@ impl PlaceholderJoin {
         let decided;
         let chunk = if self.shape == Shape::Unknown {
             self.undecided.extend_from_slice(chunk);
-            let start = self.undecided.trim_ascii_start();
+            // A UTF-8 BOM may open the stream; the shape is read past it.
+            if self.undecided.len() < UTF8_BOM.len() && UTF8_BOM.starts_with(&self.undecided) {
+                return Vec::new();
+            }
+            let start = self
+                .undecided
+                .strip_prefix(UTF8_BOM)
+                .unwrap_or(&self.undecided)
+                .trim_ascii_start();
             if start.is_empty() {
                 return std::mem::take(&mut self.undecided);
             }
@@ -166,7 +174,9 @@ impl PlaceholderJoin {
         }
         self.framer.push(chunk);
         let mut out = Vec::new();
-        while let Some(block) = self.framer.next_raw_block() {
+        while let Some((raw, block)) = self.framer.next_raw_block_with_parse() {
+            // The stream's opening BOM goes out ahead of its first event.
+            out.extend_from_slice(&raw[..raw.len() - block.len()]);
             for event in self.join(&block) {
                 out.extend(restore_event(table, &event, misses));
             }
@@ -591,6 +601,24 @@ mod tests {
             tool_input(&run(&table, &bytes)),
             json!({"skill": "taabcdefghij1234567890"})
         );
+    }
+
+    /// A stream that opens with a UTF-8 BOM is still SSE: its first delta
+    /// joins, and the BOM reaches the client.
+    #[test]
+    fn a_bom_led_stream_is_joined_and_keeps_its_bom() {
+        let (table, token) = minted("abcdefghij1234567890");
+        let (a, b) = token.split_at(9);
+        let first = format!("\u{FEFF}{}", text_delta(0, &format!("key {a}")));
+        let out = run(&table, &[first, text_delta(0, b)]);
+        assert!(out.starts_with('\u{FEFF}'), "BOM lost: {out}");
+        assert_eq!(joined(&out, "/delta/text"), "key abcdefghij1234567890");
+
+        let frames = [
+            format!("\u{FEFF}{}", text_delta(0, "hello ")),
+            text_delta(0, "world"),
+        ];
+        assert_eq!(run(&table, &frames), frames.concat());
     }
 
     fn frame(v: Value) -> String {

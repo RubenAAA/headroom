@@ -253,6 +253,21 @@ impl SseFramer {
         // view rather than copying the event.
         Some(self.buf.split_to(block_end + term_len).freeze())
     }
+
+    /// [`SseFramer::next_raw_block`] plus the view a parser should read:
+    /// `(raw, parse)`, where `parse` is `raw` without a UTF-8 BOM that opens
+    /// the stream. Forward `raw`, parse `parse`; a BOM left in front of the
+    /// first field name hides that event from the parser.
+    pub fn next_raw_block_with_parse(&mut self) -> Option<(Bytes, Bytes)> {
+        let first = !self.past_first_block;
+        let raw = self.next_raw_block()?;
+        let parse = if first && raw.starts_with(UTF8_BOM) {
+            raw.slice(UTF8_BOM.len()..)
+        } else {
+            raw.clone()
+        };
+        Some((raw, parse))
+    }
 }
 
 /// Errors the framer surfaces. Per project rules we do **not**
@@ -270,7 +285,7 @@ pub enum FramingError {
 }
 
 /// The UTF-8 byte-order mark a stream may open with.
-const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+pub(crate) const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
 /// Find the byte offset of the first `\n\n` (or `\r\n\r\n`) terminator
 /// in `buf`. Returns `(offset, terminator_len)` so the caller can
@@ -506,5 +521,16 @@ mod tests {
         let mut f = SseFramer::new();
         f.push(wire);
         assert_eq!(f.next_raw_block().unwrap().as_ref(), wire);
+    }
+
+    #[test]
+    fn raw_block_parse_view_drops_only_the_opening_bom() {
+        let mut f = SseFramer::new();
+        f.push(b"\xEF\xBB\xBFdata: one\n\n\xEF\xBB\xBFdata: two\n\n");
+        let (raw, parse) = f.next_raw_block_with_parse().unwrap();
+        assert_eq!(raw.as_ref(), b"\xEF\xBB\xBFdata: one\n\n");
+        assert_eq!(parse.as_ref(), b"data: one\n\n");
+        let (raw, parse) = f.next_raw_block_with_parse().unwrap();
+        assert_eq!(raw, parse, "mid-stream bytes are not a BOM to skip");
     }
 }

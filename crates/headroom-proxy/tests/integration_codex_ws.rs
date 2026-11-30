@@ -48,6 +48,17 @@ async fn spawn_mock_upstream(
     close_after_events: bool,
     codex_headers: Vec<(&'static str, &'static str)>,
 ) -> MockUpstream {
+    spawn_mock_upstream_with(events, close_after_events, codex_headers, false).await
+}
+
+/// [`spawn_mock_upstream`]; with `every_frame` the events answer each client
+/// frame, not only the first, so one socket can carry several turns.
+async fn spawn_mock_upstream_with(
+    events: Vec<String>,
+    close_after_events: bool,
+    codex_headers: Vec<(&'static str, &'static str)>,
+    every_frame: bool,
+) -> MockUpstream {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let req_headers: Arc<Mutex<Option<http::HeaderMap>>> = Arc::new(Mutex::new(None));
@@ -119,7 +130,7 @@ async fn spawn_mock_upstream(
                         }
                         m => {
                             fr.lock().unwrap().push(m);
-                            if !sent_events {
+                            if !sent_events || every_frame {
                                 sent_events = true;
                                 for e in &events {
                                     if sink.send(Message::Text(e.clone().into())).await.is_err() {
@@ -857,6 +868,103 @@ async fn response_create_frames_get_verbosity_steering() {
 
     let control = sent_frames(1.0, &frames).await;
     assert_eq!(control, frames, "control arm forwards client bytes");
+}
+
+/// Each turn's outcome carries the output shaper's labels for its own
+/// `response.create` frame, on the first frame and on later ones; the
+/// output-savings ledger reads them to tell shaped output from control.
+#[tokio::test]
+async fn ws_turn_outcomes_carry_output_shaper_labels() {
+    let completed = json!({"type": "response.completed", "response": {
+        "id": "resp_1", "status": "completed",
+        "usage": {"input_tokens": 100, "output_tokens": 10}}})
+    .to_string();
+    let upstream = spawn_mock_upstream_with(vec![completed], false, vec![], true).await;
+    let proxy = start_proxy_with(&format!("http://{}", upstream.addr), |c| {
+        live_zone_config(c);
+        c.output_shaper_enabled = true;
+        c.verbosity_level = 2;
+        c.output_holdout = 0.0;
+    })
+    .await;
+    let mut req = format!("{}/v1/responses", proxy.ws_url())
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        http::HeaderValue::from_static("Bearer sk-test-payg"),
+    );
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let frame = json!({"type": "response.create", "response": {
+        "model": "gpt-5.4-codex",
+        "instructions": "You are Codex.",
+        "prompt_cache_key": "session-ws-labels",
+        "input": [{"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "run tests"}
+        ]}],
+        "stream": true
+    }})
+    .to_string();
+    for _ in 0..2 {
+        ws.send(Message::Text(frame.clone().into())).await.unwrap();
+        // Wait for the turn to end before starting the next.
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("turn ended")
+                .unwrap()
+                .unwrap();
+            if matches!(&msg, Message::Text(t) if t.contains("response.completed")) {
+                break;
+            }
+        }
+    }
+
+    let client = reqwest::Client::new();
+    let mut rows = Vec::new();
+    for _ in 0..50 {
+        let stats: Value = client
+            .get(format!("{}/stats", proxy.url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        rows = stats["recent_requests"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if rows.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rows.len(), 2, "one outcome per turn: {rows:?}");
+    for row in &rows {
+        let labels: Vec<&str> = row["transforms_applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            labels.contains(&"output_shaper:verbosity:L2"),
+            "no verbosity label: {labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.starts_with("output_shaper:stratum:")),
+            "no stratum label: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.starts_with("output_shaper:conv:")),
+            "no conversation label: {labels:?}"
+        );
+    }
+    let _ = ws.close(None).await;
+    proxy.shutdown().await;
 }
 
 /// A Codex local compaction (`tools: []`) holding `web_search_call` history

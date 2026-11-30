@@ -616,6 +616,15 @@ impl SessionTotals {
         self.ws_frames_compressed += 1;
     }
 
+    /// Book the output shaper's labels on the current turn, once each.
+    fn add_labels(&mut self, labels: Vec<String>) {
+        for label in labels {
+            if !self.transforms_applied.contains(&label) {
+                self.transforms_applied.push(label);
+            }
+        }
+    }
+
     fn add_usage(&mut self, u: &ResponsesUsage) {
         self.input_tokens_total += u.input_tokens;
         self.output_tokens_total += u.output_tokens;
@@ -1348,11 +1357,12 @@ async fn connect_upstream_with_retry(
 /// which the HTTP fallback replays, and later frames). Drops `web_search_call`
 /// history the frame declares no tool for (see
 /// `drop_undeclared_web_search_calls`), then applies verbosity steering,
-/// a no-op unless `--output-shaper` is on.
-fn shape_create_frame(raw: String, state: &AppState, request_id: &str) -> String {
+/// a no-op unless `--output-shaper` is on. Returns the frame and the
+/// shaper's labels, which the caller books on the frame's turn.
+fn shape_create_frame(raw: String, state: &AppState, request_id: &str) -> (String, Vec<String>) {
     let raw = crate::handlers::responses::drop_undeclared_web_search_calls_frame(raw, request_id);
     if !state.config.output_shaper_enabled {
-        return raw;
+        return (raw, Vec::new());
     }
     crate::output_shaper::shape_response_create_frame(
         raw,
@@ -1725,12 +1735,16 @@ async fn run_codex_session_inner(
                                     break;
                                 }
                                 let out = if is_create && !bypass {
-                                    let text = shape_create_frame(text, &ctx_state, &request_id);
-                                    let known_retrieval_call_ids = totals
-                                        .lock()
-                                        .expect("totals lock")
-                                        .retrieval_calls
-                                        .snapshot();
+                                    let (text, shaper_labels) =
+                                        shape_create_frame(text, &ctx_state, &request_id);
+                                    let known_retrieval_call_ids = {
+                                        let mut t = totals.lock().expect("totals lock");
+                                        // Booked before the frame goes up, as
+                                        // compression labels are, so the turn's
+                                        // completion cannot outrun them.
+                                        t.add_labels(shaper_labels);
+                                        t.retrieval_calls.snapshot()
+                                    };
                                     let comp_started = Instant::now();
                                     match compress_frame_bounded(
                                         text.clone(),
@@ -1887,7 +1901,10 @@ async fn run_codex_session_inner(
                                     } else if ty == "response.failed" || ty == "response.incomplete" {
                                         // No outcome is emitted for this turn,
                                         // so its labels would ride on the next
-                                        // turn's outcome.
+                                        // turn's outcome. Its usage stays: the
+                                        // request was billed, and upstream
+                                        // `403e2d4f` books it with the next
+                                        // outcome rather than lose it.
                                         t.transforms_applied.clear();
                                     }
                                 }
@@ -2063,7 +2080,14 @@ async fn compress_first_frame(
         );
         return Ok((first_msg_raw, upstream));
     }
-    let first_msg_raw = shape_create_frame(first_msg_raw, &ctx.state, &ctx.request_id);
+    let (first_msg_raw, shaper_labels) =
+        shape_create_frame(first_msg_raw, &ctx.state, &ctx.request_id);
+    // A frame that never goes up (refused, or the HTTP fallback) books no
+    // usage, so the session-end residual drops these with it.
+    totals
+        .lock()
+        .expect("totals lock")
+        .add_labels(shaper_labels);
     let comp_started = Instant::now();
     let attempt = compress_frame_bounded(
         first_msg_raw.clone(),

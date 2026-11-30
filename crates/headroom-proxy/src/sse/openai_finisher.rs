@@ -310,8 +310,8 @@ where
                 None => break,
             };
             framer.push(&chunk);
-            while let Some(raw) = framer.next_raw_block() {
-                if let Some(block) = parse_block(&raw) {
+            while let Some((raw, parse)) = framer.next_raw_block_with_parse() {
+                if let Some(block) = parse_block(&parse) {
                     if is_done(&block.data) {
                         wire.saw_done = true;
                     } else if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&block.data) {
@@ -594,8 +594,8 @@ where
                 None => break,
             };
             framer.push(&chunk);
-            while let Some(raw) = framer.next_raw_block() {
-                if let Some(block) = parse_block(&raw) {
+            while let Some((raw, parse)) = framer.next_raw_block_with_parse() {
+                if let Some(block) = parse_block(&parse) {
                     if is_done(&block.data) {
                         wire.saw_done = true;
                     } else if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&block.data) {
@@ -837,6 +837,21 @@ mod tests {
         let out = drive_responses(&[RESP_CREATED, RESP_DELTA, failed]);
         assert!(!out.contains("[truncated"), "{out}");
         assert!(!out.contains("response.completed"), "{out}");
+    }
+
+    /// A stream may open with a UTF-8 BOM. The first event behind it must
+    /// still be read, and the client still gets the BOM.
+    #[test]
+    fn bom_led_streams_are_read_and_forwarded_as_sent() {
+        let chat = format!("\u{FEFF}{CHAT_FIRST}");
+        let out = drive_chat(&[&chat]);
+        assert!(out.starts_with(&chat), "{out}");
+        assert!(out.contains("[truncated"), "first chunk unread: {out}");
+
+        let created = format!("\u{FEFF}{RESP_CREATED}");
+        let out = drive_responses(&[&created, RESP_DELTA]);
+        assert!(out.starts_with(&format!("{created}{RESP_DELTA}")), "{out}");
+        assert!(out.contains("response.completed"), "created unread: {out}");
     }
 
     #[test]
