@@ -2289,3 +2289,121 @@ fn cross_turn_forwarded_prefix_stays_byte_identical() {
         store.complete(&rid, 6000, 500);
     }
 }
+
+// ── cache_control nested in tool_result list content ─────────────────
+
+/// Every `cache_control` in `value`, at any depth — what the API counts.
+fn markers_anywhere(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => {
+            usize::from(map.contains_key("cache_control"))
+                + map.values().map(markers_anywhere).sum::<usize>()
+        }
+        Value::Array(items) => items.iter().map(markers_anywhere).sum(),
+        _ => 0,
+    }
+}
+
+/// A Read and its result, with the client's marker on a sub-block of the
+/// `tool_result`'s list content rather than on the block itself.
+fn read_with_nested_marker(id: &str) -> [Value; 2] {
+    [
+        json!({"role": "assistant", "content": [
+            {"type": "tool_use", "id": id, "name": "Read", "input": {}}]}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id,
+            "content": [{"type": "text", "text": "out",
+                "cache_control": {"type": "ephemeral"}}]}]}),
+    ]
+}
+
+/// Claude Code's two `system` markers plus two tail slots fill the four. A
+/// nested marker left in place is a fifth, and the API refuses the request.
+#[test]
+fn nested_markers_count_toward_the_four_marker_budget() {
+    let mut body = json!({
+        "system": [
+            {"type": "text", "text": "s1", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+            {"type": "text", "text": "s2", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+        ],
+        "tools": [{"name": "t"}],
+    });
+    let mut msgs = plain_opener();
+    msgs.extend(read_with_nested_marker("t1"));
+    msgs.push(text_msg("assistant", "a"));
+    msgs.push(text_msg("user", "b"));
+
+    let slots = message_slots_within_budget(&body, &msgs, 2);
+    let (out, placed) = place_tail_cache_breakpoints(msgs, slots.tail, slots.scaffold);
+    trim_system_breakpoints_to_budget(&mut body, placed);
+    body["messages"] = Value::Array(out);
+
+    assert_eq!(placed, 2);
+    assert!(
+        markers_anywhere(&body) <= ANTHROPIC_CACHE_CONTROL_LIMIT,
+        "{} markers on the wire",
+        markers_anywhere(&body)
+    );
+}
+
+/// The overlay replays last turn's forwarded messages, so a marker the client
+/// nested in what was then its newest `tool_result` comes back deep in
+/// history. It has to go the way a stale top-level marker goes, leaving the
+/// same bytes the top-level case leaves.
+#[test]
+fn a_stale_nested_marker_is_stripped_like_a_top_level_one() {
+    let mut nested = plain_opener();
+    nested.extend(read_with_nested_marker("t1"));
+    nested.push(text_msg("assistant", "a"));
+    nested.push(text_msg("user", "b"));
+    let mut top_level = nested.clone();
+    let result = &mut top_level[2]["content"][0];
+    result["content"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_control");
+    result["cache_control"] = json!({"type": "ephemeral"});
+
+    let (from_nested, placed_nested) = place_tail_cache_breakpoints(nested, 1, false);
+    let (from_top_level, placed_top_level) = place_tail_cache_breakpoints(top_level, 1, false);
+
+    assert_eq!((placed_nested, placed_top_level), (1, 1));
+    assert_eq!(markers_anywhere(&Value::Array(from_nested.clone())), 1);
+    assert_eq!(marked_messages(&from_nested), vec![4]);
+    assert_eq!(
+        serde_json::to_string(&from_nested).unwrap(),
+        serde_json::to_string(&from_top_level).unwrap()
+    );
+}
+
+/// Claude Code sends no nested markers. For such a body placement must forward
+/// exactly the bytes it forwarded before nested markers were seen; the expected
+/// string was recorded from the code before that change.
+#[test]
+fn bodies_without_nested_markers_place_byte_identically() {
+    let msgs = vec![
+        scaffolded_opener(),
+        json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "t", "signature": "s"},
+            {"type": "tool_use", "id": "t1", "name": "Read", "input": {"p": 1}}]}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+            "cache_control": {"type": "ephemeral", "ttl": "1h"},
+            "content": [{"type": "text", "text": "out"}, {"type": "image", "source": {}}]}]}),
+        json!({"role": "assistant", "content": "bare"}),
+        json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t2", "content": "string out"},
+            {"type": "text", "text": "next", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "<system-reminder>r</system-reminder>"}]}),
+    ];
+    let (out, placed) = place_tail_cache_breakpoints(msgs, 2, true);
+    assert_eq!(placed, 3);
+    assert_eq!(
+        serde_json::to_string(&out).unwrap(),
+        concat!(
+            r#"[{"role":"user","content":[{"type":"text","text":"<system-reminder>claudeMd</system-reminder>"},{"type":"text","text":"<system-reminder>gitStatus</system-reminder>","cache_control":{"type":"ephemeral"}},{"type":"text","text":"build a parser"}]}"#,
+            r#",{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"s"},{"type":"tool_use","id":"t1","name":"Read","input":{"p":1}}]}"#,
+            r#",{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"out"},{"type":"image","source":{}}]}]}"#,
+            r#",{"role":"assistant","content":[{"type":"text","text":"bare","cache_control":{"type":"ephemeral"}}]}"#,
+            r#",{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"string out"},{"type":"text","text":"next","cache_control":{"type":"ephemeral"}},{"type":"text","text":"<system-reminder>r</system-reminder>"}]}]"#,
+        )
+    );
+}

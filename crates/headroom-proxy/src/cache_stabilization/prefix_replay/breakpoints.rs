@@ -5,6 +5,7 @@
 //! this module, so callers keep their paths.
 
 use super::*;
+use headroom_core::cache_control::{carries_cache_control, nested_marker_holders_mut};
 
 /// Move the client's `<system-reminder>` blocks out of history and onto the
 /// newest message, leaving forwarded history independent of them.
@@ -471,9 +472,12 @@ pub fn place_tail_cache_breakpoints(
         let is_block_content = msg.get("content").map(|c| c.is_array()).unwrap_or(false);
         if is_block_content {
             let content = msg.get("content").and_then(|c| c.as_array()).unwrap();
+            // A marker nested in a `tool_result`'s list content counts toward
+            // the provider's four like any other, and one replayed from an
+            // earlier turn is just as stale, so it goes too.
             let had = content
                 .iter()
-                .any(|b| b.is_object() && b.get("cache_control").is_some());
+                .any(|b| b.is_object() && carries_cache_control(b));
             if had {
                 let stripped: Vec<Value> = content
                     .iter()
@@ -481,7 +485,13 @@ pub fn place_tail_cache_breakpoints(
                         if let Value::Object(obj) = b {
                             let mut o = obj.clone();
                             o.remove("cache_control");
-                            Value::Object(o)
+                            let mut block = Value::Object(o);
+                            for sub in nested_marker_holders_mut(&mut block) {
+                                if let Value::Object(sub) = sub {
+                                    sub.remove("cache_control");
+                                }
+                            }
+                            block
                         } else {
                             b.clone()
                         }
@@ -761,7 +771,8 @@ pub fn message_slots_within_budget(
 /// [`SYSTEM_MARKERS_KEPT`].
 ///
 /// `on_messages` is [`place_tail_cache_breakpoints`]'s own count, which is exact:
-/// it strips every marker it finds on the content blocks before placing its own.
+/// it strips every marker it finds on the content blocks, nested ones in a
+/// `tool_result`'s list content included, before placing its own.
 /// Markers a client hung on a message *object* are not counted, the same
 /// omission the budget has always made.
 pub fn trim_system_breakpoints_to_budget(body: &mut Value, on_messages: usize) -> usize {

@@ -458,9 +458,11 @@ pub(crate) struct ColdFork {
 /// whole-prefix recompaction in cache mode, and the untouched originals in
 /// token mode (whose recompression already ran with no frozen prefix to
 /// preserve).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn maybe_cold_fork(
     enabled: bool,
     cache_mode: bool,
+    lossless: bool,
     model: &str,
     messages: &[serde_json::Value],
     system: Option<&serde_json::Value>,
@@ -485,7 +487,7 @@ pub(crate) fn maybe_cold_fork(
     // dead splice without rewriting: its recompression already ran with no
     // frozen prefix to preserve.
     let (messages, mut transforms) = if cache_mode {
-        cp::cold_recompact_messages(messages, ccr_store)
+        cp::cold_recompact_messages(messages, ccr_store, lossless)
     } else {
         (messages.to_vec(), Vec::new())
     };
@@ -1269,6 +1271,7 @@ mod cold_fork_tests {
             maybe_cold_fork(
                 false,
                 true,
+                false,
                 "claude-opus-5",
                 &msgs(),
                 None,
@@ -1282,13 +1285,35 @@ mod cold_fork_tests {
     #[test]
     fn unknown_session_is_warm() {
         // No idle reading (first turn): conservative warm, replay untouched.
-        assert!(maybe_cold_fork(true, true, "claude-opus-5", &msgs(), None, None, None).is_none());
+        assert!(
+            maybe_cold_fork(
+                true,
+                true,
+                false,
+                "claude-opus-5",
+                &msgs(),
+                None,
+                None,
+                None
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn warm_lane_is_untouched() {
         assert!(
-            maybe_cold_fork(true, true, "claude-opus-5", &msgs(), None, Some(10.0), None).is_none()
+            maybe_cold_fork(
+                true,
+                true,
+                false,
+                "claude-opus-5",
+                &msgs(),
+                None,
+                Some(10.0),
+                None
+            )
+            .is_none()
         );
     }
 
@@ -1297,6 +1322,7 @@ mod cold_fork_tests {
         let fork = maybe_cold_fork(
             true,
             true,
+            false,
             "claude-opus-5",
             &msgs(),
             None,
@@ -1307,6 +1333,42 @@ mod cold_fork_tests {
         assert_eq!(fork.ttl_desc, "300s");
         // Trivial messages: lossless passes fold nothing, input survives.
         assert_eq!(fork.messages, msgs());
+    }
+
+    /// Upstream #4678: `--lossless` keeps a stale Read whole. The notice that
+    /// would replace it drops the file's bytes.
+    #[test]
+    fn lossless_cold_fork_keeps_a_stale_read() {
+        let read = "source line\n".repeat(500);
+        let stale_read = vec![
+            serde_json::json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/a.py"}}]}),
+            serde_json::json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": read}]}),
+            serde_json::json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t2", "name": "Edit", "input": {"file_path": "/a.py"}}]}),
+            serde_json::json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t2", "content": "edited"}]}),
+        ];
+        let fork = |lossless| {
+            maybe_cold_fork(
+                true,
+                true,
+                lossless,
+                "claude-opus-5",
+                &stale_read,
+                None,
+                Some(99999.0),
+                None,
+            )
+            .expect("idle-past-TTL lane must fork")
+        };
+        assert_eq!(fork(true).messages, stale_read);
+        let notice = fork(false).messages[1]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(notice.starts_with("[Read content stale: /a.py"), "{notice}");
     }
 }
 

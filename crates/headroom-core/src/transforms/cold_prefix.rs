@@ -400,20 +400,30 @@ pub fn has_plaintext_reasoning(messages: &[Value]) -> bool {
 pub fn cold_recompact_messages(
     messages: &[Value],
     compression_store: Option<Arc<dyn CcrStore>>,
+    lossless: bool,
 ) -> (Vec<Value>, Vec<String>) {
-    // No store means retrieval is off (`AppState::ccr_store` withholds it
-    // with `--ccr-inject-marker false`), so a stale-Read notice must not name
-    // a hash nobody can fetch (upstream #4678).
-    let retrieval_markers = compression_store.is_some();
-    let lifecycle = ReadLifecycleManager::new(ReadLifecycleConfig::default(), compression_store)
-        .with_retrieval_markers(retrieval_markers);
-    let result = lifecycle.apply(messages, 0);
-    let mut out = if result.messages.is_empty() && !messages.is_empty() {
-        messages.to_vec()
+    // `--lossless` keeps every Read: the stale or superseded notice drops the
+    // file's bytes (upstream #4678). Python's recompaction router is always
+    // lossless, so there read lifecycle no longer runs at all; here it still
+    // does unless the proxy runs lossless.
+    let (mut out, mut transforms) = if lossless {
+        (messages.to_vec(), Vec::new())
     } else {
-        result.messages
+        // No store means retrieval is off (`AppState::ccr_store` withholds it
+        // with `--ccr-inject-marker false`), so a stale-Read notice must not
+        // name a hash nobody can fetch (upstream #4678).
+        let retrieval_markers = compression_store.is_some();
+        let lifecycle =
+            ReadLifecycleManager::new(ReadLifecycleConfig::default(), compression_store)
+                .with_retrieval_markers(retrieval_markers);
+        let result = lifecycle.apply(messages, 0);
+        let out = if result.messages.is_empty() && !messages.is_empty() {
+            messages.to_vec()
+        } else {
+            result.messages
+        };
+        (out, result.transforms_applied)
     };
-    let mut transforms = result.transforms_applied;
 
     let stats = dedup_messages(&mut out, 0);
     if !stats.error && stats.spans_folded > 0 {
@@ -710,7 +720,7 @@ mod tests {
                 {"type": "tool_result", "tool_use_id": "t2", "content": big}]}),
         ];
 
-        let (out, transforms) = cold_recompact_messages(&messages, None);
+        let (out, transforms) = cold_recompact_messages(&messages, None, false);
 
         // Python on this input: transforms end with `router:cross_turn_dedup:1`
         // and the second tool_result collapses to a pointer at msg 1.
@@ -745,10 +755,30 @@ mod tests {
             json!({"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": "t2", "content": "edited"}]}),
         ];
-        let (out, _) = cold_recompact_messages(&messages, None);
+        let (out, _) = cold_recompact_messages(&messages, None, false);
         let notice = out[1]["content"][0]["content"].as_str().unwrap();
         assert!(notice.starts_with("[Read content stale: /a.py"), "{notice}");
         assert!(!notice.contains("hash="), "{notice}");
+    }
+
+    /// Upstream #4678: under `--lossless` read lifecycle does not run at all,
+    /// because the stale notice drops the file's bytes. Dedup still runs.
+    #[test]
+    fn lossless_cold_recompaction_keeps_a_stale_read() {
+        let read = "source line\n".repeat(500);
+        let messages = vec![
+            json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/a.py"}}]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": read}]}),
+            json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t2", "name": "Edit", "input": {"file_path": "/a.py"}}]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t2", "content": "edited"}]}),
+        ];
+        let (out, transforms) = cold_recompact_messages(&messages, None, true);
+        assert_eq!(out, messages);
+        assert!(transforms.is_empty(), "{transforms:?}");
     }
 
     #[test]
@@ -757,14 +787,14 @@ mod tests {
             json!({"role": "user", "content": "hello"}),
             json!({"role": "assistant", "content": "hi"}),
         ];
-        let (out, transforms) = cold_recompact_messages(&messages, None);
+        let (out, transforms) = cold_recompact_messages(&messages, None, false);
         assert_eq!(out, messages);
         assert!(transforms.is_empty());
     }
 
     #[test]
     fn cold_recompaction_handles_an_empty_conversation() {
-        let (out, transforms) = cold_recompact_messages(&[], None);
+        let (out, transforms) = cold_recompact_messages(&[], None, false);
         assert!(out.is_empty());
         assert!(transforms.is_empty());
     }

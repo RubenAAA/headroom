@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::read_lifecycle::is_lifecycle_notice;
 use crate::ccr::CcrStore;
 
 /// Tool names whose results are eligible for maturation.
@@ -324,8 +325,12 @@ impl ReadMaturationManager {
             return (None, false);
         }
 
-        // Lifecycle markers (stale/superseded) are already compact
-        if content.contains("Retrieve original: hash=") || content.contains("Retrieve more: hash=")
+        // Lifecycle markers (stale/superseded) are already compact, the
+        // hashless notice included (upstream #4678): maturing it would point
+        // the model at a stored copy of the notice, not of the file.
+        if is_lifecycle_notice(content)
+            || content.contains("Retrieve original: hash=")
+            || content.contains("Retrieve more: hash=")
         {
             return (None, false);
         }
@@ -671,6 +676,26 @@ mod tests {
         let res = m.apply(&msgs, 0);
         assert!(res.holding_msg_indices.is_empty());
         assert_eq!(res.newly_matured, 0);
+
+        // Upstream #4678: the notice read lifecycle writes when retrieval is
+        // off names no hash. Maturing it would store the notice and point the
+        // model at a copy of the notice instead of the file.
+        for notice in [
+            "[Read content stale: /x/foo.py was modified after this read — \
+             re-read the file for current content.]",
+            "[Read content superseded: /x/foo.py was re-read later — \
+             re-read the file if needed.]",
+        ] {
+            let padded = format!("{notice}{}", " ".repeat(2048));
+            let mut msgs = vec![json!({"role": "user", "content": "look"})];
+            msgs.extend(anthropic_read("r1", "/x/foo.py", &padded));
+            msgs.extend(quiet(10));
+            let mut m = manager(5, 25);
+            let res = m.apply(&msgs, 0);
+            assert!(res.holding_msg_indices.is_empty(), "{notice}");
+            assert_eq!(res.newly_matured, 0, "{notice}");
+            assert_eq!(read_content(&res, 2), &padded);
+        }
     }
 
     #[test]

@@ -189,19 +189,40 @@ fn walk_messages(parsed: &Value, highest_message_index: &mut Option<usize>) {
 /// accepts the marker there too, and rewriting the `tool_result` would drop
 /// it just the same (upstream #4898).
 fn block_markers(block: &Value) -> impl Iterator<Item = &Value> {
-    let nested = (block.get("type").and_then(Value::as_str) == Some("tool_result"))
-        .then(|| block.get("content").and_then(Value::as_array))
-        .flatten()
-        .into_iter()
-        .flatten()
+    let nested = nested_marker_holders(block)
+        .iter()
         .filter_map(|sub| sub.get("cache_control"));
     block.get("cache_control").into_iter().chain(nested)
+}
+
+/// The sub-blocks of a `tool_result`'s list content: the one place inside a
+/// message content block where the Messages API also accepts a
+/// `cache_control` marker. Empty for any other block.
+pub fn nested_marker_holders(block: &Value) -> &[Value] {
+    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+        return &[];
+    }
+    block
+        .get("content")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// [`nested_marker_holders`], mutably.
+pub fn nested_marker_holders_mut(block: &mut Value) -> &mut [Value] {
+    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+        return &mut [];
+    }
+    block
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
+        .map_or(&mut [], Vec::as_mut_slice)
 }
 
 /// Whether a message content block holds a client `cache_control` breakpoint,
 /// on itself or nested in a `tool_result`'s list content. Such a block may
 /// already be cached under that key, so it must not be rewritten.
-pub(crate) fn carries_cache_control(block: &Value) -> bool {
+pub fn carries_cache_control(block: &Value) -> bool {
     block_markers(block).next().is_some()
 }
 

@@ -691,6 +691,16 @@ impl ReadLifecycleManager {
     }
 }
 
+/// How every notice [`notice`] writes begins, with a hash or without.
+const NOTICE_PREFIXES: [&str; 2] = ["[Read content stale: ", "[Read content superseded: "];
+
+/// Whether `content` is a Read this pass already replaced with a notice
+/// (upstream `is_lifecycle_notice`, #4678). The hashless notice carries no
+/// `Retrieve original: hash=`, so that phrase alone does not identify one.
+pub fn is_lifecycle_notice(content: &str) -> bool {
+    NOTICE_PREFIXES.iter().any(|p| content.starts_with(p))
+}
+
 /// The text a replaced Read becomes. With no hash the notice names no
 /// retrieval route, as there is none to take.
 fn notice(state: ReadState, file_display: &str, ccr_hash: Option<&str>) -> String {
@@ -878,6 +888,19 @@ mod tests {
         assert!(content.to_lowercase().contains("stale"));
         assert!(content.contains("/src/app.py"));
         assert!(content.contains("hash="));
+    }
+
+    /// Every notice this pass writes is recognised as one, hashless included,
+    /// so read maturation leaves it alone.
+    #[test]
+    fn every_notice_is_recognised_as_a_lifecycle_notice() {
+        for state in [ReadState::Stale, ReadState::Superseded] {
+            for hash in [None, Some("abc123")] {
+                let text = notice(state, "/src/app.py", hash);
+                assert!(is_lifecycle_notice(&text), "{text}");
+            }
+        }
+        assert!(!is_lifecycle_notice("fn main() {}"));
     }
 
     /// Upstream #4678: with retrieval markers off the stale Read still becomes

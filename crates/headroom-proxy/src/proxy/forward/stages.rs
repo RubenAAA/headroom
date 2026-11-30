@@ -253,6 +253,7 @@ pub(crate) fn run_prefix_replay(
                 let fork = maybe_cold_fork(
                     true,
                     crate::modes::is_cache_mode(Some(&state.config.mode)),
+                    state.config.lossless,
                     model,
                     &messages,
                     system.as_ref(),
