@@ -109,6 +109,7 @@ async fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error + Send + Syn
 
     log_startup(&config);
     warn_on_inert_settings(&config);
+    headroom_proxy::vertex::raw_predict::warn_if_upstream_not_google(&config);
 
     let state = AppState::new(config.clone())?;
     // Process-global redaction switch, set once here rather than in

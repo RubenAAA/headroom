@@ -654,6 +654,24 @@ mod tests {
         assert!(!super::is_retryable_transport_error(&e));
     }
 
+    /// Upstream `854a6965`: a TLS error after the request was written ends
+    /// as 502 with no `Retry-After`. A 503 would tell the client to re-send a
+    /// POST the provider may already be running.
+    #[tokio::test]
+    async fn tls_error_after_the_request_was_written_answers_502_without_retry_after() {
+        use axum::response::IntoResponse;
+        let errors = [
+            tls_error_after_request_written().await,
+            h2_tls_error_after_request_written().await,
+        ];
+        for e in errors {
+            let resp = crate::error::ProxyError::Upstream(e).into_response();
+            assert_eq!(resp.status(), http::StatusCode::BAD_GATEWAY);
+            assert!(resp.headers().get(http::header::RETRY_AFTER).is_none());
+            assert!(resp.headers().get("x-headroom-retryable").is_none());
+        }
+    }
+
     /// A pooled connection the server closed after reading the request:
     /// hyper's `IncompleteMessage`, the stale-pool case retries exist for.
     #[tokio::test]
@@ -679,6 +697,11 @@ mod tests {
         assert!(e.is_request(), "expected a request error, got {e:?}");
         assert!(!super::is_tls_record_error(&e), "{e:?}");
         assert!(super::is_retryable_transport_error(&e));
+        // And it still reaches the client as 503 + Retry-After.
+        use axum::response::IntoResponse;
+        let resp = crate::error::ProxyError::Upstream(e).into_response();
+        assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().get(http::header::RETRY_AFTER).is_some());
     }
 
     #[tokio::test]

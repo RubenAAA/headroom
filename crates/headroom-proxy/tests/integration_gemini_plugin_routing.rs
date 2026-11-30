@@ -250,3 +250,37 @@ async fn generate_content_without_header_stays_on_default_upstream() {
 
     proxy.shutdown().await;
 }
+
+/// A present header that is not visible ASCII is a 400 on every native
+/// Gemini action, as on the main path. Before, `to_str().ok()` read it as
+/// absent and sent the request, `?key=` included, to the default upstream.
+#[tokio::test]
+async fn non_ascii_custom_base_rejected_not_ignored() {
+    let default_upstream = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "default"})))
+        .expect(0)
+        .mount(&default_upstream)
+        .await;
+
+    let proxy = start_proxy(&default_upstream.uri()).await;
+
+    for action in ["generateContent", "streamGenerateContent", "countTokens"] {
+        let value = reqwest::header::HeaderValue::from_bytes(b"https://gateway.\xe9xample.com")
+            .expect("obs-text is a legal header byte");
+        let resp = reqwest::Client::new()
+            .post(format!(
+                "{}/v1beta/models/gemini-2.0-flash:{action}?key=test-key",
+                proxy.url()
+            ))
+            .header("x-headroom-base-url", value)
+            .json(&gemini_body())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "action = {action}");
+    }
+
+    proxy.shutdown().await;
+}

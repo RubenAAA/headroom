@@ -318,3 +318,34 @@ async fn response_cache_does_not_cross_upstreams() {
 
     proxy.shutdown().await;
 }
+
+/// A header present but not visible ASCII is still a value the client sent:
+/// 400, and neither upstream sees the request. Treating it as absent would
+/// send the client's gateway credentials to the default upstream (upstream
+/// `491afe98` + `5023c84e`).
+#[tokio::test]
+async fn non_ascii_header_is_rejected_not_ignored() {
+    let default_upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "default"})))
+        .expect(0)
+        .mount(&default_upstream)
+        .await;
+
+    let proxy = start_proxy(&default_upstream.uri()).await;
+
+    let value = reqwest::header::HeaderValue::from_bytes(b"https://gateway.\xe9xample.com")
+        .expect("obs-text is a legal header byte");
+    assert!(value.to_str().is_err(), "test premise: not visible ASCII");
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/messages", proxy.url()))
+        .header("x-api-key", "gateway-key")
+        .header("x-headroom-base-url", value)
+        .json(&messages_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+
+    proxy.shutdown().await;
+}

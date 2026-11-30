@@ -892,7 +892,7 @@ async fn handle_count_tokens_inner(
 /// `x-headroom-base-url` header names a caller-selected base, Gemini traffic
 /// runs the same native transforms as direct traffic but is forwarded to that
 /// base over the DNS-pinned caller transport. A present-but-unsafe (or
-/// malformed) value stops with 400 before any handler connects to it; absent
+/// malformed, or non-ASCII) value stops with 400 before any handler connects to it; absent
 /// or blank falls back to the configured upstream. Trim/strip contract
 /// mirrors `header_upstream_override` in `proxy/upstream.rs`.
 async fn resolve_gemini_upstream(
@@ -900,14 +900,6 @@ async fn resolve_gemini_upstream(
     headers: &HeaderMap,
     request_id: &str,
 ) -> Result<(url::Url, reqwest::Client), Response> {
-    let custom = headers
-        .get(crate::headers::UPSTREAM_OVERRIDE_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().trim_end_matches('/'))
-        .filter(|s| !s.is_empty());
-    let Some(custom) = custom else {
-        return Ok((state.config.upstream.clone(), state.client.clone()));
-    };
     // Only scheme, host and port reach the log: userinfo, path and query can
     // carry a credential (our 711daffe, upstream 911c75ff).
     let reject = |reason: &str, value: &str| {
@@ -924,6 +916,18 @@ async fn resolve_gemini_upstream(
             400,
         )
     };
+    let Some(raw) = headers.get(crate::headers::UPSTREAM_OVERRIDE_HEADER) else {
+        return Ok((state.config.upstream.clone(), state.client.clone()));
+    };
+    // Not visible ASCII, so no URL, but the client did send it: falling back
+    // would hand its credentials to the default upstream.
+    let Ok(raw) = raw.to_str() else {
+        return Err(reject("non_ascii", "<unreadable>"));
+    };
+    let custom = raw.trim().trim_end_matches('/');
+    if custom.is_empty() {
+        return Ok((state.config.upstream.clone(), state.client.clone()));
+    }
     let url = match url::Url::parse(custom) {
         Ok(url) => url,
         Err(_) => return Err(reject("malformed", "<unparseable>")),

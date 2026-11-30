@@ -421,7 +421,9 @@ async fn fetch_vertex_bearer(
         );
         return Err(error_response(
             StatusCode::BAD_GATEWAY,
-            "vertex upstream is not a Google API host",
+            "vertex upstream is not a Google API host; refusing to attach the \
+             ADC bearer. Set --upstream to https://*.googleapis.com, or pass \
+             --vertex-allow-non-google-upstream=true",
         ));
     }
     match state.vertex_token_source.bearer().await {
@@ -700,6 +702,26 @@ fn stream_vertex_response(
 fn is_google_api_host(upstream: &url::Url) -> bool {
     upstream.scheme() == "https"
         && matches!(upstream.host(), Some(url::Host::Domain(h)) if h.ends_with(".googleapis.com"))
+}
+
+/// Startup twin of the refusal in `fetch_vertex_bearer`: with
+/// `--enable-vertex-native` on and `--upstream` off Google (the default,
+/// api.anthropic.com), every Vertex request will answer 502. Say so once at
+/// startup rather than leave the operator to find it in the first 502.
+pub fn warn_if_upstream_not_google(config: &crate::Config) {
+    if config.enable_vertex_native
+        && !config.vertex_allow_non_google_upstream
+        && !is_google_api_host(&config.upstream)
+    {
+        tracing::warn!(
+            event = "vertex_upstream_not_google_at_startup",
+            upstream_host = config.upstream.host_str().unwrap_or(""),
+            "--enable-vertex-native is on but --upstream is not \
+             https://*.googleapis.com; every native Vertex request will answer \
+             502 rather than send the ADC bearer there. Point --upstream at \
+             Google, or pass --vertex-allow-non-google-upstream=true"
+        );
+    }
 }
 
 fn error_response(status: StatusCode, msg: &'static str) -> Response {

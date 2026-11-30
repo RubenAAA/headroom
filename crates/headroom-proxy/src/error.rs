@@ -114,7 +114,11 @@ impl IntoResponse for ProxyError {
                 tracing::warn!(event = "proxy_error", status = 503, error = %detail, cause = ?e, "proxy error");
                 return transient_response("upstream timeout".to_string());
             }
-            if e.is_connect() || e.is_request() || e.is_body() {
+            // A TLS error after the request was written is not retryable and
+            // falls through to the bare 502: a 503 + Retry-After would have
+            // the client re-send a POST the provider may already be running
+            // (upstream `854a6965`; see `is_retryable_transport_error`).
+            if crate::proxy::is_retryable_transport_error(e) {
                 tracing::warn!(event = "proxy_error", status = 503, error = %detail, cause = ?e, "proxy error");
                 return transient_response("upstream transient error".to_string());
             }
