@@ -603,7 +603,7 @@ fn active_verbosity_level() -> Option<i32> {
     let level = std::env::var("HEADROOM_VERBOSITY_LEVEL")
         .ok()
         .and_then(|v| v.trim().parse::<i32>().ok())
-        .unwrap_or(2)
+        .unwrap_or(3)
         .clamp(0, 4);
     if level == 0 { None } else { Some(level) }
 }

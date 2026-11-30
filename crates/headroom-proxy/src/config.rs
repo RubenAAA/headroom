@@ -1774,11 +1774,13 @@ pub struct CliArgs {
     pub output_holdout: f64,
 
     /// Verbosity steering level 0-4. 0 = off, 1 = skip preamble,
-    /// 2 = default, 3 = conclusions only, 4 = minimum tokens.
+    /// 2 = no restating context, 3 = conclusions only (default),
+    /// 4 = minimum tokens.
+    /// Applies only with `--output-shaper true`.
     #[arg(
         long = "verbosity-level",
         env = "HEADROOM_VERBOSITY_LEVEL",
-        default_value_t = 2
+        default_value_t = 3
     )]
     pub verbosity_level: i32,
 
@@ -3748,7 +3750,7 @@ impl Config {
             mode: crate::modes::PROXY_MODE_CACHE.to_string(),
             output_shaper_enabled: false,
             output_holdout: 0.0,
-            verbosity_level: 2,
+            verbosity_level: 3,
             max_injection_bytes: crate::injection_budget::DEFAULT_MAX_INJECTION_BYTES,
             memory_enabled: false,
             memory_project_root: None,

@@ -868,10 +868,10 @@ Options:
           [default: 0]
 
       --verbosity-level <VERBOSITY_LEVEL>
-          Verbosity steering level 0-4. 0 = off, 1 = skip preamble, 2 = default, 3 = conclusions only, 4 = minimum tokens
+          Verbosity steering level 0-4. 0 = off, 1 = skip preamble, 2 = no restating context, 3 = conclusions only (default), 4 = minimum tokens. Applies only with `--output-shaper true`
           
           [env: HEADROOM_VERBOSITY_LEVEL=]
-          [default: 2]
+          [default: 3]
 
       --cache <CACHE_ENABLED>
           Enable semantic response caching. When `true`, identical non-streaming requests are served from an in-memory LRU cache instead of hitting upstream. Cache keys hash `{model, messages, system, tools, ...}` with `cache_control` annotations stripped so moved breakpoints don't fragment keys.

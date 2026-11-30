@@ -742,7 +742,9 @@ HEADROOM_FLAGS=(
   --code-aware true
   --savings-profile balanced
   --mode token
-  --verbosity-level 2
+  # 3 since 2026-11-30, upstream a3afd43e (was 2). Inert while
+  # --output-shaper is off.
+  --verbosity-level 3
 
   # Kompress (lossy ML prose compression)
   # OFF. The ONNX model IS on disk
