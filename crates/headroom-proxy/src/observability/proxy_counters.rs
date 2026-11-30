@@ -493,10 +493,28 @@ fn admit_model(admitted: &mut std::collections::HashSet<String>, model: &str, ca
     true
 }
 
-/// `model` while there is room for it, otherwise [`OTHER_MODEL`].
+/// Longest `model` label value, in characters, kept under its own name.
+const MAX_MODEL_LABEL_CHARS: usize = 128;
+
+/// Whether `model` is plausible as a label: at most
+/// [`MAX_MODEL_LABEL_CHARS`] characters and no C0, DEL or C1 control
+/// characters. Anything else is junk or hostile and must not spend a slot
+/// under [`MAX_DISTINCT_MODELS`].
+fn valid_model_label(model: &str) -> bool {
+    model.chars().count() <= MAX_MODEL_LABEL_CHARS
+        && !model
+            .chars()
+            .any(|c| (c as u32) < 32 || (127..160).contains(&(c as u32)))
+}
+
+/// `model` while it is valid and there is room for it, otherwise
+/// [`OTHER_MODEL`].
 ///
 /// Warns once, when the cap first trips, rather than on every request past it.
 fn bounded_model(model: &str) -> &str {
+    if !valid_model_label(model) {
+        return OTHER_MODEL;
+    }
     let mut admitted = admitted_models().lock().unwrap_or_else(|e| e.into_inner());
     if admit_model(&mut admitted, model, MAX_DISTINCT_MODELS) {
         return model;
@@ -1152,7 +1170,12 @@ pub fn record_provider_cache_observation(
     }
     record_provider_cache_request(provider, read_tokens > 0);
 
-    let prior = {
+    // An invalid model never warms the history: it would share the "other"
+    // entry, and a later genuine "other" model's first write would then look
+    // like a bust.
+    let prior = if !valid_model_label(model) {
+        0
+    } else {
         // Same bounded vocabulary as record_request; this map grows an entry
         // per distinct model too. Past the cap the bust heuristic below mixes
         // models under "other", which is worth it: reaching that point takes
@@ -1382,6 +1405,23 @@ mod tests {
         // Models already admitted keep counting under their own label.
         assert!(admit_model(&mut admitted, "a", 2));
         assert_eq!(admitted.len(), 2);
+    }
+
+    #[test]
+    fn invalid_model_labels_bucket_into_other() {
+        let long = "m".repeat(MAX_MODEL_LABEL_CHARS + 1);
+        for bad in [long.as_str(), "gpt\n4", "a\u{7f}b", "a\u{85}b", "\u{0}"] {
+            assert_eq!(bounded_model(bad), OTHER_MODEL, "{bad:?}");
+        }
+        // Not admitted: invalid labels spend no slot under the cap.
+        let admitted = admitted_models().lock().unwrap();
+        assert!(!admitted.contains(long.as_str()));
+        assert!(!admitted.contains("gpt\n4"));
+        drop(admitted);
+
+        let edge = "é".repeat(MAX_MODEL_LABEL_CHARS);
+        assert_eq!(bounded_model(&edge), edge);
+        assert_eq!(bounded_model("gpt-5.6-sol"), "gpt-5.6-sol");
     }
 
     #[test]
