@@ -39,8 +39,10 @@
 //!   prompt cache and MUST be byte-identical.
 //! - **Ceiling:** the latest user message. The latest assistant
 //!   message (if any) is part of the cache hot zone too — it's what
-//!   the next response continues from. We never touch it.
-//! - **Inside the latest user message:** every block is a candidate.
+//!   the next response continues from. We never touch it. Every user
+//!   message after it is new this turn and a target too (upstream
+//!   #4717: a tool_result followed by a second user message).
+//! - **Inside a target user message:** every block is a candidate.
 //!   The most common compressible block type is `tool_result`
 //!   (because tool outputs dominate token budgets); `text` blocks
 //!   are also eligible (e.g. user pastes a long log).

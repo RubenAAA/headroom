@@ -157,29 +157,25 @@ pub fn compress_anthropic_live_zone_with_ccr(
         dispatch_config.lossless,
     );
 
-    let protect_text = !answers_fenced_command(messages, target_idx);
-    let plan = match plan_block_replacements(body_raw, target_idx, &tool_guards, protect_text) {
-        Ok(p) => p,
-        Err(_) => {
-            // Body shape doesn't match what we expect (e.g. content
-            // is not a string and not an array, or messages is shaped
-            // unexpectedly). Treat as no-change; the proxy forwards
-            // the original bytes verbatim.
-            let block_outcomes =
-                inspect_latest_user_blocks_value(&messages[target_idx], target_idx)
-                    .unwrap_or_default();
-            return Ok(LiveZoneOutcome::NoChange {
-                manifest: CompressionManifest {
-                    messages_total,
-                    messages_below_frozen_floor,
-                    latest_user_message_index: Some(target_idx),
-                    block_outcomes,
-                },
-            });
-        }
-    };
+    // Every user message after the last assistant turn is new this turn
+    // (upstream #4717): a client that sends the tool_result and a follow-up
+    // as two user messages would otherwise ship the tool_result raw. None
+    // of these has been forwarded before, so rewriting them cannot touch a
+    // byte the provider holds; the frozen floor still bounds the window,
+    // and prefix replay carries the forwarded form into later turns exactly
+    // as it does for the latest message. The latest user message stays a
+    // target even when an assistant prefill follows it, as before.
+    let window_start = messages
+        .iter()
+        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        .map_or(0, |i| i + 1)
+        .max(frozen_message_count);
+    let mut targets: Vec<usize> = (window_start..target_idx)
+        .filter(|&i| messages[i].get("role").and_then(Value::as_str) == Some("user"))
+        .collect();
+    targets.push(target_idx);
 
-    let mut block_outcomes: Vec<BlockOutcome> = Vec::with_capacity(plan.len());
+    let mut block_outcomes: Vec<BlockOutcome> = Vec::new();
     let mut replacements: Vec<Replacement> = Vec::new();
     // One tokenizer per request — `get_tokenizer` is cheap (it
     // returns a `Box<dyn Tokenizer>` over either a tiktoken-rs handle
@@ -191,67 +187,84 @@ pub fn compress_anthropic_live_zone_with_ccr(
     // Memoize re-counts of the same spans for this request only.
     let tokenizer = MemoizingTokenizer::new(tokenizer.as_ref());
 
-    for slot in plan {
-        let outcome = match slot.kind {
-            SlotKind::Excluded { block_type, reason } => BlockOutcome {
-                message_index: target_idx,
-                block_index: Some(slot.block_index),
-                block_type,
-                action: BlockAction::Excluded { reason },
-            },
-            SlotKind::Compressible {
-                block_type,
-                content_text,
-                content_byte_range,
-            } => {
-                let detected = detect_content_native(&content_text);
-                let outcome: BlockOutcome = compress_one_block(
-                    &content_text,
-                    detected,
+    for msg_idx in targets {
+        let protect_text = !answers_fenced_command(messages, msg_idx);
+        let plan = match plan_block_replacements(body_raw, msg_idx, &tool_guards, protect_text) {
+            Ok(p) => p,
+            Err(_) => {
+                // Body shape doesn't match what we expect (e.g. content
+                // is not a string and not an array, or messages is shaped
+                // unexpectedly). Leave this message alone; the proxy
+                // forwards its original bytes verbatim.
+                block_outcomes.extend(
+                    inspect_latest_user_blocks_value(&messages[msg_idx], msg_idx)
+                        .unwrap_or_default(),
+                );
+                continue;
+            }
+        };
+
+        for slot in plan {
+            let outcome = match slot.kind {
+                SlotKind::Excluded { block_type, reason } => BlockOutcome {
+                    message_index: msg_idx,
+                    block_index: Some(slot.block_index),
+                    block_type,
+                    action: BlockAction::Excluded { reason },
+                },
+                SlotKind::Compressible {
+                    block_type,
+                    content_text,
                     content_byte_range,
-                    target_idx,
+                } => {
+                    let detected = detect_content_native(&content_text);
+                    compress_one_block(
+                        &content_text,
+                        detected,
+                        content_byte_range,
+                        msg_idx,
+                        Some(slot.block_index),
+                        block_type,
+                        &tokenizer,
+                        &mut replacements,
+                        ccr_store,
+                        dispatch_config,
+                    )
+                }
+                SlotKind::LosslessOnly {
+                    block_type,
+                    content_text,
+                    content_byte_range,
+                } => compact_one_block_lossless(
+                    &content_text,
+                    content_byte_range,
+                    msg_idx,
                     Some(slot.block_index),
                     block_type,
                     &tokenizer,
                     &mut replacements,
-                    ccr_store,
-                    dispatch_config,
-                );
-                outcome
-            }
-            SlotKind::LosslessOnly {
-                block_type,
-                content_text,
-                content_byte_range,
-            } => compact_one_block_lossless(
-                &content_text,
-                content_byte_range,
-                target_idx,
-                Some(slot.block_index),
-                block_type,
-                &tokenizer,
-                &mut replacements,
-            ),
-            SlotKind::StringContent {
-                content_text,
-                content_byte_range,
-            } => {
-                let detected = detect_content_native(&content_text);
-                compress_one_block(
-                    &content_text,
-                    detected,
+                ),
+                SlotKind::StringContent {
+                    content_text,
                     content_byte_range,
-                    target_idx,
-                    None,
-                    "string_content".to_string(),
-                    &tokenizer,
-                    &mut replacements,
-                    ccr_store,
-                    dispatch_config,
-                )
-            }
-        };
-        block_outcomes.push(outcome);
+                } => {
+                    let detected = detect_content_native(&content_text);
+                    compress_one_block(
+                        &content_text,
+                        detected,
+                        content_byte_range,
+                        msg_idx,
+                        None,
+                        "string_content".to_string(),
+                        &tokenizer,
+                        &mut replacements,
+                        ccr_store,
+                        dispatch_config,
+                    )
+                }
+            };
+            block_outcomes.push(outcome);
+        }
     }
 
     let manifest = CompressionManifest {
@@ -265,8 +278,8 @@ pub fn compress_anthropic_live_zone_with_ccr(
         return Ok(LiveZoneOutcome::NoChange { manifest });
     }
 
-    // Build the new body via byte-range surgery. Replacements are
-    // produced in ascending block order; sort defensively.
+    // Build the new body via byte-range surgery. Replacements come from
+    // one or more messages in ascending order; `apply_replacements` sorts.
     let new_bytes = apply_replacements(body_raw, &mut replacements);
 
     // The output is always still valid JSON: every replacement is a

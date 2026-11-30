@@ -325,6 +325,62 @@ fn normal_tool_result_still_compresses() {
     );
 }
 
+/// Upstream #4717: a tool_result followed by a second user message in the
+/// same turn was never a target, because only the latest user message was.
+/// Everything after the last assistant turn is new this turn, so it is
+/// compressed; everything up to and including that assistant turn keeps its
+/// exact bytes.
+#[test]
+fn tool_result_before_a_trailing_user_message_compresses() {
+    let messages = json!([
+        {"role": "user", "content": "read the module"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": compressible_payload()}
+        ]},
+        {"role": "user", "content": "what failed in the test above?"},
+    ]);
+    let b = body(json!({"messages": messages}));
+    let out = compress_anthropic_live_zone(&b, 0, AuthMode::Payg, DEFAULT_MODEL).unwrap();
+    let LiveZoneOutcome::Modified { new_body, manifest } = &out else {
+        panic!("expected Modified; got {:?}", outcome_block_actions(&out));
+    };
+    assert_eq!(manifest.latest_user_message_index, Some(3));
+    assert!(
+        manifest
+            .block_outcomes
+            .iter()
+            .any(|b| b.message_index == 2 && matches!(b.action, BlockAction::Compressed { .. }))
+    );
+    let sent: Value = serde_json::from_str(new_body.get()).unwrap();
+    for kept in [0, 1, 3] {
+        assert_eq!(sent["messages"][kept], messages[kept], "message {kept}");
+    }
+    assert_ne!(sent["messages"][2], messages[2]);
+}
+
+/// The frozen floor still bounds the window: a floor past the tool_result
+/// leaves it byte-exact even though it follows the last assistant turn.
+#[test]
+fn trailing_window_respects_the_frozen_floor() {
+    let b = body(json!({"messages": [
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": compressible_payload()}
+        ]},
+        {"role": "user", "content": "what failed?"},
+    ]}));
+    let out = compress_anthropic_live_zone(&b, 2, AuthMode::Payg, DEFAULT_MODEL).unwrap();
+    let LiveZoneOutcome::NoChange { manifest } = &out else {
+        panic!("a frozen tool_result must not be rewritten");
+    };
+    assert!(manifest.block_outcomes.iter().all(|b| b.message_index == 2));
+}
+
 /// The bug: recompressing a headroom_retrieve result writes a new
 /// `<<ccr:hash>>` marker the agent can never redeem.
 #[test]
