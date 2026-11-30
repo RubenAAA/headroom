@@ -440,10 +440,15 @@ mod tests {
         assert!(eval_path.exists());
         assert_eq!(read_accuracy_rate(&eval_path).unwrap(), 1.0);
         // Env var mutation is process-wide; this is the only test in this
-        // binary using HEADROOM_WORKSPACE_DIR.
+        // binary using HEADROOM_WORKSPACE_DIR. Put back the value
+        // `.cargo/config.toml` sets rather than removing it.
+        let prev = std::env::var_os("HEADROOM_WORKSPACE_DIR");
         unsafe { std::env::set_var("HEADROOM_WORKSPACE_DIR", dir.path()) };
         let report = headroom_core::perf_analyzer::parse_log_files(0.0);
-        unsafe { std::env::remove_var("HEADROOM_WORKSPACE_DIR") };
+        match prev {
+            Some(v) => unsafe { std::env::set_var("HEADROOM_WORKSPACE_DIR", v) },
+            None => unsafe { std::env::remove_var("HEADROOM_WORKSPACE_DIR") },
+        }
         let clients: Vec<&str> = report
             .perf_records
             .iter()

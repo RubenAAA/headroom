@@ -217,12 +217,32 @@ pub fn savings_events_path(explicit: Option<&Path>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
+    use std::sync::MutexGuard;
 
-    // The tests mutate process-wide env vars; serialize them.
-    fn env_guard() -> MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+    /// Serializes env mutation with every other core test (the crate-wide
+    /// lock) and puts `HEADROOM_WORKSPACE_DIR` back on drop. `.cargo/config.toml`
+    /// sets it to keep test runs out of the real `~/.headroom`; removing it
+    /// would send the rest of this process's tests there.
+    struct EnvGuard {
+        workspace: Option<std::ffi::OsString>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.workspace {
+                Some(v) => unsafe { std::env::set_var(HEADROOM_WORKSPACE_DIR_ENV, v) },
+                None => unsafe { std::env::remove_var(HEADROOM_WORKSPACE_DIR_ENV) },
+            }
+        }
+    }
+
+    fn env_guard() -> EnvGuard {
+        let lock = crate::test_support::env_lock();
+        EnvGuard {
+            workspace: std::env::var_os(HEADROOM_WORKSPACE_DIR_ENV),
+            _lock: lock,
+        }
     }
 
     #[test]

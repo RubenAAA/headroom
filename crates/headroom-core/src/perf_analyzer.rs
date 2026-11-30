@@ -1901,10 +1901,16 @@ mod tests {
         std::fs::write(logs.join("proxy.log"), format!("{PERF_LINE}\n")).unwrap();
         std::fs::write(logs.join("proxy.log.1"), format!("{PERF_LINE}\n")).unwrap();
         std::fs::write(logs.join("other.txt"), "ignored\n").unwrap();
-        // Serialized via env var; no other test in this module touches it.
+        // `paths` tests set the same var; share the crate-wide lock, and put
+        // back the value `.cargo/config.toml` sets rather than removing it.
+        let _env = crate::test_support::env_lock();
+        let prev = std::env::var_os(paths::HEADROOM_WORKSPACE_DIR_ENV);
         unsafe { std::env::set_var(paths::HEADROOM_WORKSPACE_DIR_ENV, dir.path()) };
         let report = parse_log_files(0.0);
-        unsafe { std::env::remove_var(paths::HEADROOM_WORKSPACE_DIR_ENV) };
+        match prev {
+            Some(v) => unsafe { std::env::set_var(paths::HEADROOM_WORKSPACE_DIR_ENV, v) },
+            None => unsafe { std::env::remove_var(paths::HEADROOM_WORKSPACE_DIR_ENV) },
+        }
         assert_eq!(report.log_files_read, 2);
         assert_eq!(report.perf_records.len(), 2);
         assert_eq!(report.total_lines_parsed, 2);

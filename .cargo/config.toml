@@ -42,3 +42,14 @@ debug = "line-tables-only"
 # test run in a worktree created a `target/` there next to the shared one
 # CARGO_TARGET_DIR points at. Nothing reads this file back.
 HEADROOM_SAVINGS_EVENTS_PATH = "/tmp/headroom-test-savings-events.jsonl"
+# The rest of ~/.headroom, for the same reason: tests booked 32 fixture
+# requests per run into the real proxy_savings.json, and shaped turns go to
+# output_savings.json once 25 accumulate. HEADROOM_WORKSPACE_DIR moves every
+# workspace file (both ledgers, caches, auth caches) at once.
+HEADROOM_WORKSPACE_DIR = "/tmp/headroom-test-workspace"
+# Tests read the real redaction key, and create it on a machine without one.
+HEADROOM_REDACT_KEY_FILE = "/tmp/headroom-test-redact.key"
+# A Zen route test resolves a session: from the real OpenCode database, or,
+# with none there, by running `opencode run` (a live model call that writes
+# OpenCode's database). A pinned id short-circuits both.
+HEADROOM_ZEN_SESSION = "ses_headroom_test"
