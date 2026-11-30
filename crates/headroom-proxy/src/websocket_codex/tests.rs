@@ -582,3 +582,78 @@ fn termination_client_cancel_override() {
         UpstreamError
     );
 }
+
+// ── per-turn outcome labels (upstream `403e2d4f`) ────────────
+
+fn outcome_ctx() -> SessionCtx {
+    let config = crate::config::Config::for_test("http://127.0.0.1:9".parse().unwrap());
+    SessionCtx {
+        state: AppState::new(config).unwrap(),
+        request_id: "ws-labels".into(),
+        session_id: "ws-labels-session".into(),
+        path: "/v1/responses".into(),
+        upstream_url: "ws://127.0.0.1:9/v1/responses".into(),
+        upstream_headers: HeaderMap::new(),
+        is_chatgpt: false,
+        client: None,
+        ws_tags: HashMap::new(),
+        bypass: false,
+        auth_mode: AuthMode::Payg,
+        mode: CompressionMode::LiveZone,
+        client_addr: "127.0.0.1:1".parse().unwrap(),
+        handler_started: Instant::now(),
+        upstream_connect_ms: None,
+        emission_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    }
+}
+
+fn labels_of(ctx: &SessionCtx, request_id: &str) -> Vec<String> {
+    ctx.state
+        .request_logger
+        .get_recent(100)
+        .into_iter()
+        .find(|e| e.request_id == request_id)
+        .unwrap_or_else(|| panic!("no outcome logged for {request_id}"))
+        .transforms_applied
+}
+
+#[tokio::test]
+async fn ws_outcome_labels_are_booked_per_turn() {
+    let ctx = outcome_ctx();
+    let mut t = SessionTotals::default();
+    let usage = |input| ResponsesUsage {
+        input_tokens: input,
+        output_tokens: 5,
+        ..Default::default()
+    };
+
+    // Turn 1 is compressed and carries its label.
+    t.add_compression(100, 60, &["tool_array_sort"]);
+    t.add_usage(&usage(60));
+    emit_per_turn_outcome(&ctx, &mut t);
+    assert_eq!(labels_of(&ctx, "ws-labels"), vec!["tool_array_sort"]);
+
+    // Turn 2 was not compressed: no label left over from turn 1.
+    t.add_usage(&usage(40));
+    emit_per_turn_outcome(&ctx, &mut t);
+    assert!(labels_of(&ctx, "ws-labels-1").is_empty());
+
+    // A usage-less turn's labels describe nothing measured: dropped, and
+    // not carried into the next turn either.
+    t.add_compression(50, 30, &["smart_crusher"]);
+    t.add_usage(&ResponsesUsage::default());
+    emit_per_turn_outcome(&ctx, &mut t);
+    assert!(labels_of(&ctx, "ws-labels-2").is_empty());
+    t.add_usage(&usage(10));
+    emit_per_turn_outcome(&ctx, &mut t);
+    assert!(labels_of(&ctx, "ws-labels-3").is_empty());
+}
+
+#[test]
+fn close_without_frame_reads_as_1005() {
+    assert_eq!(close_code_reason(None), (1005, String::new()));
+    assert_eq!(
+        close_code_reason(Some((4001, "bye"))),
+        (4001, "bye".to_string())
+    );
+}

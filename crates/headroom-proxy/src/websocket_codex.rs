@@ -566,6 +566,12 @@ struct SessionTotals {
     ws_last_upstream_frame_type: Option<String>,
     ws_client_disconnect_seen: bool,
     response_completed_seen: bool,
+    /// Code and reason of the client's Close, when the client started the
+    /// closing handshake. 1005 stands for a Close with no status. An echo of
+    /// a close the upstream started is not recorded here.
+    client_close: Option<(u16, String)>,
+    /// Same for the upstream; an echo of the client's close is ignored.
+    upstream_close: Option<(u16, String)>,
 
     input_tokens_total: i64,
     output_tokens_total: i64,
@@ -848,6 +854,12 @@ fn emit_per_turn_outcome(ctx: &SessionCtx, totals: &mut SessionTotals) {
         totals.ttfb_emitted = true;
         totals.ws_ttfb_ms.unwrap_or(0.0)
     };
+    // Labels are per turn (upstream `403e2d4f`): the output-savings ledger
+    // reads a label as "this outcome's output was shaped", so one must not
+    // repeat on later turns. A usage-less turn's labels are dropped, not
+    // carried: they describe an output nobody measured.
+    let labels = std::mem::take(&mut totals.transforms_applied);
+    let transforms_applied = if input_delta > 0 { labels } else { Vec::new() };
 
     let outcome = RequestOutcome {
         request_id: ctx.next_request_id(),
@@ -873,7 +885,7 @@ fn emit_per_turn_outcome(ctx: &SessionCtx, totals: &mut SessionTotals) {
         total_latency_ms,
         overhead_ms: overhead_delta.max(0.0),
         ttfb_ms,
-        transforms_applied: totals.transforms_applied.clone(),
+        transforms_applied,
         num_messages: totals.num_messages,
         tags: ctx.ws_tags.clone(),
         client: ctx.client.clone(),
@@ -1432,6 +1444,14 @@ impl SessionEnd {
     }
 }
 
+/// A peer's Close frame as `(code, reason)`; a Close with no frame is 1005
+/// (No Status Received), as RFC 6455 section 7.1.5 reports it.
+fn close_code_reason(frame: Option<(u16, &str)>) -> (u16, String) {
+    frame.map_or((1005, String::new()), |(code, reason)| {
+        (code, reason.to_string())
+    })
+}
+
 /// Post-upgrade session driver: registry lifecycle, first frame, relay,
 /// termination classification, session-end residual outcome + close log.
 async fn run_codex_session(client_ws: WebSocket, upstream: Option<UpstreamWs>, ctx: SessionCtx) {
@@ -1518,7 +1538,13 @@ async fn run_codex_session(client_ws: WebSocket, upstream: Option<UpstreamWs>, c
                 } else {
                     t.ws_ttfb_ms.unwrap_or(0.0)
                 },
-                transforms_applied: t.transforms_applied.clone(),
+                // Labels no per-turn outcome claimed, under the same input
+                // gate as the per-turn emission.
+                transforms_applied: if input_delta > 0 {
+                    t.transforms_applied.clone()
+                } else {
+                    Vec::new()
+                },
                 num_messages: t.num_messages,
                 tags: tags.clone(),
                 client: ctx.client.clone(),
@@ -1554,6 +1580,10 @@ async fn run_codex_session(client_ws: WebSocket, upstream: Option<UpstreamWs>, c
             ws_frames_compressed = t.ws_frames_compressed,
             ws_cancel_frames = t.ws_cancel_frames,
             tokens_saved = t.tokens_saved,
+            client_close_code = t.client_close.as_ref().map(|c| c.0),
+            client_close_reason = t.client_close.as_ref().map(|c| c.1.as_str()),
+            upstream_close_code = t.upstream_close.as_ref().map(|c| c.0),
+            upstream_close_reason = t.upstream_close.as_ref().map(|c| c.1.as_str()),
             stage_accept_ms = accept_ms,
             stage_first_client_frame_ms = first_client_frame_ms,
             stage_upstream_connect_ms = ctx.upstream_connect_ms,
@@ -1740,10 +1770,21 @@ async fn run_codex_session_inner(
                                     break;
                                 }
                             }
-                            AxMsg::Close(_) => {
-                                totals.lock().expect("totals lock").ws_client_disconnect_seen =
-                                    true;
-                                let _ = up_sink.send(TgMsg::Close(None)).await;
+                            AxMsg::Close(cf) => {
+                                {
+                                    let mut t = totals.lock().expect("totals lock");
+                                    t.ws_client_disconnect_seen = true;
+                                    if t.upstream_close.is_none() {
+                                        t.client_close = Some(close_code_reason(
+                                            cf.as_ref().map(|f| (f.code, f.reason.as_str())),
+                                        ));
+                                    }
+                                }
+                                // Hand the client's code and reason on: a bare
+                                // Close tells the upstream nothing about why.
+                                if let Some(tg) = ax_to_tg(AxMsg::Close(cf)) {
+                                    let _ = up_sink.send(tg).await;
+                                }
                                 break;
                             }
                             // Binary/ping/pong: forward untouched (superset of
@@ -1843,6 +1884,11 @@ async fn run_codex_session_inner(
                                     if ty == "response.completed" {
                                         t.response_completed_seen = true;
                                         emit_per_turn_outcome(&emit_ctx, &mut t);
+                                    } else if ty == "response.failed" || ty == "response.incomplete" {
+                                        // No outcome is emitted for this turn,
+                                        // so its labels would ride on the next
+                                        // turn's outcome.
+                                        t.transforms_applied.clear();
                                     }
                                 }
                                 // Forward the ORIGINAL string — never a
@@ -1855,6 +1901,11 @@ async fn run_codex_session_inner(
                                 {
                                     let mut t = totals.lock().expect("totals lock");
                                     t.ws_upstream_frames_total += 1;
+                                    if !t.ws_client_disconnect_seen {
+                                        t.upstream_close = Some(close_code_reason(
+                                            cf.as_ref().map(|f| (u16::from(f.code), f.reason.as_str())),
+                                        ));
+                                    }
                                 }
                                 if let Some(ax) = tg_to_ax(TgMsg::Close(cf)) {
                                     let _ = client_sink.send(ax).await;

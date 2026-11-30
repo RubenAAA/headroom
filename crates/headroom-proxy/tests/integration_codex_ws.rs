@@ -19,6 +19,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request as WiremockRequest, ResponseTemplate};
 
@@ -38,6 +39,8 @@ struct MockUpstream {
     req_headers: Arc<Mutex<Option<http::HeaderMap>>>,
     frames: Arc<Mutex<Vec<Message>>>,
     peer_gone: Arc<AtomicBool>,
+    /// The Close frame the proxy sent, once one arrived.
+    close: Arc<Mutex<Option<Option<CloseFrame>>>>,
 }
 
 async fn spawn_mock_upstream(
@@ -50,7 +53,9 @@ async fn spawn_mock_upstream(
     let req_headers: Arc<Mutex<Option<http::HeaderMap>>> = Arc::new(Mutex::new(None));
     let frames: Arc<Mutex<Vec<Message>>> = Arc::new(Mutex::new(Vec::new()));
     let peer_gone = Arc::new(AtomicBool::new(false));
+    let close: Arc<Mutex<Option<Option<CloseFrame>>>> = Arc::new(Mutex::new(None));
 
+    let cl = close.clone();
     let rh = req_headers.clone();
     let fr = frames.clone();
     let pg = peer_gone.clone();
@@ -62,6 +67,7 @@ async fn spawn_mock_upstream(
             let rh = rh.clone();
             let fr = fr.clone();
             let pg = pg.clone();
+            let cl = cl.clone();
             let events = events.clone();
             let codex_headers = codex_headers.clone();
             tokio::spawn(async move {
@@ -104,7 +110,10 @@ async fn spawn_mock_upstream(
                 while let Some(msg) = src.next().await {
                     let Ok(msg) = msg else { break };
                     match msg {
-                        Message::Close(_) => break,
+                        Message::Close(cf) => {
+                            *cl.lock().unwrap() = Some(cf);
+                            break;
+                        }
                         Message::Ping(p) => {
                             let _ = sink.send(Message::Pong(p)).await;
                         }
@@ -134,6 +143,7 @@ async fn spawn_mock_upstream(
         req_headers,
         frames,
         peer_gone,
+        close,
     }
 }
 
@@ -413,6 +423,47 @@ async fn client_disconnect_tears_down_upstream() {
         upstream.peer_gone.load(Ordering::SeqCst),
         "upstream connection should be torn down after client disconnect"
     );
+    proxy.shutdown().await;
+}
+
+/// The client's close code and reason reach the upstream; a bare Close would
+/// tell it nothing about why the session ended (upstream `c489b5f8`).
+#[tokio::test]
+async fn client_close_code_and_reason_reach_upstream() {
+    let upstream = spawn_mock_upstream(vec![], false, vec![]).await;
+    let proxy = start_proxy_with(&format!("http://{}", upstream.addr), live_zone_config).await;
+
+    let (mut ws, _resp) =
+        tokio_tungstenite::connect_async(format!("{}/v1/responses", proxy.ws_url()))
+            .await
+            .unwrap();
+    ws.send(Message::Text(
+        json!({"type": "session.update"}).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    wait_for_frames(&upstream.frames, 1).await;
+
+    ws.close(Some(CloseFrame {
+        code: 4001.into(),
+        reason: "client done".into(),
+    }))
+    .await
+    .unwrap();
+
+    let mut got = None;
+    for _ in 0..600 {
+        got = upstream.close.lock().unwrap().clone();
+        if got.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let frame = got
+        .expect("upstream saw a Close")
+        .expect("Close carries a frame");
+    assert_eq!(u16::from(frame.code), 4001);
+    assert_eq!(frame.reason.as_str(), "client done");
     proxy.shutdown().await;
 }
 
