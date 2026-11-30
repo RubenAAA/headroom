@@ -603,6 +603,37 @@ async fn disallowed_origin_refused_pre_upgrade() {
     proxy.shutdown().await;
 }
 
+/// `*` is a CORS answer, not an Origin allowlist: setting it must not let a
+/// foreign page open the socket and borrow the proxy's credentials
+/// (upstream `d9ae7ad7`).
+#[tokio::test]
+async fn wildcard_origin_setting_does_not_waive_the_origin_check() {
+    // Process-global env. With the fix a lone `*` equals no setting, so the
+    // other origin tests in this binary see the same policy.
+    unsafe { std::env::set_var("HEADROOM_WS_ORIGINS", "*") };
+    let upstream = spawn_mock_upstream(vec![], false, vec![]).await;
+    let proxy = start_proxy_with(&format!("http://{}", upstream.addr), live_zone_config).await;
+
+    let mut req = format!("{}/v1/responses", proxy.ws_url())
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "origin",
+        http::HeaderValue::from_static("https://evil.example.com"),
+    );
+    let result = tokio_tungstenite::connect_async(req).await;
+    unsafe { std::env::remove_var("HEADROOM_WS_ORIGINS") };
+    match result {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status(), http::StatusCode::FORBIDDEN);
+        }
+        Err(other) => panic!("expected HTTP 403 refusal, got {other:?}"),
+        Ok(_) => panic!("`*` waived the Origin check: the socket opened"),
+    }
+    assert!(upstream.req_headers.lock().unwrap().is_none());
+    proxy.shutdown().await;
+}
+
 /// Loopback origins are allowed without any env allowlist.
 #[tokio::test]
 async fn loopback_origin_allowed() {

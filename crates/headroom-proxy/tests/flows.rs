@@ -53,3 +53,6 @@ mod integration_project_label;
 
 #[path = "suites/flows/integration_compression_headers.rs"]
 mod integration_compression_headers;
+
+#[path = "suites/flows/browser_origin_gate.rs"]
+mod browser_origin_gate;

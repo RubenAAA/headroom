@@ -12,6 +12,7 @@ pub mod background_compression;
 pub mod bedrock;
 pub mod bind_policy;
 pub mod body;
+pub mod browser_origin;
 pub mod cache_stabilization;
 pub mod cc_switch_reconciler;
 pub mod ccr_retrieve_repair;

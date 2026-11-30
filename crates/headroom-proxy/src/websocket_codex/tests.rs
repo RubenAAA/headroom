@@ -90,64 +90,6 @@ async fn idle_gap_surfaces_an_inner_error() {
     );
 }
 
-// ── origin policy ────────────────────────────────────────────
-
-#[test]
-fn origin_missing_is_allowed() {
-    assert!(is_allowed_websocket_origin(None, None));
-    assert!(is_allowed_websocket_origin(Some(""), None));
-}
-
-#[test]
-fn origin_loopback_allowed_without_env() {
-    assert!(is_allowed_websocket_origin(
-        Some("http://localhost:3000"),
-        None
-    ));
-    assert!(is_allowed_websocket_origin(Some("http://127.0.0.1"), None));
-    assert!(!is_allowed_websocket_origin(
-        Some("https://evil.example.com"),
-        None
-    ));
-}
-
-#[test]
-fn origin_env_allowlist_and_wildcard() {
-    let allowed = vec!["https://app.example.com".to_string()];
-    assert!(is_allowed_websocket_origin(
-        Some("https://app.example.com"),
-        Some(&allowed)
-    ));
-    assert!(is_allowed_websocket_origin(
-        // default port elided on both sides
-        Some("https://app.example.com:443"),
-        Some(&allowed)
-    ));
-    assert!(!is_allowed_websocket_origin(
-        Some("https://other.example.com"),
-        Some(&allowed)
-    ));
-    let wild = vec!["*".to_string()];
-    assert!(is_allowed_websocket_origin(
-        Some("https://anything.example.com"),
-        Some(&wild)
-    ));
-}
-
-#[test]
-fn normalize_origin_cases() {
-    assert_eq!(
-        normalize_origin("HTTPS://App.Example.COM:443").as_deref(),
-        Some("https://app.example.com")
-    );
-    assert_eq!(
-        normalize_origin("http://h:8080").as_deref(),
-        Some("http://h:8080")
-    );
-    assert_eq!(normalize_origin("ftp://x"), None);
-    assert_eq!(normalize_origin("not a url"), None);
-}
-
 // ── client classification / stamping ─────────────────────────
 
 #[test]

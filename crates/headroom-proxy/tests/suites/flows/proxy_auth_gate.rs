@@ -210,6 +210,32 @@ async fn a_remote_caller_behind_a_trusted_loopback_gateway_is_not_exempt() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// A gateway appends to `X-Forwarded-For`, so the client writes the left of
+/// it. A forged leftmost `127.0.0.1` must not buy the loopback exemption: the
+/// client is the rightmost hop that is not a trusted gateway (upstream
+/// `e15e342d`).
+#[tokio::test]
+async fn a_forged_leftmost_forwarded_for_does_not_skip_the_token() {
+    let mut config = Config::for_test("http://127.0.0.1:1/".parse().expect("url"));
+    config.proxy_token = Some("s3cret".to_string());
+    let mut state = AppState::new(config).expect("app state");
+    state.trusted_gateway_cidrs =
+        headroom_proxy::forwarded_headers::load_trusted_gateway_cidrs("10.0.0.0/8").expect("CIDR");
+
+    let mut req = Request::builder()
+        .uri("/v1/messages")
+        .method("GET")
+        .header("x-forwarded-for", "127.0.0.1, 203.0.113.7")
+        .body(Body::empty())
+        .expect("request");
+    req.extensions_mut().insert(ConnectInfo(
+        "10.0.0.2:51234".parse::<SocketAddr>().expect("addr"),
+    ));
+
+    let resp = build_app(state).oneshot(req).await.expect("response");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
 /// A WebSocket upgrade is answered by the catch-all, so it passes through the
 /// same layer as any other request. Upstream's Python proxy needed a second
 /// middleware for this: Starlette hands a non-`http` scope straight to the app,

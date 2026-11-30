@@ -52,6 +52,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use headroom_core::auth_mode::AuthMode;
 use headroom_core::request_outcome::{OutcomeSink, RequestOutcome, emit_request_outcome};
 
+use crate::browser_origin::{allowed_ws_origins_from_env, is_allowed_websocket_origin};
 use crate::compression::{self, Outcome, PassthroughReason};
 use crate::compression_failure::{
     WS_COMPRESSION_OVERSIZE_BYTES_ENV, decide_compression_failure_action, oversize_threshold_bytes,
@@ -89,9 +90,6 @@ const WS_FIRST_FRAME_TIMEOUT_ENV: &str = "HEADROOM_WS_FIRST_FRAME_TIMEOUT_SECOND
 /// default 30, fallback 30 on unparseable value.
 pub const COMPRESSION_TIMEOUT_SECONDS_DEFAULT: f64 = 30.0;
 const COMPRESSION_TIMEOUT_ENV: &str = "HEADROOM_COMPRESSION_TIMEOUT_SECONDS";
-
-const WS_ALLOWED_ORIGINS_ENV: &str = "HEADROOM_WS_ORIGINS";
-const CORS_ALLOWED_ORIGINS_ENV: &str = "HEADROOM_CORS_ORIGINS";
 
 /// Headers never forwarded on the upstream WS handshake (Python 3936-3949
 /// skip-set; tungstenite regenerates the handshake-specific ones).
@@ -143,74 +141,6 @@ pub fn is_codex_responses_path(path: &str) -> bool {
 // ─────────────────────────────────────────────────────────────────────────
 // Pure helpers (unit-tested below)
 // ─────────────────────────────────────────────────────────────────────────
-
-/// Normalize an origin to `scheme://host[:port]` with default ports elided.
-/// Port of `openai.py::_normalize_origin`.
-fn normalize_origin(origin: &str) -> Option<String> {
-    let parsed = url::Url::parse(origin.trim()).ok()?;
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https" | "ws" | "wss") {
-        return None;
-    }
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    // `Url::port()` already elides the scheme-default port for
-    // http/https/ws/wss, matching the Python default-port logic.
-    match parsed.port() {
-        Some(p) => Some(format!("{scheme}://{host}:{p}")),
-        None => Some(format!("{scheme}://{host}")),
-    }
-}
-
-/// Loopback-origin check. Port of `openai.py::_is_loopback_ws_origin`.
-fn is_loopback_ws_origin(origin: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(origin.trim()) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
-        return false;
-    }
-    crate::loopback_guard::is_loopback_host(parsed.host_str())
-}
-
-/// Origin policy. Port of `openai.py::_is_allowed_websocket_origin`:
-/// missing Origin → allowed; present → loopback-only unless the env
-/// allowlist matches (`*` allows all).
-fn is_allowed_websocket_origin(origin: Option<&str>, allowed_env: Option<&[String]>) -> bool {
-    let Some(origin) = origin.filter(|o| !o.is_empty()) else {
-        return true;
-    };
-    let Some(allowed) = allowed_env else {
-        return is_loopback_ws_origin(origin);
-    };
-    if allowed.iter().any(|a| a == "*") {
-        return true;
-    }
-    let Some(normalized) = normalize_origin(origin) else {
-        return false;
-    };
-    allowed
-        .iter()
-        .filter_map(|a| normalize_origin(a))
-        .any(|a| a == normalized)
-}
-
-/// Read `HEADROOM_WS_ORIGINS` (fallback `HEADROOM_CORS_ORIGINS`) into a list.
-fn allowed_ws_origins_from_env() -> Option<Vec<String>> {
-    let raw = std::env::var(WS_ALLOWED_ORIGINS_ENV)
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var(CORS_ALLOWED_ORIGINS_ENV)
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })?;
-    Some(
-        raw.split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-    )
-}
 
 /// Identify the client harness. Port of `auth_mode.classify_client`:
 /// explicit `x-client` header (trimmed, lowercased) wins; else UA

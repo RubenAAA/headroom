@@ -184,33 +184,58 @@ pub fn peer_is_trusted_gateway(peer_host: Option<&str>, cidrs: &[IpCidr]) -> boo
     cidrs.iter().any(|net| net.contains(&addr))
 }
 
-/// Return the leftmost element of a comma-separated header value.
+/// Drop a port some gateways append to a hop (`1.2.3.4:5678`, `[::1]:5678`).
+fn hop_address(hop: &str) -> &str {
+    if let Some(rest) = hop.strip_prefix('[') {
+        return rest.split_once(']').map_or(hop, |(host, _)| host);
+    }
+    match hop.split_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => hop,
+    }
+}
+
+/// Return the client element of `X-Forwarded-For`, resolved from the right.
 ///
-/// `X-Forwarded-For: client, proxy1, proxy2` → `"client"`.
-pub fn header_first(value: &str) -> String {
-    if value.is_empty() {
-        return String::new();
-    }
-    match value.split_once(',') {
-        Some((head, _)) => head.trim().to_string(),
-        None => value.trim().to_string(),
-    }
+/// A gateway that appends to the header leaves whatever the client wrote on
+/// the left, so the leftmost element is the client's choice (`127.0.0.1`
+/// would buy the loopback token exemption). Walk from the right and skip
+/// trusted gateways; the first untrusted address is the one a trusted
+/// gateway actually saw. If every element is a trusted gateway, fall back to
+/// the leftmost. Port of upstream `header_client` (`e15e342d`).
+pub fn header_client(value: &str, cidrs: &[IpCidr]) -> String {
+    let parts: Vec<&str> = value
+        .split(',')
+        .map(|p| hop_address(p.trim()))
+        .filter(|p| !p.is_empty())
+        .collect();
+    parts
+        .iter()
+        .rev()
+        .find(|p| !peer_is_trusted_gateway(Some(p), cidrs))
+        .or(parts.first())
+        .map_or_else(String::new, |p| p.to_string())
 }
 
 /// Resolve the client IP from request headers, considering trusted gateways.
 ///
-/// When the peer address is a trusted gateway, we trust `X-Forwarded-For`.
-/// Otherwise, we use the direct peer address.
+/// When the peer address is a trusted gateway, we trust `X-Forwarded-For`,
+/// read from the right (see [`header_client`]). Otherwise, we use the direct
+/// peer address. Repeated `X-Forwarded-For` lines are joined in order, so a
+/// client-sent line cannot sit in front of the one the gateway added.
 pub fn resolve_client_ip(
     peer_addr: Option<&str>,
     headers: &axum::http::HeaderMap,
     trusted_cidrs: &[IpCidr],
 ) -> String {
-    if peer_is_trusted_gateway(peer_addr, trusted_cidrs)
-        && let Some(xff) = headers.get("x-forwarded-for")
-        && let Ok(val) = xff.to_str()
-    {
-        let ip = header_first(val);
+    if peer_is_trusted_gateway(peer_addr, trusted_cidrs) {
+        let joined = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(",");
+        let ip = header_client(&joined, trusted_cidrs);
         if !ip.is_empty() {
             return ip;
         }
@@ -438,29 +463,69 @@ mod tests {
         assert!(!peer_is_trusted_gateway(Some("not-an-ip"), &cidrs));
     }
 
-    // ── header_first ──────────────────────────────────────────────
+    // ── header_client ─────────────────────────────────────────────
 
-    #[test]
-    fn header_first_single() {
-        assert_eq!(header_first("203.0.113.7"), "203.0.113.7");
+    fn gw() -> Vec<IpCidr> {
+        load_trusted_gateway_cidrs("10.0.0.0/8").unwrap()
     }
 
     #[test]
-    fn header_first_comma_separated() {
+    fn header_client_single() {
+        assert_eq!(header_client("203.0.113.7", &gw()), "203.0.113.7");
+    }
+
+    /// Upstream `e15e342d`: the client controls the left of the header, so
+    /// the rightmost untrusted hop is the client.
+    #[test]
+    fn header_client_reads_from_the_right() {
         assert_eq!(
-            header_first("203.0.113.7, 10.0.0.99, 10.0.0.5"),
+            header_client("127.0.0.1, 203.0.113.7, 10.0.0.99, 10.0.0.5", &gw()),
             "203.0.113.7"
         );
     }
 
     #[test]
-    fn header_first_empty() {
-        assert_eq!(header_first(""), "");
+    fn header_client_falls_back_to_leftmost_when_all_trusted() {
+        assert_eq!(header_client("10.0.0.7, 10.0.0.5", &gw()), "10.0.0.7");
     }
 
     #[test]
-    fn header_first_whitespace() {
-        assert_eq!(header_first("  203.0.113.7  "), "203.0.113.7");
+    fn header_client_empty() {
+        assert_eq!(header_client("", &gw()), "");
+        assert_eq!(header_client(" , ", &gw()), "");
+    }
+
+    #[test]
+    fn header_client_whitespace_and_blank_hops() {
+        assert_eq!(header_client("  203.0.113.7  ", &gw()), "203.0.113.7");
+        assert_eq!(header_client(", 203.0.113.9", &gw()), "203.0.113.9");
+    }
+
+    #[test]
+    fn header_client_drops_hop_ports() {
+        assert_eq!(header_client("203.0.113.7:5678", &gw()), "203.0.113.7");
+        assert_eq!(header_client("[2001:db8::1]:5678", &gw()), "2001:db8::1");
+        assert_eq!(header_client("2001:db8::1", &gw()), "2001:db8::1");
+        assert_eq!(
+            header_client("203.0.113.7, 10.0.0.5:443", &gw()),
+            "203.0.113.7"
+        );
+    }
+
+    #[test]
+    fn resolve_client_ip_joins_repeated_header_lines() {
+        let mut h = axum::http::HeaderMap::new();
+        h.append("x-forwarded-for", "127.0.0.1".parse().unwrap());
+        h.append("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        assert_eq!(
+            resolve_client_ip(Some("10.0.0.2"), &h, &gw()),
+            "203.0.113.7"
+        );
+        // An untrusted peer's header is ignored outright.
+        assert_eq!(
+            resolve_client_ip(Some("198.51.100.1"), &h, &gw()),
+            "198.51.100.1"
+        );
     }
 
     // ── normalize_ip ──────────────────────────────────────────────

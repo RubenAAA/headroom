@@ -149,15 +149,35 @@ fn is_hello_probe(method: &Method, path: &str) -> bool {
         && crate::project_context::split_project_path(path).1 == "/api/hello"
 }
 
-/// Require `HEADROOM_PROXY_TOKEN` from non-loopback callers.
+/// Refuse untrusted browser pages, then require `HEADROOM_PROXY_TOKEN` from
+/// non-loopback callers.
 ///
-/// Declines to act when no token is configured, which keeps the default
-/// single-user setup working exactly as before.
+/// The token check declines to act when no token is configured, which keeps
+/// the default single-user setup working exactly as before. The browser check
+/// always runs (see [`crate::browser_origin`]).
 pub async fn proxy_auth_gate(
     State(state): State<AppState>,
     mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string());
+
+    // Before the token check: loopback callers skip it, and a page in the
+    // user's browser reaches the proxy as a loopback caller (upstream
+    // `ab1d0292`).
+    if let Some(refusal) = crate::browser_origin::refuse_untrusted_browser(
+        req.method(),
+        req.uri().path(),
+        req.headers(),
+        peer_ip.as_deref(),
+        &state.trusted_gateway_cidrs,
+    ) {
+        return refusal;
+    }
+
     let Some(expected) = state.config.proxy_token.as_deref() else {
         return next.run(req).await;
     };
@@ -170,10 +190,6 @@ pub async fn proxy_auth_gate(
         return next.run(req).await;
     }
 
-    let peer_ip = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip().to_string());
     let client_ip = crate::forwarded_headers::resolve_client_ip(
         peer_ip.as_deref(),
         req.headers(),
