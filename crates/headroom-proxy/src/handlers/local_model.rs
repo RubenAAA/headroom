@@ -409,6 +409,16 @@ pub async fn handle_messages(
     // router moved here has its own model to fall back to, and the hold has
     // no budget: it would wait on Zen's limit instead.
     let zen_hold = identity_model.is_none();
+    // A route whose plan quota is known spent answers at once until the
+    // reset, without an upstream call.
+    if let Some(resp) = crate::routed::usage_limit::answer_if_remembered(
+        identity_model.is_none() && !is_zen,
+        &upstream_url,
+        &upstream_headers,
+        &request_id,
+    ) {
+        return resp;
+    }
     let send = send_with_retry(
         &state,
         &upstream_url,

@@ -1059,6 +1059,159 @@ async fn over_cap_retry_after_returns_immediately_and_preserves_header() {
     proxy.shutdown().await;
 }
 
+/// Proxy with one routed Codex model at `mock`, three attempts and a 30s
+/// wait cap, for the usage-limit tests below.
+async fn usage_limit_proxy(mock: &MockServer) -> common::ProxyHandle {
+    let upstream_url = Url::parse(&mock.uri()).unwrap();
+    start_proxy_with(&mock.uri(), |cfg| {
+        cfg.retry_enabled = true;
+        cfg.retry_max_attempts = 3;
+        cfg.retry_base_delay_ms = 1;
+        cfg.retry_max_delay_ms = 30_000;
+        cfg.model_routes = vec![ProviderRoute {
+            model_prefix: "claude-codex-quota".to_string(),
+            prefix_match: false,
+            upstream: Some(upstream_url.clone()),
+            translate: true,
+            cursor_agent: None,
+            target_model: Some("gpt-5.5".to_string()),
+            auth_env: None,
+            chat: false,
+        }];
+    })
+    .await
+}
+
+async fn send_quota_probe(proxy: &common::ProxyHandle) -> reqwest::Response {
+    common::shared_client()
+        .post(format!("http://{}/v1/messages", proxy.addr))
+        .header("x-api-key", "test")
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({
+            "model": "claude-codex-quota",
+            "max_tokens": 64,
+            "stream": true,
+            "messages": [{"role": "user", "content": "probe"}],
+        }))
+        .send()
+        .await
+        .expect("proxy responds")
+}
+
+/// A spent Codex plan quota (the 2026-12-15 body: `usage_limit_reached`, no
+/// Retry-After) is not retried: one upstream call, and the client gets
+/// `x-should-retry: false`, a Retry-After until the reset and an Anthropic
+/// error naming it. A second turn on the route is answered from memory.
+#[tokio::test]
+async fn spent_codex_quota_is_not_retried_and_says_when_it_resets() {
+    let mock = MockServer::start().await;
+    let resets_in = 333_470_i64;
+    let resets_at = chrono::Utc::now().timestamp() + resets_in;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({"error": {
+            "type": "usage_limit_reached",
+            "message": "The usage limit has been reached",
+            "plan_type": "team",
+            "resets_at": resets_at,
+            "limit_window_minutes": 10080,
+            "resets_in_seconds": resets_in,
+        }})))
+        .mount(&mock)
+        .await;
+    let proxy = usage_limit_proxy(&mock).await;
+
+    let resp = send_quota_probe(&proxy).await;
+    assert_eq!(resp.status(), 429);
+    assert_eq!(resp.headers().get("x-should-retry").unwrap(), "false");
+    let retry_after: i64 = resp.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (resets_in - 5..=resets_in).contains(&retry_after),
+        "{retry_after}"
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "rate_limit_error");
+    let message = body["error"]["message"].as_str().unwrap();
+    let when = chrono::DateTime::from_timestamp(resets_at, 0)
+        .unwrap()
+        .format("%Y-%m-%d %H:%M UTC")
+        .to_string();
+    assert!(
+        message.starts_with(&format!(
+            "Codex usage limit reached (team plan, 7-day window); resets {when}"
+        )),
+        "{message}"
+    );
+    assert_eq!(mock.received_requests().await.unwrap().len(), 1, "no retry");
+
+    let again = send_quota_probe(&proxy).await;
+    assert_eq!(again.status(), 429);
+    assert_eq!(again.headers().get("x-should-retry").unwrap(), "false");
+    assert!(
+        again
+            .text()
+            .await
+            .unwrap()
+            .contains("Codex usage limit reached")
+    );
+    assert_eq!(
+        mock.received_requests().await.unwrap().len(),
+        1,
+        "the remembered limit answers without an upstream call"
+    );
+
+    proxy.shutdown().await;
+}
+
+/// An ordinary short 429 (rate limited, reset inside the wait cap) keeps the
+/// backoff: retried, and the recovered turn reaches the client.
+#[tokio::test]
+async fn short_rate_limit_429_is_still_retried() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mock = MockServer::start().await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(move |_: &wiremock::Request| {
+            if hits_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(429).set_body_json(json!({"error": {
+                    "type": "rate_limit_exceeded",
+                    "message": "slow down",
+                    "resets_in_seconds": 2,
+                }}))
+            } else {
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(concat!(
+                        "event: response.created\n",
+                        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"model\":\"gpt-5.5\"}}\n\n",
+                        "event: response.output_text.delta\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"m\",\"delta\":\"recovered\"}\n\n",
+                        "event: response.completed\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+                    ))
+            }
+        })
+        .mount(&mock)
+        .await;
+    let proxy = usage_limit_proxy(&mock).await;
+
+    let resp = send_quota_probe(&proxy).await;
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-should-retry").is_none());
+    assert!(resp.text().await.unwrap().contains("recovered"));
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "one 429 then the retry");
+
+    proxy.shutdown().await;
+}
+
 #[tokio::test]
 async fn direct_anthropic_over_cap_retry_after_is_not_retried_early() {
     let mock = MockServer::start().await;

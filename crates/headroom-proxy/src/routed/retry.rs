@@ -211,6 +211,18 @@ pub(crate) async fn send_with_retry(
             .body(body.clone())
             .send()
             .await;
+        // A spent plan quota (Codex's `usage_limit_reached`) lifts in days,
+        // not inside any backoff: marked here, it breaks the retry below and
+        // the error arm tells the client not to retry either.
+        let result = crate::routed::usage_limit::screen(
+            result,
+            is_zen,
+            upstream_url,
+            &headers,
+            max_delay_ms,
+            (attempt, request_id),
+        )
+        .await;
 
         match result {
             Ok(r) => {
@@ -926,7 +938,11 @@ async fn backoff_retryable_status(
     // false` means no same-key wait outlasts the window, so break at once
     // instead of sleeping through the backoff for the same error. Checked
     // before the Zen carve-out — an explicit refusal owns even the hold.
-    if headroom_core::retry::upstream_refuses_retry(r.headers(), status.as_u16()) {
+    // A spent plan quota (marked by `usage_limit::screen`) is the same
+    // refusal, read from the body instead of a header.
+    if headroom_core::retry::upstream_refuses_retry(r.headers(), status.as_u16())
+        || crate::routed::usage_limit::is_marked(&r)
+    {
         tracing::warn!(
             event = "routed_retry_refused",
             status = status.as_u16(),
@@ -934,7 +950,7 @@ async fn backoff_retryable_status(
             max_attempts,
             request_id = %request_id,
             session_key_hash = %session_key.map(crate::cache_stabilization::drift_detector::session_key_log_prefix).unwrap_or_default(),
-            "upstream sent x-should-retry: false; returning the response without retry"
+            "upstream refused the retry (x-should-retry: false or a spent quota); returning the response without retry"
         );
         return StatusRetry::Break(r);
     }

@@ -68,6 +68,22 @@ pub(crate) async fn handle_routed_error_response(
     upstream_status: StatusCode,
     outcome: Option<RoutedOutcomeContext>,
 ) -> Response {
+    // `send_with_retry` marked a spent plan quota: answer in the client's
+    // own error shape with `x-should-retry: false`, or Claude Code reads a
+    // bare 429 as transient and retries it for minutes.
+    if let Some(limit) = upstream_resp
+        .extensions()
+        .get::<crate::routed::usage_limit::UsageLimit>()
+        .cloned()
+    {
+        if let Some(ctx) = outcome.as_ref() {
+            book_routed_outcome(ctx, None, 0, 0.0, upstream_status.as_u16() as i64);
+        }
+        return crate::routed::usage_limit::client_response(
+            &limit,
+            crate::routed::usage_limit::now_unix(),
+        );
+    }
     let retry_after = upstream_resp
         .headers()
         .get(http::header::RETRY_AFTER)
