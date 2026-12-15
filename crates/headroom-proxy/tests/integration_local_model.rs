@@ -1165,6 +1165,25 @@ async fn spent_codex_quota_is_not_retried_and_says_when_it_resets() {
         "the remembered limit answers without an upstream call"
     );
 
+    // `/quota` reports it for the hook that refuses a Codex launch.
+    let quota: serde_json::Value = common::shared_client()
+        .get(format!("http://{}/quota", proxy.addr))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let codex = &quota["backends"]["codex"];
+    assert_eq!(codex["state"], "exhausted", "{quota}");
+    assert_eq!(codex["exhausted_until"], resets_at);
+    assert_eq!(codex["source"], "usage_limit_reached");
+    assert_eq!(
+        codex["message"],
+        format!("Codex quota exhausted until {when}; use another family or wait")
+    );
+    assert!(quota["backends"]["antigravity"]["state"].is_string());
+
     proxy.shutdown().await;
 }
 

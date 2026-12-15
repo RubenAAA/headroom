@@ -393,6 +393,7 @@ session.
 | `scrub-secrets.sh` | PreToolUse (Bash) | Yes — commands that would print credentials into the transcript |
 | `scrub-placeholders.sh` | PreToolUse (writes, Bash, Skill) | Yes — redaction tokens that would land literally in code or docs, or wedge a session when pasted into commands; `HEADROOM_SCRUB_BASH=0` skips the Bash leg |
 | `shared-worktree-guard.sh` | PreToolUse (Bash) | Yes — the destructive git commands banned by `.agents/SHARED-WORKTREE-PROTOCOL.md`, but only while another agent is live in the same toplevel |
+| `quota-guard.sh` | PreToolUse (Agent\|Task, Bash), PostToolUse(+Failure) (Bash) | Yes — a `codex-*` subagent (no `model` override) while the proxy's `GET /quota` says Codex is exhausted, and a command starting `agy` while Antigravity is; records agy's `AGY_ERROR` 429 reset in `~/.local/state/headroom/quota/antigravity.json` (`quota-guard.sh --record-agy FILE` for output sent to a file); `HEADROOM_QUOTA_GUARD=off` skips it |
 | `peer-awareness.sh` | SessionStart, UserPromptSubmit | No — reports other sessions sharing the checkout |
 | `stale-branch.sh` | SessionStart | No — one-time notice when the branch trails its origin |
 | `stale-install.sh` | SessionStart | No — one-time notice when the checkout moved under the installed copies (scripts/hooks differ, or the built binary is newer); fires only inside the checkout |

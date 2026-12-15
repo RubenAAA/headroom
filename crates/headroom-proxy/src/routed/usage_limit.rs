@@ -228,6 +228,19 @@ pub(crate) fn active(key: &str, now: i64) -> Option<UsageLimit> {
     }
 }
 
+/// Every remembered limit whose reset is still ahead, for `GET /quota`.
+pub(crate) fn active_all(now: i64) -> Vec<UsageLimit> {
+    LIMITS
+        .lock()
+        .map(|map| {
+            map.values()
+                .filter(|limit| limit.resets_at > now)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn window_label(minutes: u64) -> String {
     if minutes > 0 && minutes.is_multiple_of(1440) {
         format!("{}-day window", minutes / 1440)

@@ -430,3 +430,60 @@ grep -q s3cret-token "$T/rtk.content" || fail "the token never reached curl thro
 [[ $(awk '{print $1}' "$T/rtk.files" | sort -u) == 600 ]] || fail "a temp file was not mode 600: $(cat "$T/rtk.files")"
 while read -r _ f; do [[ ! -e $f ]] || fail "temp file left behind: $f"; done <"$T/rtk.files"
 ok "the token and payload go to curl in private files that are removed after"
+
+# ── quota-guard ─────────────────────────────────────────────────────────────
+export HEADROOM_QUOTA_DIR="$T/quota" HEADROOM_QUOTA_URL="file://$T/quota.json"
+QG="$HOOKS/quota-guard.sh"
+qg() { # json-input -> $OUT (stderr), $RC
+  RC=0
+  OUT=$(printf '%s' "$1" | bash "$QG" 2>&1 >/dev/null) || RC=$?
+}
+agent() { jq -nc --arg t "$1" --arg m "${2:-}" \
+  '{hook_event_name:"PreToolUse",tool_name:"Agent",tool_input:({subagent_type:$t,prompt:"x"} + (if $m == "" then {} else {model:$m} end))}'; }
+bashpre() { jq -nc --arg c "$1" '{hook_event_name:"PreToolUse",tool_name:"Bash",tool_input:{command:$c}}'; }
+NOW=$(date +%s)
+
+jq -n --argjson u $((NOW + 7200)) '{backends:{codex:{state:"exhausted",exhausted_until:$u}}}' >"$T/quota.json"
+qg "$(agent codex-6-sol)"
+[[ $RC -eq 2 && $OUT == "Codex quota exhausted until "*"UTC; use another family or wait."* ]] ||
+  fail "a codex launch on a spent quota was not refused (rc=$RC out=$OUT)"
+ok "a codex-* subagent is refused while /quota says codex is exhausted"
+
+qg "$(agent codex-6-sol sonnet)"; [[ $RC -eq 0 ]] || fail "a model override (Claude alias) was refused"
+qg "$(agent general-purpose)"; [[ $RC -eq 0 ]] || fail "a non-codex agent was refused"
+jq -n --argjson u $((NOW - 5)) '{backends:{codex:{state:"exhausted",exhausted_until:$u}}}' >"$T/quota.json"
+qg "$(agent codex-sol)"; [[ $RC -eq 0 ]] || fail "a past reset still refused codex"
+echo '{"backends":{"codex":{"state":"ok"}}}' >"$T/quota.json"
+qg "$(agent codex-sol)"; [[ $RC -eq 0 ]] || fail "an ok codex was refused"
+rm -f "$T/quota.json"
+qg "$(agent codex-sol)"; [[ $RC -eq 0 ]] || fail "an unreachable proxy blocked the launch"
+ok "model overrides, other agents, past resets, ok state and a down proxy all pass"
+
+AGYERR='AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h2m3s.","error_code":429}'
+jq -nc --arg c "cd /x && timeout 600 agy -p hi" --arg o "$AGYERR" \
+  '{hook_event_name:"PostToolUseFailure",tool_name:"Bash",tool_input:{command:$c},error:$o}' | bash "$QG"
+U=$(jq -r .exhausted_until "$T/quota/antigravity.json")
+(( U >= NOW + 3723 && U <= $(date +%s) + 3723 )) || fail "agy reset recorded as $U, want now+3723"
+[[ $(stat -c %a "$T/quota/antigravity.json") == 600 ]] || fail "antigravity.json is not mode 600"
+ok "an agy 429 in the tool output records the reset"
+
+for c in "agy -p hi" "cd /r && agy --print-timeout 0 -p=x > out 2>&1" "FOO=1 nohup agy -p x" \
+         "bash -c 'sleep 1; cd /r && agy -p x'" "~/.local/bin/agy -p x"; do
+  qg "$(bashpre "$c")"
+  [[ $RC -eq 2 && $OUT == "Antigravity quota exhausted until "* ]] || fail "agy run not refused: $c (rc=$RC)"
+done
+for c in "grep agy notes.md" "cat agy.out" "echo agy" "HEADROOM_QUOTA_GUARD=off agy -p x"; do
+  qg "$(bashpre "$c")"; [[ $RC -eq 0 ]] || fail "a non-agy command was refused: $c"
+done
+ok "a command starting agy is refused while Antigravity is exhausted; mentions pass"
+
+jq -nc --arg c "agy -p hi" --arg o "AGY_ERROR: rate limited, Resets in 1h." \
+  '{hook_event_name:"PostToolUse",tool_name:"Bash",tool_input:{command:$c},tool_response:{stdout:$o}}' | bash "$QG"
+[[ $(jq -r .exhausted_until "$T/quota/antigravity.json") == "$U" ]] || fail "an AGY_ERROR without 429/quota was recorded"
+printf 'x\n%s\n' "${AGYERR/1h2m3s/2d}" >"$T/agy.out"
+touch -d "@$((NOW - 100))" "$T/agy.out"
+bash "$QG" --record-agy "$T/agy.out"
+[[ $(jq -r .exhausted_until "$T/quota/antigravity.json") == $((NOW - 100 + 172800)) ]] ||
+  fail "--record-agy did not count from the file's mtime"
+ok "--record-agy parses a redirected agy output from its mtime"
+unset HEADROOM_QUOTA_DIR HEADROOM_QUOTA_URL

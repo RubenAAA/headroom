@@ -16,6 +16,7 @@ pub mod count_tokens;
 pub mod gemini;
 pub mod local_model;
 pub mod model_catalog;
+pub mod quota;
 pub mod reasoning_signature;
 pub mod responses;
 pub mod retrieve;

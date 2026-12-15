@@ -407,6 +407,10 @@ pub fn build_app(state: AppState) -> Router {
             "/codex-limits",
             get(crate::handlers::stats::handle_codex_limits),
         )
+        // Each backend's quota state (Codex, Antigravity): ok, or
+        // exhausted until when. Read by contrib's quota-guard hook before a
+        // subagent launch. See handlers::quota.
+        .route("/quota", get(crate::handlers::quota::handle_quota))
         // Same split-out rationale as /codex-limits: the statusline polls
         // this on every prompt for routed Spark models, whose own
         // `context_window` never arrives from Claude Code.

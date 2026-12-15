@@ -758,6 +758,14 @@ const WANT = [
   // .agents/SHARED-WORKTREE-PROTOCOL.md, but only while another agent is
   // live in the same toplevel. Alone in the repo it passes everything.
   ["PreToolUse",       "Bash",                "shared-worktree-guard.sh", 5],
+  // Quota guard: refuses a codex-* subagent or an `agy` run while the
+  // proxy /quota endpoint (or the Antigravity state file) says that
+  // backend quota is spent, and records the agy 429 reset from its output. Exits
+  // 0 on its own errors and when the proxy is down.
+  ["PreToolUse",       "Agent|Task",          "quota-guard.sh",    5],
+  ["PreToolUse",       "Bash",                "quota-guard.sh",    5],
+  ["PostToolUse",      "Bash",                "quota-guard.sh",    5],
+  ["PostToolUseFailure", "Bash",              "quota-guard.sh",    5],
   // Peer awareness: one-time notice when other agent sessions share this
   // repo (live processes, recent transcripts, extra worktrees). Silent
   // when alone; never blocks.
