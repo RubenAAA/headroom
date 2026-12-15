@@ -472,10 +472,16 @@ for c in "agy -p hi" "cd /r && agy --print-timeout 0 -p=x > out 2>&1" "FOO=1 noh
   qg "$(bashpre "$c")"
   [[ $RC -eq 2 && $OUT == "Antigravity quota exhausted until "* ]] || fail "agy run not refused: $c (rc=$RC)"
 done
-for c in "grep agy notes.md" "cat agy.out" "echo agy" "HEADROOM_QUOTA_GUARD=off agy -p x"; do
+for c in "grep agy notes.md" "cat agy.out" "echo agy" "HEADROOM_QUOTA_GUARD=off agy -p x" \
+         "grep -E \"fail|agy|quota\" log" "echo 'a; agy -p x'"; do
   qg "$(bashpre "$c")"; [[ $RC -eq 0 ]] || fail "a non-agy command was refused: $c"
 done
+HD=$'python3 - <<\'EOF\'\ns = """\n  agy --dangerously-skip-permissions -p x\n"""\nEOF'
+qg "$(bashpre "$HD")"; [[ $RC -eq 0 ]] || fail "agy text inside a heredoc body was refused (rc=$RC)"
+HD2=$'cat <<-END >f\n\tagy -p x\n\tEND\nagy -p y'
+qg "$(bashpre "$HD2")"; [[ $RC -eq 2 ]] || fail "agy after a closed <<- heredoc was not refused (rc=$RC)"
 ok "a command starting agy is refused while Antigravity is exhausted; mentions pass"
+ok "agy inside a heredoc body is data, not a run; agy after the heredoc still counts"
 
 jq -nc --arg c "agy -p hi" --arg o "AGY_ERROR: rate limited, Resets in 1h." \
   '{hook_event_name:"PostToolUse",tool_name:"Bash",tool_input:{command:$c},tool_response:{stdout:$o}}' | bash "$QG"
