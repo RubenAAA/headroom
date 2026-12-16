@@ -2005,29 +2005,31 @@ impl<'a> Ctx<'a> {
             let is_class = self.lang.is_class(ck) || ck == "class";
             if self.lang.is_function(ck) || is_class {
                 has_func_or_class = true;
-                let raw = if is_class && child.start_position().row < child.end_position().row {
-                    self.compress_class_ast(child)
+                let compressed = if is_class {
+                    if child.start_position().row < child.end_position().row {
+                        // `compress_class_ast` slices whole lines from column 0,
+                        // which already includes the same-line `export ` prefix.
+                        let raw = self.compress_class_ast(child);
+                        let col = child.start_position().column;
+                        if col > 0 && raw.len() >= col && raw.is_char_boundary(col) {
+                            raw[col..].to_string()
+                        } else {
+                            raw
+                        }
+                    } else {
+                        self.node_text(child).to_string()
+                    }
                 } else {
                     self.compress_function_ast(child)
                 };
-                // Both `compress_class_ast` and `compress_function_ast` slice
-                // whole lines from column 0, which already includes the
-                // same-line `export ` prefix; drop those leading columns before
-                // reattaching `export_prefix` so `export` is never doubled.
-                let col = child.start_position().column;
-                let compressed = if col > 0 && raw.len() >= col && raw.is_char_boundary(col) {
-                    &raw[col..]
-                } else {
-                    raw.as_str()
-                };
                 let export_prefix = &self.code[node.start_byte()..child.start_byte()];
                 let export_suffix = &self.code[child.end_byte()..node.end_byte()];
-                let full = format!("{leading}{export_prefix}{compressed}{export_suffix}");
-                if is_class {
-                    structure.class_definitions.push(full);
+                let full = if is_class {
+                    format!("{leading}{export_prefix}{compressed}{export_suffix}")
                 } else {
-                    structure.function_signatures.push(full);
-                }
+                    format!("{export_prefix}{compressed}{export_suffix}")
+                };
+                structure.function_signatures.push(full);
                 break;
             }
         }

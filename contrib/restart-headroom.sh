@@ -42,7 +42,10 @@ done
 
 LIVE_BIN="$HOME/.local/bin/headroom-proxy"
 BACKUP="$HOME/.local/bin/headroom-proxy.prev"
-WORKDIR="$HOME/meta"
+# The proxy needs no particular cwd: it only resolves relative socket paths
+# against it and keeps it out of tool lookup. Any existing directory works; a
+# fixed ~/meta made the script refuse to start on machines without one.
+WORKDIR="${HEADROOM_WORKDIR:-$HOME}"
 LOG="$HOME/headroom-proxy.log"
 PORT=8787
 FLAGS_FILE="$HOME/.headroom-flags.sh"
