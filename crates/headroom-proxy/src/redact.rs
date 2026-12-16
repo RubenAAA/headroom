@@ -1364,32 +1364,38 @@ fn match_pem_block(rest: &[u8]) -> Option<(usize, usize, &'static str)> {
 /// Known secret prefixes (`sk-`, `ghp_`, `AKIA`, …).
 /// Extracted from `BodyRedactor::match_secret` without behavior change.
 fn match_known_secret_prefix(rest: &[u8]) -> Option<(usize, usize, &'static str)> {
-    for prefix in [
-        b"sk-".as_slice(),
-        b"ghp_".as_slice(),
-        b"gho_".as_slice(),
-        b"ghu_".as_slice(),
-        b"ghs_".as_slice(),
-        b"github_pat_".as_slice(),
-        b"glpat-".as_slice(),
-        b"xoxb-".as_slice(),
-        b"xoxp-".as_slice(),
-        b"xoxa-".as_slice(),
-        b"xoxs-".as_slice(),
-        b"xoxo-".as_slice(),
-        b"xoxr-".as_slice(),
-        b"hf_".as_slice(),
-        b"dop_v1_".as_slice(),
-        b"AKIA".as_slice(),
-        b"ASIA".as_slice(),
-        b"AIza".as_slice(),
+    for (prefix, min_value_len) in [
+        (b"sk-".as_slice(), 8),
+        (b"ghp_".as_slice(), 8),
+        (b"gho_".as_slice(), 8),
+        (b"ghu_".as_slice(), 8),
+        (b"ghs_".as_slice(), 8),
+        (b"github_pat_".as_slice(), 8),
+        (b"glpat-".as_slice(), 20),
+        (b"gldt-".as_slice(), 20),
+        (b"glptt-".as_slice(), 20),
+        (b"glrt-".as_slice(), 20),
+        (b"glcbt-".as_slice(), 20),
+        (b"gloas-".as_slice(), 20),
+        (b"glsoat-".as_slice(), 20),
+        (b"xoxb-".as_slice(), 8),
+        (b"xoxp-".as_slice(), 8),
+        (b"xoxa-".as_slice(), 8),
+        (b"xoxs-".as_slice(), 8),
+        (b"xoxo-".as_slice(), 8),
+        (b"xoxr-".as_slice(), 8),
+        (b"hf_".as_slice(), 8),
+        (b"dop_v1_".as_slice(), 8),
+        (b"AKIA".as_slice(), 8),
+        (b"ASIA".as_slice(), 8),
+        (b"AIza".as_slice(), 8),
     ] {
         if rest.starts_with(prefix) {
             let mut len = prefix.len();
             while len < rest.len() && is_token_char(rest[len]) {
                 len += 1;
             }
-            if len - prefix.len() >= 8 {
+            if len - prefix.len() >= min_value_len {
                 return Some((0, len, SECRET_KIND));
             }
         }
@@ -1412,6 +1418,7 @@ fn match_named_credential(rest: &[u8]) -> Option<(usize, usize, &'static str)> {
         b"passwd".as_slice(),
         b"passphrase".as_slice(),
         b"pgpassword".as_slice(),
+        b"private-token".as_slice(),
         b"secret".as_slice(),
         b"token".as_slice(),
     ] {
@@ -2606,6 +2613,62 @@ mod tests {
         assert!(!text.contains("ASIAIOSFODNN7EXAMPLE"), "got: {text}");
         assert!(!text.contains("glpat-AbCdEfGhIjKlMnOpQrSt"), "got: {text}");
         assert!(!text.contains("hf_zyxwvutsrqponmlkjih"), "got: {text}");
+    }
+
+    const GITLAB_TEST_TOKEN: &str = concat!("glpat-", "0000000000", "0000000000");
+
+    #[test]
+    fn gitlab_token_prefixes_go() {
+        for prefix in [
+            "glpat-", "gldt-", "glptt-", "glrt-", "glcbt-", "gloas-", "glsoat-",
+        ] {
+            let input = format!("{prefix}{}", "0".repeat(20));
+            let (text, store) = redact_one(&input);
+            assert_secret_token(&text, &text);
+            unredact_check(&store, "sess", &text, &input);
+        }
+    }
+
+    #[test]
+    fn gitlab_token_goes_in_curl_process_line() {
+        let input = format!(
+            "curl -s -H PRIVATE-TOKEN: {GITLAB_TEST_TOKEN} https://gitlab.example.com/api/v4"
+        );
+        let (text, store) = redact_one(&input);
+        assert!(!text.contains(GITLAB_TEST_TOKEN), "got: {text}");
+        assert!(text.contains("PRIVATE-TOKEN: __HR_SECRET_"), "got: {text}");
+        unredact_check(&store, "sess", &text, &input);
+    }
+
+    #[test]
+    fn gitlab_token_goes_in_json_string() {
+        let input = format!(r#"{{"token":"{GITLAB_TEST_TOKEN}"}}"#);
+        let (text, store) = redact_one(&input);
+        assert!(!text.contains(GITLAB_TEST_TOKEN), "got: {text}");
+        assert!(text.contains("__HR_SECRET_"), "got: {text}");
+        unredact_check(&store, "sess", &text, &input);
+    }
+
+    #[test]
+    fn private_token_header_redacts_unprefixed_value() {
+        let value = "examplevalue00000000";
+        for input in [
+            format!("PRIVATE-TOKEN: {value}"),
+            format!("PRIVATE-TOKEN:{value}"),
+        ] {
+            let (text, store) = redact_one(&input);
+            assert!(!text.contains(value), "got: {text}");
+            assert!(text.contains("__HR_SECRET_"), "got: {text}");
+            unredact_check(&store, "sess", &text, &input);
+        }
+    }
+
+    #[test]
+    fn incomplete_gitlab_prefixes_stay_clear() {
+        for input in ["glpat", "glpat-0000000000000000000"] {
+            let (text, _) = redact_one(input);
+            assert_eq!(text, input);
+        }
     }
 
     #[test]

@@ -315,6 +315,63 @@ pub(super) fn is_opaque_payload(key: &str) -> bool {
 /// never sees.
 pub(super) const SIDE_ERRAND_OPENINGS: &[&str] = &["[SUGGESTION MODE:"];
 
+/// Openings that mark a forked transcript-evaluation turn (e.g. Claude Code's
+/// stopping-condition prompt hook). Unlike `[SUGGESTION MODE:]`, these often
+/// run on their own system/tools lane and build a parallel cache over the full
+/// transcript, so we STILL park `messages[0..N-1]` (the real transcript) while
+/// trimming the ephemeral final evaluation prompt `messages[N-1]` and refusing
+/// to put a cache breakpoint on it.
+pub(super) const EPHEMERAL_EVAL_TAIL_OPENINGS: &[&str] = &[
+    "Based on the conversation transcript above, has the following stopping condition been satisfied?",
+];
+
+fn message_opening_text(msg: &Value) -> &str {
+    match msg.get("content") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(Value::Array(blocks)) => blocks
+            .first()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .and_then(|b| b.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        _ => "",
+    }
+}
+
+/// Whether `text` opens an ephemeral transcript-evaluation prompt whose final
+/// message will be replaced on the next turn.
+pub fn is_ephemeral_eval_tail_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    EPHEMERAL_EVAL_TAIL_OPENINGS
+        .iter()
+        .any(|marker| trimmed.starts_with(marker))
+}
+
+/// Whether `text` opens a side-errand or ephemeral eval prompt that must never
+/// hold a cache breakpoint when it sits at the live tail.
+pub(super) fn is_non_cacheable_tail_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    SIDE_ERRAND_OPENINGS
+        .iter()
+        .any(|marker| trimmed.starts_with(marker))
+        || is_ephemeral_eval_tail_text(trimmed)
+}
+
+/// Whether the final message is a forked transcript-evaluation prompt over an
+/// existing conversation (`messages.len() >= 2`).
+pub fn is_ephemeral_eval_tail(messages: &[Value]) -> bool {
+    if messages.len() < 2 {
+        return false;
+    }
+    let Some(last) = messages.last() else {
+        return false;
+    };
+    if last.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    is_ephemeral_eval_tail_text(message_opening_text(last))
+}
+
 /// Whether this turn is a side errand rather than a step in the conversation.
 ///
 /// Such a request shares the session key with the real conversation — same
@@ -333,16 +390,7 @@ pub fn is_side_errand(messages: &[Value]) -> bool {
     if last.get("role").and_then(Value::as_str) != Some("user") {
         return false;
     }
-    let opening = match last.get("content") {
-        Some(Value::String(s)) => s.as_str(),
-        Some(Value::Array(blocks)) => blocks
-            .first()
-            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-            .and_then(|b| b.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-        _ => "",
-    };
+    let opening = message_opening_text(last);
     SIDE_ERRAND_OPENINGS
         .iter()
         .any(|marker| opening.trim_start().starts_with(marker))

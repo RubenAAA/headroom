@@ -92,6 +92,118 @@ fn timestamp_row_re() -> &'static Regex {
     })
 }
 
+/// A clock behind a prefix has the grep-row shape as well (`git blame`, Java's
+/// `java.util.logging`, `worker[14:10:10]`, `ts=14:10:10`). Matches an opener
+/// immediately preceding the clock hour (upstream `3758742dd`).
+fn clock_heading_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?:\d{4}-\d{2}-\d{2}[ T]|, \d{4} |\| |[\[="])$"#)
+            .expect("CLOCK_HEADING_RE is a valid regex")
+    })
+}
+
+fn clock_row_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\d{1,2}:[0-5]\d:[0-5]\d").expect("CLOCK_ROW_RE is a valid regex")
+    })
+}
+
+fn clock_row_anchored_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\d{1,2}:[0-5]\d:[0-5]\d").expect("CLOCK_ROW_ANCHORED_RE is a valid regex")
+    })
+}
+
+/// True when `s` starts with `H:MM:SS` or `HH:MM:SS` not followed by another digit.
+fn starts_with_clock(s: &str) -> bool {
+    let Some(m) = clock_row_anchored_re().find(s) else {
+        return false;
+    };
+    !s.as_bytes().get(m.end()).is_some_and(u8::is_ascii_digit)
+}
+
+/// True when `s` contains any `H:MM:SS` / `HH:MM:SS` clock not followed by a digit.
+fn contains_clock(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    clock_row_re()
+        .find_iter(s)
+        .any(|m| !bytes.get(m.end()).is_some_and(u8::is_ascii_digit))
+}
+
+/// True when `text` ends in an opener that precedes a clock.
+fn opens_a_clock(text: &str) -> bool {
+    text.as_bytes()
+        .last()
+        .is_some_and(|b| matches!(b, b' ' | b'T' | b'=' | b'[' | b'"'))
+        && clock_heading_re().is_match(text)
+}
+
+/// `:10:30:10 x`: a grep row that kept its `:` under a clock heading.
+fn keeps_its_colon(row: &str) -> bool {
+    row.strip_prefix(':').is_some_and(starts_with_clock)
+}
+
+/// `(heading, row)` for each line [`search_heading_with`] can fold, else `None`.
+fn heading_splits<'a>(lines: &[&'a str], clocks: bool) -> Vec<Option<(&'a str, &'a str)>> {
+    let mut splits: Vec<Option<(&'a str, &'a str)>> = Vec::with_capacity(lines.len());
+    for &line in lines {
+        let caps = if timestamp_row_re().is_match(line) {
+            None
+        } else {
+            grep_row_re().captures(line)
+        };
+        let Some(caps) = caps else {
+            splits.push(None);
+            continue;
+        };
+        let path = caps.name("path").unwrap().as_str();
+        let mut cut = caps.name("line").unwrap().start();
+        if clocks && starts_with_clock(&line[cut..]) && opens_a_clock(path) {
+            // Under `ts=`, the row `10:30:10 x` of `ts=:10:30:10 x` would read
+            // as the clock `ts=10:30:10 x`, so it keeps its `:` (no grep or
+            // ripgrep row starts with one).
+            cut -= 1;
+        }
+        splits.push(Some((path, &line[cut..])));
+    }
+    if !clocks {
+        return splits;
+    }
+    // Lines whose first colon is inside a clock that follows an opener: the
+    // path ends in its hour. A clock with no opener (`report14:30:10`) is cut
+    // as on main.
+    let mut hours: HashMap<usize, (&'a str, usize)> = HashMap::new();
+    for (i, split) in splits.iter().enumerate() {
+        if let Some((path, _)) = split
+            && path.as_bytes().last().is_some_and(u8::is_ascii_digit)
+        {
+            let hour = path.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            if starts_with_clock(&lines[i][hour..]) && opens_a_clock(&lines[i][..hour]) {
+                hours.insert(i, (*path, hour));
+            }
+        }
+    }
+    // A path that also has a row that is no clock is a file (`notes=14`) and
+    // folds by path; any other such clock is cut before its hour.
+    let files: std::collections::HashSet<&str> = splits
+        .iter()
+        .enumerate()
+        .filter_map(|(i, split)| {
+            let (path, _) = (*split)?;
+            (!hours.contains_key(&i)).then_some(path)
+        })
+        .collect();
+    for (i, (path, hour)) in hours {
+        if !files.contains(path) {
+            splits[i] = Some((&lines[i][..hour], &lines[i][hour..]));
+        }
+    }
+    splits
+}
+
 fn heading_row_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -122,15 +234,33 @@ fn path_row_re() -> &'static Regex {
     })
 }
 
-/// Match a path row: [`path_row_re`] plus the word-char check on each
-/// directory segment, which upstream does with a `(?=[^/]*\w)` lookahead that
-/// the `regex` crate lacks. The root (`/`, `./`, `../`) is exempt, as there.
-/// Only the greedy root choice needs checking: a shorter root moves only '.'
-/// and '/' into the first segment, which cannot add a word char.
-fn path_row(line: &str) -> Option<regex::Captures<'_>> {
-    let caps = path_row_re().captures(line)?;
+/// Same as [`path_row_re`] with `\` also a separator, for Windows path listings
+/// (`rg --files`, PowerShell `Resolve-Path -Relative`). Only used when the
+/// caller knows the content is a file listing (upstream `bb3cacd23`).
+fn path_row_backslash_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(?P<dir>(?:\.{0,2}/|\.{1,2}\\)?(?P<segs>(?:[^/\\\s:<>;]+[/\\])+))(?P<base>[^/\\\s:<>;]+)$",
+        )
+        .expect("PATH_ROW_BACKSLASH_RE is a valid regex")
+    })
+}
+
+/// Match a path row: [`path_row_re`] (or [`path_row_backslash_re`] when
+/// `backslash` is true) plus the word-char check on each directory segment,
+/// which upstream does with a `(?=[^/]*\w)` lookahead that the `regex` crate
+/// lacks. The root (`/`, `./`, `../`, `.\`, `..\`) is exempt, as there.
+fn path_row(line: &str, backslash: bool) -> Option<regex::Captures<'_>> {
+    let re = if backslash {
+        path_row_backslash_re()
+    } else {
+        path_row_re()
+    };
+    let caps = re.captures(line)?;
     let segs = caps.name("segs")?.as_str();
-    segs.split_terminator('/')
+    let sep_split: &[char] = if backslash { &['/', '\\'] } else { &['/'] };
+    segs.split_terminator(sep_split)
         .all(|seg| seg.chars().any(|c| c.is_alphanumeric() || c == '_'))
         .then_some(caps)
 }
@@ -380,10 +510,17 @@ pub fn search_dir_unheading_with(text: &str, backslash: bool) -> String {
 /// here — [`compact_lossless`] verifies the exact round-trip via
 /// [`path_unheading`] and discards the fold on any mismatch.
 pub fn path_heading(text: &str) -> String {
+    path_heading_with(text, false)
+}
+
+/// [`path_heading`], where `backslash` also lets `\` end a directory, as in
+/// paths Windows tools print (`rg --files`, PowerShell). Reverse with
+/// [`path_unheading_with`] and the same flag.
+pub fn path_heading_with(text: &str, backslash: bool) -> String {
     let (lines, had_trailing) = split_keep_trailing(text);
     let mut matches = Vec::with_capacity(lines.len());
     for line in &lines {
-        let m = path_row(line);
+        let m = path_row(line, backslash);
         if !line.is_empty() && m.is_none() {
             // Not a pure listing; stop at the first such line.
             return text.to_string();
@@ -422,11 +559,27 @@ pub fn path_heading(text: &str) -> String {
 /// (a non-empty line with no `/`); it is consumed and re-prefixed onto each
 /// following basename row until a blank line or another header.
 pub fn path_unheading(text: &str) -> String {
+    path_unheading_with(text, false)
+}
+
+/// [`path_unheading`] for a fold made by [`path_heading_with`]; `backslash`
+/// must match the flag the fold used.
+pub fn path_unheading_with(text: &str, backslash: bool) -> String {
+    path_unheading_within(text, None, backslash).unwrap_or_else(|| text.to_string())
+}
+
+/// [`path_unheading_with`], or `None` if expansion would exceed `max_bytes`.
+fn path_unheading_within(text: &str, max_bytes: Option<usize>, backslash: bool) -> Option<String> {
+    let seps: &[char] = if backslash { &['/', '\\'] } else { &['/'] };
     let (lines, had_trailing) = split_keep_trailing(text);
     if lines.is_empty() {
-        return text.to_string();
+        return Some(text.to_string());
     }
-    let is_base = |l: &str| !l.is_empty() && !l.contains('/');
+    let is_base: Vec<bool> = lines
+        .iter()
+        .map(|l| !(l.is_empty() || l.contains('/') || (backslash && l.contains('\\'))))
+        .collect();
+    let mut budget = OutputBudget::new(max_bytes, had_trailing);
     let mut out: Vec<String> = Vec::new();
     let mut current: Option<&str> = None;
     let n = lines.len();
@@ -434,23 +587,33 @@ pub fn path_unheading(text: &str) -> String {
     while i < n {
         let line = lines[i];
         if let Some(dir) = current
-            && is_base(line)
+            && is_base[i]
         {
+            let cost = dir
+                .len()
+                .checked_add(line.len())
+                .and_then(|v| v.checked_add(1));
+            if !budget.take(cost) {
+                return None;
+            }
             out.push(format!("{dir}{line}"));
             i += 1;
             continue;
         }
-        if line.ends_with('/') && i + 1 < n && is_base(lines[i + 1]) {
+        if line.ends_with(seps) && i + 1 < n && is_base[i + 1] {
             current = Some(line);
             i += 1;
             continue;
         }
         current = None;
+        if !budget.take(line.len().checked_add(1)) {
+            return None;
+        }
         out.push(line.to_string());
         i += 1;
     }
     let out_refs: Vec<&str> = out.iter().map(|s| s.as_str()).collect();
-    join(&out_refs, had_trailing)
+    Some(join(&out_refs, had_trailing))
 }
 
 /// Track recent original positions of `line`, bounded per distinct line so a
@@ -604,31 +767,49 @@ pub fn is_run_collapsed(text: &str) -> bool {
 /// (a *header* line), then `line:content` rows beneath it. Lines that don't
 /// match the `path:line:content` shape are passed through untouched.
 pub fn search_heading(text: &str) -> String {
+    search_heading_with(text, false)
+}
+
+/// [`search_heading`], where `clocks` keeps a clock behind an opener whole on
+/// its row (upstream `3758742dd`). Pass the same flag to
+/// [`search_unheading_with`].
+pub fn search_heading_with(text: &str, clocks: bool) -> String {
     let (lines, had_trailing) = split_keep_trailing(text);
     if lines.is_empty() {
         return text.to_string();
     }
+    let splits = heading_splits(&lines, clocks);
     let mut out: Vec<String> = Vec::new();
-    let mut current_path: Option<&str> = None;
-    for line in &lines {
-        let caps = if timestamp_row_re().is_match(line) {
-            None
-        } else {
-            grep_row_re().captures(line)
-        };
-        if let Some(caps) = caps {
-            let path = caps.name("path").unwrap().as_str();
-            let line_num = caps.name("line").unwrap().as_str();
-            let content = caps.name("content").unwrap().as_str();
-            if current_path != Some(path) {
-                out.push(path.to_string());
-                current_path = Some(path);
-            }
-            out.push(format!("{}:{}", line_num, content));
-        } else {
+    let mut current: Option<&str> = None;
+    let n = lines.len();
+    for (i, &line) in lines.iter().enumerate() {
+        let Some((heading, row)) = splits[i] else {
             out.push(line.to_string());
-            current_path = None;
+            current = None;
+            continue;
+        };
+        let after = if i + 1 < n { splits[i + 1] } else { None };
+        if clocks && i + 1 < n && keeps_its_colon(lines[i + 1]) && opens_a_clock(heading) {
+            // A plain line like `:10:30:10 x` right after a clock heading's
+            // group would read as one of its rows, so the row before it stays
+            // whole.
+            out.push(line.to_string());
+            current = None;
+            continue;
         }
+        if current != Some(heading) {
+            // A clock, or a heading that keeps its `:`, drops nothing from the
+            // row, so on its own it would only add a line.
+            let whole = heading.len() + row.len() == line.len();
+            if whole && after.map(|(h, _)| h) != Some(heading) {
+                out.push(line.to_string());
+                current = None;
+                continue;
+            }
+            out.push(heading.to_string());
+            current = Some(heading);
+        }
+        out.push(row.to_string());
     }
     let out_refs: Vec<&str> = out.iter().map(|s| s.as_str()).collect();
     join(&out_refs, had_trailing)
@@ -636,24 +817,32 @@ pub fn search_heading(text: &str) -> String {
 
 /// Exact inverse of [`search_heading`].
 pub fn search_unheading(text: &str) -> String {
+    search_unheading_with(text, false)
+}
+
+/// Exact inverse of [`search_heading_with`]. With `clocks=true` a clock heading
+/// joins its clock rows, and the rows that kept their `:`, without adding one.
+pub fn search_unheading_with(text: &str, clocks: bool) -> String {
     let (lines, had_trailing) = split_keep_trailing(text);
     if lines.is_empty() {
         return text.to_string();
     }
     let mut out: Vec<String> = Vec::new();
     let mut current_path: Option<&str> = None;
+    let mut clock = false;
     let n = lines.len();
     let mut i = 0;
     while i < n {
         let line = lines[i];
         let is_data = heading_row_re().is_match(line);
         if let Some(path) = current_path
-            && is_data
+            && (is_data || (clock && keeps_its_colon(line)))
         {
-            if let Some(caps) = heading_row_re().captures(line) {
-                let line_num = caps.name("line").unwrap().as_str();
-                let content = caps.name("content").unwrap().as_str();
-                out.push(format!("{}:{}:{}", path, line_num, content));
+            let joined = clock && (line.starts_with(':') || starts_with_clock(line));
+            if joined {
+                out.push(format!("{path}{line}"));
+            } else {
+                out.push(format!("{path}:{line}"));
             }
             i += 1;
             continue;
@@ -661,10 +850,13 @@ pub fn search_unheading(text: &str) -> String {
         // Not a data row under an active header. Decide if THIS line is a new
         // header: it must not be a data row itself and must be followed by a
         // data row.
-        if !is_data && i + 1 < n && heading_row_re().is_match(lines[i + 1]) {
-            current_path = Some(line);
-            i += 1;
-            continue;
+        if !is_data && i + 1 < n {
+            clock = clocks && opens_a_clock(line);
+            if heading_row_re().is_match(lines[i + 1]) || (clock && keeps_its_colon(lines[i + 1])) {
+                current_path = Some(line);
+                i += 1;
+                continue;
+            }
         }
         // Plain passthrough line
         current_path = None;
@@ -721,6 +913,13 @@ fn enabled_for_value(raw: Option<&str>) -> bool {
 /// Set `HEADROOM_LOSSLESS_COMPACTION=0` to disable every fold here while
 /// leaving the rest of the pipeline active.
 pub fn compact_lossless(content: &str, kind: &str) -> String {
+    compact_lossless_with(content, kind, false)
+}
+
+/// [`compact_lossless`] with an optional `listing` hint: when `true`, the
+/// `"paths"` fold also tries `\` as a directory separator for Windows path
+/// listings (upstream `bb3cacd23`).
+pub fn compact_lossless_with(content: &str, kind: &str, listing: bool) -> String {
     if content.is_empty() {
         return content.to_string();
     }
@@ -747,16 +946,27 @@ pub fn compact_lossless(content: &str, kind: &str) -> String {
         }
         "search" => {
             // Two independent folds; keep the smaller that round-trips exactly.
-            // `search_heading` factors a repeated FILE (many matches in one
-            // file); `search_dir_heading` factors a repeated DIRECTORY (one
-            // match each across many files in a dir — the `grep -rn` case the
-            // file fold misses entirely).
-            let mut best = content.to_string();
+            // `search_heading_with(..., true)` keeps clocks behind an opener
+            // whole; fall back to plain `search_heading` when a clock is
+            // present and the clock-aware fold did not round-trip or shrink.
+            let whole = search_heading_with(content, true);
+            let mut best = if search_unheading_with(&whole, true) == content
+                && whole.len() < content.len()
+            {
+                whole
+            } else {
+                let mut fallback = content.to_string();
+                if contains_clock(content) {
+                    let candidate = search_heading(content);
+                    if candidate.len() < fallback.len() && search_unheading(&candidate) == content {
+                        fallback = candidate;
+                    }
+                }
+                fallback
+            };
             #[allow(clippy::type_complexity)]
-            let mut attempts: Vec<(String, fn(&str) -> String)> = vec![
-                (search_heading(content), search_unheading),
-                (search_dir_heading(content), search_dir_unheading),
-            ];
+            let mut attempts: Vec<(String, fn(&str) -> String)> =
+                vec![(search_dir_heading(content), search_dir_unheading)];
             if content.contains('\\') {
                 // Windows tools (ripgrep, Claude Code's Grep) separate path
                 // parts with `\`. An extra candidate, not a replacement: on
@@ -774,15 +984,24 @@ pub fn compact_lossless(content: &str, kind: &str) -> String {
         }
         "paths" => {
             // Pure path listings (find / ls -1 / rg -l): fold repeated parents.
-            let candidate = path_heading(content);
-            if path_unheading(&candidate) != content {
-                return content.to_string();
-            }
-            if candidate.len() < content.len() {
-                candidate
+            let mut best = content.to_string();
+            let modes: &[bool] = if listing && content.contains('\\') {
+                &[false, true]
             } else {
-                content.to_string()
+                &[false]
+            };
+            for &backslash in modes {
+                let candidate = path_heading_with(content, backslash);
+                if candidate.len() >= best.len() {
+                    continue;
+                }
+                if path_unheading_within(&candidate, Some(content.len()), backslash).as_deref()
+                    == Some(content)
+                {
+                    best = candidate;
+                }
             }
+            best
         }
         "config" => {
             // Structured config (YAML/TOML/INI): single-line runs first, then
@@ -1491,5 +1710,56 @@ mod tests {
     fn dot_only_directory_segment_is_not_a_path_row() {
         // `./../x` has a `..` segment after the root: no word char, so no row.
         assert_eq!(path_heading("./../a/x\n./../a/y\n"), "./../a/x\n./../a/y\n");
+    }
+
+    // ─── Clock-aware search fold (port of upstream 3758742dd) ────────────
+
+    #[test]
+    fn search_fold_keeps_git_blame_clocks_whole() {
+        let blame = "\
+c75ebdee6 (Tejas Chopra    2026-07-02 19:04:14 -0700  1) first line\n\
+c75ebdee6 (Tejas Chopra    2026-07-02 19:04:15 -0700  2) second line\n\
+c75ebdee6 (Tejas Chopra    2026-07-02 19:04:16 -0700  3) third line\n";
+        let folded = compact_lossless(blame, "search");
+        assert!(folded.len() < blame.len());
+        assert!(
+            folded.contains("19:04:14 -0700  1)"),
+            "clock hour must stay attached to row: {folded}"
+        );
+        assert!(folded.contains("c75ebdee6 (Tejas Chopra    2026-07-02 \n"));
+        assert_eq!(search_unheading_with(&folded, true), blame);
+    }
+
+    #[test]
+    fn search_fold_preserves_grep_rows_under_clock_prefix_filename() {
+        // File named `ts=` with clock-shaped grep matches keeps `:` on the row.
+        let grep = "ts=:10:30:10 match one\nts=:10:30:11 match two\n";
+        let folded = search_heading_with(grep, true);
+        assert_eq!(folded, "ts=\n:10:30:10 match one\n:10:30:11 match two\n");
+        assert_eq!(search_unheading_with(&folded, true), grep);
+    }
+
+    #[test]
+    fn search_fold_numbered_file_without_opener_still_folds_by_path() {
+        let grep = "report14:30:10 alpha\nreport14:30:11 beta\n";
+        let folded = compact_lossless(grep, "search");
+        assert_eq!(folded, "report14\n30:10 alpha\n30:11 beta\n");
+        assert_eq!(search_unheading_with(&folded, true), grep);
+    }
+
+    // ─── Windows backslash path listing fold (port of upstream bb3cacd23) ─
+
+    #[test]
+    fn path_heading_folds_windows_backslashes_only_when_listing() {
+        let listing =
+            "headroom\\proxy\\server.py\nheadroom\\proxy\\config.py\nheadroom\\proxy\\auth.py\n";
+        assert_eq!(
+            compact_lossless(listing, "paths"),
+            listing,
+            "without listing hint, backslashes stay untouched"
+        );
+        let folded = compact_lossless_with(listing, "paths", true);
+        assert_eq!(folded, "headroom\\proxy\\\nserver.py\nconfig.py\nauth.py\n");
+        assert_eq!(path_unheading_with(&folded, true), listing);
     }
 }

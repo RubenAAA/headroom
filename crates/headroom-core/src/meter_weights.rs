@@ -3,9 +3,12 @@
 //! they hit is this meter, and it weights token classes differently from the
 //! API price list (output about 2.5x heavier, cache reads about half).
 //!
-//! Fitted against Anthropic's own utilization samples, 2026-09-29 to
-//! 2026-10-12: `docs/notes/learnings/subscription-meter-weights.md`,
-//! scripts in `scripts/meter-fit/`. Refit after a plan change.
+//! Fitted against Anthropic's own utilization samples:
+//! `docs/notes/learnings/subscription-meter-weights.md`, scripts in
+//! `scripts/meter-fit/`. Opus refitted 2026-11-22 to 2026-12-09 (first window
+//! with real 5m write mass, 17.8M `opus.w5` tokens); Sonnet keeps the
+//! 2026-09-29 to 2026-10-12 fit with the measured Opus 5m/1h ratio. Refit
+//! after a plan change.
 
 /// 5h-meter percent per token, by token class.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,18 +26,20 @@ pub const WEEK_PER_5H_WINDOW: f64 = 1.0 / 7.84;
 
 const PER_MTOK: f64 = 1e-6;
 
-/// Every write in the fit was 1h, so the 5m weight cannot be measured; it
-/// takes the API ratio of the two (1.25x vs 2.0x input).
-const WRITE_5M_OF_1H: f64 = 1.25 / 2.0;
+/// Measured Opus 5m-to-1h write ratio (2.70 / 3.40 = 0.794, 2026-11-22 to
+/// 2026-12-09). Replaces the earlier API placeholder (1.25 / 2.0 = 0.625)
+/// for Sonnet, which had too little 5m write mass (0.7M) to fit freely.
+const WRITE_5M_OF_1H: f64 = 2.70 / 3.40;
 
-/// Opus, the bulk of the fitted traffic. Callers that need one set of
+/// Opus, the bulk of the fitted traffic (2026-11-22 to 2026-12-09, 945
+/// segments over 37 windows, 946% meter rise). Callers that need one set of
 /// weights for every model use this one.
 pub const OPUS: MeterRates = MeterRates {
-    input: 1.7 * PER_MTOK,
-    cache_read: 0.070 * PER_MTOK,
-    cache_write_5m: 2.69 * WRITE_5M_OF_1H * PER_MTOK,
-    cache_write_1h: 2.69 * PER_MTOK,
-    output: 18.7 * PER_MTOK,
+    input: 2.04 * PER_MTOK,
+    cache_read: 0.081 * PER_MTOK,
+    cache_write_5m: 2.70 * PER_MTOK,
+    cache_write_1h: 3.40 * PER_MTOK,
+    output: 15.4 * PER_MTOK,
 };
 
 const SONNET: MeterRates = MeterRates {
@@ -113,8 +118,10 @@ mod tests {
     #[test]
     fn prices_each_class_at_its_own_rate() {
         let pct = meter_pct("claude-opus-5-5", 0, 1_000_000, 0, 0, 0).unwrap();
-        assert!((pct - 18.7).abs() < 1e-9);
-        let w = meter_pct("claude-opus-5-5", 0, 0, 0, 1_000_000, 1_000_000).unwrap();
-        assert!((w - 2.69).abs() < 1e-9);
+        assert!((pct - 15.4).abs() < 1e-9);
+        let w1h = meter_pct("claude-opus-5-5", 0, 0, 0, 1_000_000, 1_000_000).unwrap();
+        assert!((w1h - 3.40).abs() < 1e-9);
+        let w5m = meter_pct("claude-opus-5-5", 0, 0, 0, 1_000_000, 0).unwrap();
+        assert!((w5m - 2.70).abs() < 1e-9);
     }
 }

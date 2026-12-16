@@ -36,6 +36,8 @@ pub enum CompressionStrategy {
     Tabular,
     Config,
     Mixed,
+    /// A byte/data-lossless fold was the only thing that ran (upstream `70217f953`).
+    Lossless,
     Passthrough,
 }
 
@@ -53,6 +55,7 @@ impl CompressionStrategy {
             Self::Tabular => "tabular",
             Self::Config => "config",
             Self::Mixed => "mixed",
+            Self::Lossless => "lossless",
             Self::Passthrough => "passthrough",
         }
     }
@@ -71,10 +74,41 @@ impl CompressionStrategy {
             "tabular" => Some(Self::Tabular),
             "config" => Some(Self::Config),
             "mixed" => Some(Self::Mixed),
+            "lossless" => Some(Self::Lossless),
             "passthrough" => Some(Self::Passthrough),
             _ => None,
         }
     }
+}
+
+/// Name the strategy that actually ran, given the executed `chain` (upstream
+/// `70217f953`).
+///
+/// `requested` is what content detection picked. Dispatch can return before
+/// that compressor is ever reached (lossless fold, lossless-mode passthrough),
+/// and metrics/logs must not credit a compressor that did not run.
+/// `Search`/`Log`/`Diff`/`Config` keep their name for their own fold.
+pub fn executed_strategy(requested: CompressionStrategy, chain: &[String]) -> CompressionStrategy {
+    if chain.len() == 1 && chain[0] == CompressionStrategy::Passthrough.as_str() {
+        return CompressionStrategy::Passthrough;
+    }
+    if !chain.is_empty() && chain.iter().all(|step| step.starts_with("lossless_")) {
+        let is_fold_native = matches!(
+            requested,
+            CompressionStrategy::Search
+                | CompressionStrategy::Log
+                | CompressionStrategy::Diff
+                | CompressionStrategy::Config
+        );
+        if is_fold_native
+            && chain.len() == 1
+            && chain[0] == format!("lossless_{}", requested.as_str())
+        {
+            return requested;
+        }
+        return CompressionStrategy::Lossless;
+    }
+    requested
 }
 
 // ─── Savings Profiles ────────────────────────────────────────────────────

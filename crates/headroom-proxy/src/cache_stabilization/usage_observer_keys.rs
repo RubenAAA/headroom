@@ -93,11 +93,39 @@ impl CacheWeights {
     }
 }
 
+/// Scale an observed token count back to what a stock client would have sent.
+///
+/// Strips base64 image payloads before taking the byte ratio: Anthropic bills
+/// images by pixel dimensions (~115 B/tok), not base64 bytes (~4 B/tok), so
+/// re-encoding an image changes wire bytes wildly relative to token count.
+pub(super) fn scale_by_wire_bytes(
+    tokens: u64,
+    client_bytes: Option<u64>,
+    forwarded_bytes: Option<u64>,
+    image_b64_bytes: Option<(u64, u64)>,
+) -> u64 {
+    let (Some(sent), Some(fwd)) = (client_bytes, forwarded_bytes) else {
+        return tokens;
+    };
+    let (img_sent, img_fwd) = image_b64_bytes.unwrap_or((0, 0));
+    let text_sent = sent.saturating_sub(img_sent);
+    let text_fwd = fwd.saturating_sub(img_fwd);
+    let (num, den) = if text_sent > 0 && text_fwd > 0 {
+        (text_sent, text_fwd)
+    } else {
+        (sent, fwd)
+    };
+    if den == 0 {
+        return tokens;
+    }
+    ((tokens as f64) * (num as f64) / (den as f64)).round() as u64
+}
+
 /// The Claude subscription meter (Opus fit, [`headroom_core::meter_weights`]):
-/// reads about 0.04x, 1-hour writes about 1.58x. The 5-minute weight is
-/// unfitted and keeps the API's 5m:1h ratio. One set for every model keeps
-/// the stock comparison free of a per-model lookup; Sonnet's reads weigh a
-/// little less.
+/// reads about 0.040x, 5-minute writes about 1.32x, 1-hour writes about 1.67x
+/// (measured 5m/1h ratio ~0.79, replacing the old 1.25/2.0 API placeholder).
+/// One set for every model keeps the stock comparison free of a per-model
+/// lookup; Sonnet's reads weigh a little less.
 const METER: headroom_core::meter_weights::MeterRates = headroom_core::meter_weights::OPUS;
 pub const METER_WEIGHTS: CacheWeights = CacheWeights {
     read: METER.cache_read / METER.input,

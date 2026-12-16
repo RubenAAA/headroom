@@ -325,16 +325,16 @@ pub fn nudge_response_usage(
 }
 
 /// Earliest complete SSE event terminator in `buf`: `(start, length)`,
-/// supporting LF and CRLF framing. Mirrors Python's
-/// `find_sse_event_terminator`.
+/// supporting LF, CRLF, and CR-only framing (upstream `11c08ca16`).
 fn find_sse_event_terminator(buf: &[u8]) -> Option<(usize, usize)> {
-    let lf = find_subslice(buf, b"\n\n").map(|i| (i, 2));
-    let crlf = find_subslice(buf, b"\r\n\r\n").map(|i| (i, 4));
-    match (lf, crlf) {
-        (Some((li, _)), Some((ci, _))) if ci < li => crlf,
-        (Some(_), _) => lf,
-        (None, crlf) => crlf,
-    }
+    [
+        find_subslice(buf, b"\n\n").map(|i| (i, 2)),
+        find_subslice(buf, b"\r\n\r\n").map(|i| (i, 4)),
+        find_subslice(buf, b"\r\r").map(|i| (i, 2)),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|&(idx, _)| idx)
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -352,9 +352,65 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// an SSE comment, a `retry:` field, the keepalives an intermediary shim
 /// injects. Those pass through without arming or disarming anything; treating
 /// one as an unknown event disabled the guard for the whole stream.
+/// Split an SSE frame into `(line_without_eol, eol)` pairs across LF, CRLF,
+/// and CR-only line endings so rewrites preserve the wire line ending exactly.
+fn split_sse_lines_with_eol(event: &[u8]) -> Vec<(&[u8], &[u8])> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < event.len() {
+        match event[i] {
+            b'\r' => {
+                let eol_end = if i + 1 < event.len() && event[i + 1] == b'\n' {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                lines.push((&event[start..i], &event[i..eol_end]));
+                start = eol_end;
+                i = eol_end;
+            }
+            b'\n' => {
+                lines.push((&event[start..i], &event[i..i + 1]));
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < event.len() {
+        lines.push((&event[start..], &[]));
+    }
+    lines
+}
+
+/// Rebuild an SSE frame replacing line `replace_idx` with `data: <payload>`.
+fn rebuild_sse_event_with_data(
+    lines: &[(&[u8], &[u8])],
+    replace_idx: usize,
+    payload: &serde_json::Value,
+) -> Vec<u8> {
+    let mut joined = Vec::new();
+    for (j, (content, eol)) in lines.iter().enumerate() {
+        if j == replace_idx {
+            joined.extend_from_slice(b"data: ");
+            joined.extend_from_slice(&serde_json::to_vec(payload).unwrap_or_default());
+        } else {
+            joined.extend_from_slice(content);
+        }
+        joined.extend_from_slice(eol);
+    }
+    joined
+}
+
+/// Split an SSE frame into lines across LF, CRLF, or CR-only line endings.
+fn split_sse_lines(event: &[u8]) -> impl Iterator<Item = &[u8]> {
+    event.split(|b| *b == b'\n' || *b == b'\r')
+}
+
 fn sse_event_type(event: &[u8]) -> Option<Vec<u8>> {
     let mut saw_data = false;
-    for line in event.split(|b| *b == b'\n') {
+    for line in split_sse_lines(event) {
         if line.starts_with(b"event:") {
             return Some(trim_ascii(&line[b"event:".len()..]).to_vec());
         }
@@ -366,7 +422,7 @@ fn sse_event_type(event: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     // A data frame with no event: line defaults to the type inside the payload.
-    for line in event.split(|b| *b == b'\n') {
+    for line in split_sse_lines(event) {
         if !line.starts_with(b"data:") {
             continue;
         }
@@ -388,16 +444,6 @@ fn trim_ascii(bytes: &[u8]) -> &[u8] {
         end -= 1;
     }
     &bytes[start..end]
-}
-
-/// A rewritten `data:` line keeping the original's CR ending.
-fn data_line(payload: &serde_json::Value, original: &[u8]) -> Vec<u8> {
-    let mut out = b"data: ".to_vec();
-    out.extend_from_slice(&serde_json::to_vec(payload).unwrap_or_default());
-    if original.ends_with(b"\r") {
-        out.push(b'\r');
-    }
-    out
 }
 
 /// Rewrites near-the-wall usage in the client-bound SSE bytes.
@@ -520,8 +566,8 @@ impl StreamUsageGuard {
     }
 
     fn rewrite_message_start(&mut self, event: &[u8]) -> Option<Vec<u8>> {
-        let mut lines: Vec<&[u8]> = event.split(|b| *b == b'\n').collect();
-        for (i, line) in lines.clone().iter().enumerate() {
+        let lines = split_sse_lines_with_eol(event);
+        for (i, (line, _eol)) in lines.iter().enumerate() {
             if !line.starts_with(b"data:") {
                 continue;
             }
@@ -556,27 +602,15 @@ impl StreamUsageGuard {
                 believed_limit = self.believed_limit,
                 "nudging client to compact before the prompt-too-long wall"
             );
-            lines[i] = &[];
-            let mut joined = Vec::new();
-            for (j, l) in lines.iter().enumerate() {
-                if j > 0 {
-                    joined.push(b'\n');
-                }
-                if j == i {
-                    joined.extend_from_slice(&data_line(&payload, line));
-                } else {
-                    joined.extend_from_slice(l);
-                }
-            }
-            return Some(joined);
+            return Some(rebuild_sse_event_with_data(&lines, i, &payload));
         }
         Some(event.to_vec())
     }
 
     fn rewrite_message_delta(&mut self, event: &[u8]) -> Option<Vec<u8>> {
         let target_total = self.target_total?;
-        let lines: Vec<&[u8]> = event.split(|b| *b == b'\n').collect();
-        for (i, line) in lines.iter().enumerate() {
+        let lines = split_sse_lines_with_eol(event);
+        for (i, (line, _eol)) in lines.iter().enumerate() {
             if !line.starts_with(b"data:") {
                 continue;
             }
@@ -615,18 +649,7 @@ impl StreamUsageGuard {
                 "input_tokens".to_string(),
                 serde_json::Value::from(new_input),
             );
-            let mut joined = Vec::new();
-            for (j, l) in lines.iter().enumerate() {
-                if j > 0 {
-                    joined.push(b'\n');
-                }
-                if j == i {
-                    joined.extend_from_slice(&data_line(&payload, line));
-                } else {
-                    joined.extend_from_slice(l);
-                }
-            }
-            return Some(joined);
+            return Some(rebuild_sse_event_with_data(&lines, i, &payload));
         }
         Some(event.to_vec())
     }
@@ -642,16 +665,47 @@ impl StreamUsageGuard {
 /// sent no beta to believe (Python's live call sites pass `client_beta or ""`);
 /// the believed limit never rises on the outbound header alone, or a sticky 1M
 /// outbound beta would report calm fractions against a smaller client window.
+/// Header carrying a client-declared model context window (upstream #5185).
+pub const CLIENT_MODEL_CONTEXT_HEADER: &str = "x-headroom-model-context";
+const MIN_DECLARED_CONTEXT_LIMIT: u64 = 1_024;
+const MAX_DECLARED_CONTEXT_LIMIT: u64 = 100_000_000;
+
+/// Parse a client-declared context window from `x-headroom-model-context`.
+///
+/// Accepts only a plain ASCII decimal integer in `1_024..=100_000_000`
+/// (upstream #5185), ignoring malformed or out-of-range values so a typo cannot
+/// distort the guard.
+pub fn declared_context_limit_from_headers(headers: Option<&http::HeaderMap>) -> Option<u64> {
+    let raw = headers?
+        .get(CLIENT_MODEL_CONTEXT_HEADER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed: u64 = raw.parse().ok()?;
+    (MIN_DECLARED_CONTEXT_LIMIT..=MAX_DECLARED_CONTEXT_LIMIT)
+        .contains(&parsed)
+        .then_some(parsed)
+}
+
+/// Compute `(believed, effective)` limits for one Anthropic turn, honoring an
+/// optional client-declared context window (`x-headroom-model-context`,
+/// upstream #5185) in place of the registry lookup while keeping 1M-beta and
+/// learned-limit adjustments intact.
 pub fn guard_limits_for(
     model: &str,
     outbound_beta: Option<&str>,
     client_beta: Option<&str>,
     scope: &str,
+    declared_limit: Option<u64>,
 ) -> Option<(u64, u64)> {
     if !context_guard_enabled() {
         return None;
     }
-    let model_limit = u64::from(crate::compression::model_limits::context_window_for(model));
+    let model_limit = declared_limit
+        .unwrap_or_else(|| u64::from(crate::compression::model_limits::context_window_for(model)));
     if model_limit == 0 {
         return None;
     }
@@ -668,9 +722,11 @@ pub fn stream_guard_for(
     outbound_beta: Option<&str>,
     client_beta: Option<&str>,
     scope: &str,
+    declared_limit: Option<u64>,
     request_id: &str,
 ) -> Option<StreamUsageGuard> {
-    let (believed, effective) = guard_limits_for(model?, outbound_beta, client_beta, scope)?;
+    let (believed, effective) =
+        guard_limits_for(model?, outbound_beta, client_beta, scope, declared_limit)?;
     Some(StreamUsageGuard::new(believed, effective, request_id))
 }
 
@@ -1163,6 +1219,7 @@ mod tests {
             Some("context-1m-2025-08-07"),
             None,
             "guard-test-scope-believed",
+            None,
         )
         .expect("guard on by default");
         assert_eq!(
@@ -1238,5 +1295,53 @@ mod tests {
             .is_some(),
             "message bodies still nudge"
         );
+    }
+
+    #[test]
+    fn cr_only_sse_stream_nudges_usage() {
+        let payload = serde_json::json!({
+            "type": "message_start",
+            "message": {"usage": {"input_tokens": 920}}
+        });
+        let raw = format!("event: message_start\rdata: {payload}\r\r");
+        let mut guard = StreamUsageGuard::new(1000, 1000, "r1");
+        let out = guard.feed(raw.as_bytes());
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(
+            text.contains("\"input_tokens\":950") && text.ends_with("\r\r"),
+            "CR-only SSE stream must still nudge usage: {text}"
+        );
+    }
+
+    #[test]
+    fn declared_context_limit_header_is_validated_and_applied() {
+        let mut h = http::HeaderMap::new();
+        h.insert(
+            CLIENT_MODEL_CONTEXT_HEADER,
+            http::HeaderValue::from_static("1000000"),
+        );
+        assert_eq!(
+            declared_context_limit_from_headers(Some(&h)),
+            Some(1_000_000)
+        );
+
+        for bad in ["", "500", "200000000", "1_000_000", "+10000", "abc"] {
+            let mut bh = http::HeaderMap::new();
+            bh.insert(
+                CLIENT_MODEL_CONTEXT_HEADER,
+                http::HeaderValue::from_str(bad).unwrap(),
+            );
+            assert_eq!(
+                declared_context_limit_from_headers(Some(&bh)),
+                None,
+                "{bad}"
+            );
+        }
+
+        let (believed, effective) =
+            guard_limits_for("unknown-gateway-model", None, None, "", Some(1_000_000))
+                .expect("limits");
+        assert_eq!(believed, 1_000_000);
+        assert_eq!(effective, 1_000_000);
     }
 }

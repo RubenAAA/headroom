@@ -1568,4 +1568,23 @@ mod stock_baseline_tests {
         assert_eq!(s.ours_effective_tokens, s.stock_effective_tokens);
         assert_eq!(s.vs_stock_saving_pct, 0.0);
     }
+
+    /// Re-encoding an image changes its base64 wire size without moving text
+    /// tokens (Anthropic bills images by pixel dimensions). `vs_stock` must
+    /// scale on the non-image bytes so image bloat neither invents a loss nor
+    /// invents a win.
+    #[test]
+    fn image_b64_byte_delta_does_not_distort_vs_stock() {
+        let obs = UsageObserver::new();
+        obs.begin_request("img-1", "conv-img".into(), None, None, Some(hot("aaaa")));
+        // Client sent 400 KB text + 1,000 KB base64 PNG = 1,400 KB.
+        // Forwarded: same 400 KB text + 1,350 KB base64 JPEG = 1,750 KB.
+        obs.note_wire_bytes("img-1", 1_400_000, 1_750_000, "all_messages");
+        obs.note_image_b64_bytes("img-1", 1_000_000, 1_350_000);
+        obs.complete("img-1", 10, 0, 150_000, None);
+
+        let s = obs.snapshot();
+        assert_eq!(s.ours_effective_tokens, s.stock_effective_tokens);
+        assert_eq!(s.vs_stock_saving_pct, 0.0);
+    }
 }

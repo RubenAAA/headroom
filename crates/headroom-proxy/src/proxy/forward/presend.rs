@@ -488,13 +488,28 @@ pub(crate) struct RequestKeys<'a> {
 }
 
 /// The bytes a pre-send observation is about: what leaves, against what
-/// arrived. `original_buffered_len` is measured before any stage runs, so it
-/// is not `original_buffered.len()` once a transform has rewritten it.
+/// arrived (`original_buffered` is captured before any CTX or compression stage
+/// runs, so `original_buffered.len()` is the true client wire size).
 #[derive(Clone, Copy)]
 pub(crate) struct PresendBodies<'a> {
     pub(crate) body_to_send: &'a bytes::Bytes,
     pub(crate) original_buffered: &'a bytes::Bytes,
-    pub(crate) original_buffered_len: usize,
+}
+
+/// Base64 image payload bytes in an Anthropic JSON body.
+/// Short-circuits via `memmem` so image-free turns pay no JSON parse cost.
+fn image_b64_bytes_in_body(body: &[u8]) -> u64 {
+    if memchr::memmem::find(body, b"\"base64\"").is_none() {
+        return 0;
+    }
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("messages")?
+                .as_array()
+                .map(|m| image_census(m).2 as u64)
+        })
+        .unwrap_or(0)
 }
 
 /// Pre-send wire ledger: sizes, pairing, outcome booking.
@@ -522,11 +537,10 @@ pub(crate) fn observe_wire_ledger(
     let PresendBodies {
         body_to_send,
         original_buffered,
-        original_buffered_len,
     } = bodies;
     {
         let sent = body_to_send.len() as i64;
-        let received = original_buffered_len as i64;
+        let received = original_buffered.len() as i64;
         tracing::info!(
             target: "headroom.proxy",
             event = "outbound_body_bytes",
@@ -566,6 +580,13 @@ pub(crate) fn observe_wire_ledger(
             sent.max(0) as u64,
             state.config.compression_mode.as_str(),
         );
+        let img_in = image_b64_bytes_in_body(original_buffered);
+        let img_out = image_b64_bytes_in_body(body_to_send);
+        if img_in > 0 || img_out > 0 {
+            state
+                .usage_observer
+                .note_image_b64_bytes(request_id, img_in, img_out);
+        }
         // Hand the pair to the outcome, which books it against the
         // provider's usage once the response reports one.
         if let Some(ctx) = outcome_ctx.as_mut() {

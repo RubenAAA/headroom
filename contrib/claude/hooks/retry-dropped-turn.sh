@@ -40,8 +40,12 @@ STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/claude-retry-dropped"
 WIDE_N=300
 
 INPUT=$(cat) || exit 0
-SESSION=$(echo "$INPUT" | jq -r '.session_id // empty' 2>/dev/null | tr -cd 'A-Za-z0-9_-')
-TRANSCRIPT=$(echo "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/null)
+# SubagentStop includes both transcript paths: transcript_path is the parent
+# session, while agent_transcript_path is the subagent that is about to stop.
+# The recovery marker lives in the latter. Key retry state by agent_id so one
+# subagent's circuit breaker does not consume another's budget.
+SESSION=$(echo "$INPUT" | jq -r 'if .agent_transcript_path then (.agent_id // .session_id // empty) else (.session_id // empty) end' 2>/dev/null | tr -cd 'A-Za-z0-9_-')
+TRANSCRIPT=$(echo "$INPUT" | jq -r '.agent_transcript_path // .transcript_path // empty' 2>/dev/null)
 [ -n "$SESSION" ] || exit 0
 [ -n "$TRANSCRIPT" ] && [ -f "$TRANSCRIPT" ] || exit 0
 
@@ -69,14 +73,15 @@ TAIL=$(tail -n 30 "$TRANSCRIPT" 2>/dev/null) || exit 0
 WIDE=$(tail -n "$WIDE_N" "$TRANSCRIPT" 2>/dev/null) || exit 0
 # Debug log: every stop records what it saw, so a false fire leaves evidence
 # instead of a guessing game. Best-effort only — never blocks the stop.
-# INPUT_KEYS + ISSUBAGENT are the live-observation channel for SubagentStop:
-# the input schema and exit-2 continuation semantics there are asserted, not
-# evidenced — the next real subagent stop records both the fields it arrived
-# with and (via the session transcript afterwards) whether exit 2 re-entered.
+# SubagentStop's transcript_path is the parent transcript; its
+# agent_transcript_path is the nested transcript that holds the subagent's
+# marker. Exit 2 sends stderr back to that subagent as its next instruction.
+# Keep the event, path, and input keys in the debug log to spot schema drift.
 mkdir -p "${XDG_RUNTIME_DIR:-/tmp}/claude-retry-dropped" 2>/dev/null
 INPUT_KEYS=$(echo "$INPUT" | jq -r '[keys_unsorted[]] | join(",")' 2>/dev/null || echo "?")
-case "$TRANSCRIPT" in
-  */subagents/*) ISSUBAGENT=1 ;;
+HOOK_EVENT=$(echo "$INPUT" | jq -r '.hook_event_name // empty' 2>/dev/null)
+case "$HOOK_EVENT:$TRANSCRIPT" in
+  SubagentStop:*|*subagents/*) ISSUBAGENT=1 ;;
   *) ISSUBAGENT=0 ;;
 esac
 TRUNC_START='"text":"[truncated: the connection to the API dropped mid-response'

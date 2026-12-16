@@ -451,6 +451,45 @@ pub(crate) fn run_tool_shape_stages(
 ///
 /// Skips on PAYG and on explicit client-5m tiers. Returns the body.
 /// Extracted from forward_http without behavior change.
+/// Decide whether an unmarked `cc_is_subagent=true` body stays on 5m (`true`)
+/// or promotes to 1h without busting a warm 5m cache (`false`, with `upgraded`
+/// set to `true` when promotion fired).
+fn subagent_leaves_5m_ttl(
+    pin_1h: bool,
+    shape: Option<cache_stabilization::cache_ttl::ClientTtl>,
+    body_to_send: &bytes::Bytes,
+    state: &AppState,
+    request_id: &str,
+) -> (bool, bool) {
+    let subagent_unmarked = pin_1h
+        && state.config.subagent_5m_ttl
+        && shape == Some(cache_stabilization::cache_ttl::ClientTtl::Unmarked)
+        && cache_stabilization::billing_header::is_subagent_body(body_to_send);
+    if !subagent_unmarked {
+        return (false, false);
+    }
+    if let Some(upgrade_reason) = state
+        .usage_observer
+        .subagent_should_upgrade_to_1h(request_id, body_to_send.len())
+    {
+        tracing::info!(
+            event = "ttl_1h_pin_subagent_upgraded",
+            request_id = %request_id,
+            reason = upgrade_reason,
+            body_bytes = body_to_send.len(),
+            "subagent promoted to 1h TTL without busting a warm 5m prefix (--subagent-5m-ttl)"
+        );
+        return (false, true);
+    }
+    tracing::info!(
+        event = "ttl_1h_pin_skipped",
+        request_id = %request_id,
+        reason = "subagent",
+        "subagent body left on the 5m default (--subagent-5m-ttl)"
+    );
+    (true, false)
+}
+
 pub(crate) fn run_ttl_pin(
     body_to_send: bytes::Bytes,
     endpoint: compression::CompressibleEndpoint,
@@ -480,23 +519,12 @@ pub(crate) fn run_ttl_pin(
             "client asked 5m everywhere; leaving its tier alone (--respect-client-5m-ttl)"
         );
     }
-    // With --subagent-5m-ttl, a subagent body that names no TTL stays on the
-    // 5-minute default: it runs out within minutes, so a 1h write at 2x base
-    // input mostly dies unread. Other unmarked bodies (the main loop's last
-    // request before compaction) keep the pin.
-    let subagent_5m = pin_1h
-        && state.config.subagent_5m_ttl
-        && shape == Some(cache_stabilization::cache_ttl::ClientTtl::Unmarked)
-        && cache_stabilization::billing_header::is_subagent_body(&body_to_send);
-    if subagent_5m {
-        tracing::info!(
-            event = "ttl_1h_pin_skipped",
-            request_id = %request_id,
-            reason = "subagent",
-            "subagent body left on the 5m default (--subagent-5m-ttl)"
-        );
-    }
+    let (subagent_5m, subagent_upgraded) =
+        subagent_leaves_5m_ttl(pin_1h, shape, &body_to_send, state, request_id);
     let pin_1h = pin_1h && !subagent_5m;
+    let skip_oneshot = state.config.subagent_5m_ttl
+        && !subagent_upgraded
+        && shape == Some(cache_stabilization::cache_ttl::ClientTtl::Unmarked);
     if (state.config.force_1h_cache_ttl || state.config.split_cache_ttl)
         && pin_1h
         && auth_mode != AuthMode::Payg
@@ -508,7 +536,12 @@ pub(crate) fn run_ttl_pin(
         // The split takes precedence: pinning the moving message tail to 1h
         // buys an hour of retention for content the next turn supersedes in
         // seconds, at 2.0x base input against 5m's 1.25x.
-        maybe_pin_cache_ttl(body_to_send, request_id, state.config.split_cache_ttl)
+        maybe_pin_cache_ttl(
+            body_to_send,
+            request_id,
+            state.config.split_cache_ttl,
+            skip_oneshot,
+        )
     } else {
         body_to_send
     }

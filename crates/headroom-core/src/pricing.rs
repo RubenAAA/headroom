@@ -197,10 +197,18 @@ const fn per_1m_ttl_long(
 /// `claude-sonnet-4` entry, and shorter family keys (`claude-`) catch the rest.
 static TABLE: &[(&str, ModelPricing)] = &[
     // ---- Anthropic (cache write: 5m TTL = 1.25x input, 1h TTL = 2.0x) ----
-    // Fable 5 and Mythos 5 cost twice what Opus 5 does. Without their own
-    // entries they fell through to the `claude-` catch-all at $3/MTok and
-    // under-reported by more than half.
+    // Fable 5.2 and Mythos 5.2 launched at $8/$40 ($0.20 cache read = 0.025x);
+    // 5.1 at $10/$50 ($0.25 cache read); 5.0 at $10/$50 ($1.00 cache read)
+    // (upstream `5dabdeb04`).
+    ("claude-fable-5-2", per_1m_ttl(8.0, 40.0, 0.2, 10.0, 16.0)),
+    ("claude-fable-5-1", per_1m_ttl(10.0, 50.0, 0.25, 12.5, 20.0)),
     ("claude-fable-5", per_1m_ttl(10.0, 50.0, 1.0, 12.5, 20.0)),
+    ("claude-fable", per_1m_ttl(8.0, 40.0, 0.2, 10.0, 16.0)),
+    ("claude-mythos-5-2", per_1m_ttl(8.0, 40.0, 0.2, 10.0, 16.0)),
+    (
+        "claude-mythos-5-1",
+        per_1m_ttl(10.0, 50.0, 0.25, 12.5, 20.0),
+    ),
     ("claude-mythos-5", per_1m_ttl(10.0, 50.0, 1.0, 12.5, 20.0)),
     ("claude-opus-5-5", per_1m_ttl(4.0, 20.0, 0.4, 5.0, 8.0)),
     ("claude-opus-5", per_1m_ttl(5.0, 25.0, 0.5, 6.25, 10.0)),
@@ -330,13 +338,18 @@ fn lookup_exact_or_prefix(model: &str) -> Option<&'static ModelPricing> {
     if let Some((_, p)) = TABLE.iter().find(|(k, _)| *k == model) {
         return Some(p);
     }
-    // Longest matching prefix.
+    // Longest matching prefix on a token boundary (upstream `5dabdeb04`):
+    // `claude-fable-5-20260901` must match `claude-fable-5`, not `-5-2`.
     let mut best: Option<(&'static str, &'static ModelPricing)> = None;
     for (k, p) in TABLE.iter() {
-        if model.starts_with(k) {
-            match best {
-                Some((bk, _)) if bk.len() >= k.len() => {}
-                _ => best = Some((k, p)),
+        if let Some(rest) = model.strip_prefix(k) {
+            let on_boundary =
+                k.ends_with('-') || rest.is_empty() || !rest.as_bytes()[0].is_ascii_alphanumeric();
+            if on_boundary {
+                match best {
+                    Some((bk, _)) if bk.len() >= k.len() => {}
+                    _ => best = Some((k, p)),
+                }
             }
         }
     }
@@ -533,6 +546,14 @@ mod tests {
             assert!((p.output_cost_per_token - 50.0 / 1e6).abs() < 1e-18);
             assert!((p.cache_read_cost_per_token.unwrap() - 1.0 / 1e6).abs() < 1e-18);
         }
+        // Dated 5.0 release must not be captured by the `-5-2` prefix.
+        let dated_5 = lookup("claude-fable-5-20260901").unwrap();
+        assert!((dated_5.input_cost_per_token - 10.0 / 1e6).abs() < 1e-18);
+        let f52 = lookup("claude-fable-5-2").unwrap();
+        assert!((f52.input_cost_per_token - 8.0 / 1e6).abs() < 1e-18);
+        assert!((f52.cache_read_cost_per_token.unwrap() - 0.2 / 1e6).abs() < 1e-18);
+        let m52 = lookup("claude-mythos-5-2-20261201").unwrap();
+        assert!((m52.input_cost_per_token - 8.0 / 1e6).abs() < 1e-18);
     }
 
     #[test]

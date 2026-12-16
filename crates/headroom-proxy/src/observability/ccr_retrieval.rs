@@ -1,4 +1,4 @@
-//! What became of each buffered `headroom_retrieve`.
+//! What became of each proxy-handled `headroom_retrieve`.
 //!
 //! The proxy answers a retrieval by posting a continuation upstream and
 //! splicing the tool_result back. Two shapes broke that and both failed
@@ -16,8 +16,10 @@
 //! is the terminal fate of the call: `continuation`, `spliced_mixed`,
 //! `spliced_failed` (all-failed splice, fell through to continuation), and
 //! `spliced_salvaged` (fetched, then the continuation died in delivery, so
-//! the fetched content was spliced as text) mean the model was answered,
-//! `unresolved` means it was not.
+//! the fetched content was spliced as text), and `spliced_budget` (the
+//! retrieval/memory alternation limit was reached, so the remaining retrieval
+//! was fetched and spliced without another model round) mean the model was
+//! answered, `unresolved` means it was not.
 use std::sync::OnceLock;
 
 use prometheus::{IntCounter, IntCounterVec, Opts, Registry};
@@ -40,6 +42,8 @@ pub const OUTCOME_SPLICED_FAILED: &str = "spliced_failed";
 /// continuation died in delivery (timeouts, refused attempts) after the
 /// fetch had already succeeded.
 pub const OUTCOME_SPLICED_SALVAGED: &str = "spliced_salvaged";
+/// Answered as text after the retrieval/memory resolver alternation budget.
+pub const OUTCOME_SPLICED_BUDGET: &str = "spliced_budget";
 /// Not answered: out of rounds, upstream refused, or an unsupported shape.
 pub const OUTCOME_UNRESOLVED: &str = "unresolved";
 

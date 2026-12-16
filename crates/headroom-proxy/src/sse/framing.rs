@@ -287,25 +287,27 @@ pub enum FramingError {
 /// The UTF-8 byte-order mark a stream may open with.
 pub(crate) const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
-/// Find the byte offset of the first `\n\n` (or `\r\n\r\n`) terminator
-/// in `buf`. Returns `(offset, terminator_len)` so the caller can
-/// split off the event block and skip the terminator. `\r\n\r\n` is
-/// tolerated for completeness; in practice all production providers
-/// emit pure `\n\n`.
+/// Find the byte offset of the first `\n\n`, `\r\n\r\n`, or `\r\r` terminator
+/// in `buf` (WHATWG SSE spec, upstream `11c08ca16`). Returns `(offset, terminator_len)`.
 fn find_double_newline(buf: &[u8]) -> Option<(usize, usize)> {
-    // `memchr` skips straight to the next `\n` (measured 2.5x on a
-    // 500-event stream vs the byte-by-byte loop). Only `\n` positions
-    // can end a terminator, so behavior is identical.
-    for pos in memchr::memchr_iter(b'\n', buf) {
+    // Fast scan across `\n` and `\r` via `memchr2`.
+    for pos in memchr::memchr2_iter(b'\n', b'\r', buf) {
         if pos == 0 {
             continue;
         }
-        if buf[pos - 1] == b'\n' {
+        if buf[pos] == b'\n' {
+            if buf[pos - 1] == b'\n' {
+                return Some((pos - 1, 2));
+            }
+            // \r\n\r\n ending at pos.
+            if pos >= 3 && buf[pos - 3] == b'\r' && buf[pos - 2] == b'\n' && buf[pos - 1] == b'\r' {
+                return Some((pos - 3, 4));
+            }
+        } else if buf[pos - 1] == b'\r' {
+            // Standalone CR-only event terminator `\r\r` (not the leading `\r`
+            // of a `\r\n` pair inside `\r\r\n`? Even `\r\r\n` starts a blank
+            // line at `\r\r`, matching WHATWG SSE).
             return Some((pos - 1, 2));
-        }
-        // \r\n\r\n ending at pos.
-        if pos >= 3 && buf[pos - 3] == b'\r' && buf[pos - 2] == b'\n' && buf[pos - 1] == b'\r' {
-            return Some((pos - 3, 4));
         }
     }
     None
@@ -324,18 +326,20 @@ fn parse_event_block(block: Bytes) -> Result<Option<SseEvent>, FramingError> {
 
     let mut start = 0usize;
     while start < block.len() {
-        // Find end of line via memchr (measured 2.6x vs `position`).
-        let line_end = memchr::memchr(b'\n', &block[start..])
+        // Find end of line (LF, CRLF, or standalone CR per WHATWG SSE).
+        let line_end = memchr::memchr2(b'\n', b'\r', &block[start..])
             .map(|p| start + p)
             .unwrap_or(block.len());
-
-        // Strip a single trailing \r if present (CRLF tolerance).
-        let mut line_stop = line_end;
-        if line_stop > start && block[line_stop.saturating_sub(1)] == b'\r' {
-            line_stop -= 1;
-        }
-        let line = &block[start..line_stop];
-        start = line_end.saturating_add(1);
+        let line = &block[start..line_end];
+        start = if line_end < block.len()
+            && block[line_end] == b'\r'
+            && line_end + 1 < block.len()
+            && block[line_end + 1] == b'\n'
+        {
+            line_end + 2
+        } else {
+            line_end.saturating_add(1)
+        };
 
         if line.is_empty() {
             continue;
@@ -532,5 +536,17 @@ mod tests {
         assert_eq!(parse.as_ref(), b"data: one\n\n");
         let (raw, parse) = f.next_raw_block_with_parse().unwrap();
         assert_eq!(raw, parse, "mid-stream bytes are not a BOM to skip");
+    }
+
+    #[test]
+    fn cr_only_sse_framing_matches_whatwg_spec() {
+        let mut f = SseFramer::new();
+        f.push(b"event: message_start\rdata: {\"a\":1}\r\rdata: two\r\r");
+        let ev1 = f.next_event().unwrap().unwrap();
+        assert_eq!(ev1.event_name.as_deref(), Some("message_start"));
+        assert_eq!(ev1.data.as_ref(), b"{\"a\":1}");
+        let ev2 = f.next_event().unwrap().unwrap();
+        assert_eq!(ev2.data.as_ref(), b"two");
+        assert!(f.next_event().is_none());
     }
 }

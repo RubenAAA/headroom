@@ -221,3 +221,24 @@ async fn subagent_flag_ignores_the_field_outside_the_header() {
     let got = ttls_with_subagent_flag(true, &body).await;
     assert_eq!(got, vec![Some("1h".to_string()), Some("1h".to_string())]);
 }
+
+/// Unmarked single-turn helper calls (<=1 message, <=1 tool, no system cache
+/// marker — e.g. WebFetch/classifier prompts) never have a second turn, so
+/// `--subagent-5m-ttl` leaves them on the 5m default too.
+#[tokio::test]
+async fn subagent_flag_leaves_unmarked_oneshot_helpers_on_5m() {
+    let body = json!({
+        "model": "claude-3-5-sonnet-20241022",
+        "max_tokens": 32,
+        "system": [{"type": "text", "text": "summarize concisely"}],
+        "tools": [{"name": "emit", "input_schema": {"type": "object"}}],
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "one-shot body", "cache_control": {"type": "ephemeral"}}
+            ]
+        }]
+    });
+    let got = ttls_with_subagent_flag(true, &body).await;
+    assert_eq!(got, vec![None], "one-shot helper must not be pinned to 1h");
+}

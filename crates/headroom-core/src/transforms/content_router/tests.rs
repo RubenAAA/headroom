@@ -1721,3 +1721,37 @@ fn lossless_first_can_choose_the_new_config_and_paths_folds() {
     assert!(out2.len() < paths.len(), "paths fold should shrink");
     assert_eq!(label2.as_deref(), Some("lossless_paths"));
 }
+
+#[test]
+fn executed_strategy_reports_what_actually_ran() {
+    assert_eq!(
+        executed_strategy(CompressionStrategy::CodeAware, &["passthrough".to_string()]),
+        CompressionStrategy::Passthrough
+    );
+    assert_eq!(
+        executed_strategy(
+            CompressionStrategy::CodeAware,
+            &["lossless_text".to_string()]
+        ),
+        CompressionStrategy::Lossless
+    );
+    assert_eq!(
+        executed_strategy(
+            CompressionStrategy::Search,
+            &["lossless_search".to_string()]
+        ),
+        CompressionStrategy::Search
+    );
+    assert_eq!(
+        executed_strategy(CompressionStrategy::Search, &["lossless_paths".to_string()]),
+        CompressionStrategy::Lossless
+    );
+    assert_eq!(
+        executed_strategy(CompressionStrategy::CodeAware, &["code_aware".to_string()]),
+        CompressionStrategy::CodeAware
+    );
+    assert_eq!(
+        CompressionStrategy::from_str("lossless"),
+        Some(CompressionStrategy::Lossless)
+    );
+}

@@ -1326,7 +1326,7 @@ fn memory_trace_lines(
         let Some(name) = call.get("name").and_then(Value::as_str) else {
             continue;
         };
-        if !crate::memory::tool_adapter::MEMORY_TOOL_NAMES.contains(&name) {
+        if !crate::memory::tool_adapter::MEMORY_TOOL_NAMES.contains(&name) && name != "memory" {
             continue;
         }
         let id = call.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -1342,36 +1342,72 @@ fn memory_trace_lines(
             .map(|s| clip(s, 60))
             .unwrap_or_default();
 
-        let outcome = results
+        let label = if name == "memory" {
+            match call
+                .get("input")
+                .and_then(|input| input.get("command"))
+                .and_then(Value::as_str)
+                .filter(|cmd| !cmd.is_empty())
+            {
+                Some(cmd) => format!("memory {cmd}"),
+                None => name.to_string(),
+            }
+        } else {
+            name.to_string()
+        };
+
+        let raw_content = results
             .iter()
             .find(|r| r.get("tool_use_id").and_then(Value::as_str) == Some(id))
-            .and_then(|r| r.get("content").and_then(Value::as_str))
-            .and_then(|c| serde_json::from_str::<Value>(c).ok())
-            .map(|parsed| {
-                let status = parsed
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unparsed");
-                if status == "error" {
-                    let detail = parsed.get("error").and_then(Value::as_str).unwrap_or("");
-                    return format!("error: {}", clip(detail, 80));
+            .and_then(|r| r.get("content").and_then(Value::as_str));
+
+        let outcome = match raw_content {
+            None => "no answer".to_string(),
+            Some(c) => match serde_json::from_str::<Value>(c) {
+                Ok(parsed) => {
+                    let status = parsed
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unparsed");
+                    if status == "error" {
+                        let detail = parsed.get("error").and_then(Value::as_str).unwrap_or("");
+                        format!("error: {}", clip(detail, 80))
+                    } else if let Some(n) = parsed.get("count").and_then(Value::as_u64) {
+                        format!("{n} result{}", if n == 1 { "" } else { "s" })
+                    } else {
+                        match parsed.get("memory_id").and_then(Value::as_str) {
+                            Some(memory_id) => format!("{status} {memory_id}"),
+                            None => status.to_string(),
+                        }
+                    }
                 }
-                if let Some(n) = parsed.get("count").and_then(Value::as_u64) {
-                    return format!("{n} result{}", if n == 1 { "" } else { "s" });
+                // Anthropic's native `memory` tool answers in prose rather than
+                // JSON: preserve error vs ok instead of reporting "no answer"
+                // (upstream #4888/#4889).
+                Err(_) if name == "memory" => {
+                    let first_line = c.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                    let trimmed = first_line.trim();
+                    if let Some(err) = trimmed
+                        .strip_prefix("Error:")
+                        .or_else(|| trimmed.strip_prefix("error:"))
+                    {
+                        format!("error: {}", clip(err.trim(), 80))
+                    } else if trimmed.to_ascii_lowercase().starts_with("failed")
+                        || trimmed.to_ascii_lowercase().starts_with("unable to")
+                    {
+                        format!("error: {}", clip(trimmed, 80))
+                    } else {
+                        "ok".to_string()
+                    }
                 }
-                match parsed.get("memory_id").and_then(Value::as_str) {
-                    Some(memory_id) => format!("{status} {memory_id}"),
-                    None => status.to_string(),
-                }
-            })
-            // A call with no matching result was answered by nothing, which is
-            // exactly the case the receipt exists to make visible.
-            .unwrap_or_else(|| "no answer".to_string());
+                Err(_) => "no answer".to_string(),
+            },
+        };
 
         if arg.is_empty() {
-            lines.push(format!("{name} → {outcome}"));
+            lines.push(format!("{label} → {outcome}"));
         } else {
-            lines.push(format!("{name}(\"{arg}\") → {outcome}"));
+            lines.push(format!("{label}(\"{arg}\") → {outcome}"));
         }
     }
     lines
@@ -1866,6 +1902,25 @@ mod memory_trace_tests {
         let lines = memory_trace_lines(&response, &results, Provider::Anthropic);
         assert!(lines[0].starts_with("memory_search(\"Ünicode"), "{lines:?}");
         assert!(lines[0].ends_with("…\") → 0 results"), "{lines:?}");
+    }
+
+    #[test]
+    fn native_memory_prose_results_report_command_and_outcome() {
+        let response = json!({"content": [
+            call("t1", "memory", json!({"command": "view", "path": "/memories"})),
+            call("t2", "memory", json!({"command": "create", "path": "/memories/a.md"})),
+        ]});
+        let results = vec![
+            json!({"type": "tool_result", "tool_use_id": "t1", "content": "Error: memory overview unavailable"}),
+            json!({"type": "tool_result", "tool_use_id": "t2", "content": "Created /memories/a.md successfully."}),
+        ];
+        assert_eq!(
+            memory_trace_lines(&response, &results, Provider::Anthropic),
+            vec![
+                "memory view → error: memory overview unavailable",
+                "memory create → ok",
+            ]
+        );
     }
 
     #[test]

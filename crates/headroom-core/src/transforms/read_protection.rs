@@ -78,11 +78,11 @@ fn heredoc_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(^|\s)<<").expect("heredoc pattern is valid"))
 }
 
-/// `;`, `&&` and `||`, which start a new command. A single `|` does not: a
-/// later pipeline stage reads the stage before it, not a file.
+/// `;`, `&&`, `||`, and newlines, which start a new command. A single `|` does
+/// not: a later pipeline stage reads the stage before it, not a file.
 fn command_separator_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\|\||&&|;").expect("separator pattern is valid"))
+    RE.get_or_init(|| Regex::new(r"\|\||&&|;|\n").expect("separator pattern is valid"))
 }
 
 /// Shells whose `-c` argument carries the command that actually runs.
@@ -304,12 +304,14 @@ fn mask_quoted(command: &str) -> String {
             quote = Some(ch);
             word_start = false;
         } else if ch == '#' && word_start {
-            mask(&mut out, i, ch);
+            // Comments become spaces (not `_`), matching upstream `692260978`,
+            // so pipelines across commented lines stay connected.
+            out[i] = b' ';
             while let Some(&(j, next)) = chars.peek() {
                 if next == '\n' {
                     break;
                 }
-                mask(&mut out, j, next);
+                out[j..j + next.len_utf8()].fill(b' ');
                 chars.next();
             }
             word_start = true;
@@ -358,11 +360,65 @@ fn segment_is_read(segment: &str) -> bool {
     }
     let is_read = READ_VERBS.contains(&prog.as_str())
         // Quiet mode prints selected file contents; bare `sed` edits a stream.
-        || (prog == "sed" && sed_is_quiet_read(&rest));
+        || (prog == "sed" && sed_is_quiet_read(&rest))
+        // `git show REV:PATH` (upstream `692260978`): reading a specific
+        // revision of a file is a source read, not a diff.
+        || (prog == "git" && git_is_blob_read(&rest));
     if !is_read {
         return false;
     }
     !lockfile_re().is_match(c)
+}
+
+/// True for `git [global-opts] show [opts] REV:PATH` where `PATH` is non-empty
+/// (a blob read rather than a commit diff or tree listing).
+fn git_is_blob_read(args: &[String]) -> bool {
+    // Global git options that take a separate argument.
+    const TAKES_ARG: &[&str] = &[
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--config-env",
+    ];
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "show" {
+            i += 1;
+            break;
+        }
+        if TAKES_ARG.contains(&tok) {
+            i += 2;
+        } else if tok.starts_with('-') {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    if i == 0 || i >= args.len() {
+        return false;
+    }
+    // Only color-suppression flags are allowed after `git show`; flags like
+    // `--stat` produce summaries/diffs rather than raw blob bytes (upstream `692260978`).
+    let mut show_args: Vec<&str> = args[i..].iter().map(String::as_str).collect();
+    if show_args.last().copied() == Some("--") {
+        show_args.pop();
+    }
+    let blob_args: Vec<&str> = show_args
+        .into_iter()
+        .filter(|tok| !matches!(*tok, "--no-color" | "--color=never"))
+        .collect();
+    if blob_args.len() != 1 || blob_args[0].starts_with('-') {
+        return false;
+    }
+    let cleaned = blob_args[0].trim_matches(['\'', '"']);
+    if let Some((_rev, path)) = cleaned.split_once(':') {
+        !path.is_empty() && !path.ends_with('/')
+    } else {
+        false
+    }
 }
 
 /// `command` up to a `#` that starts an unquoted word; a `#` inside a word or
@@ -824,6 +880,17 @@ mod tests {
             ("echo hi # author's note\nls; cat foo.py", true),
             ("cat foo.py # > not a redirect", true),
             ("cat foo#bar.py > out.txt", false),
+            // git show REV:PATH blob reads (upstream 692260978).
+            ("git show HEAD:src/main.rs", true),
+            ("git -C /repo show v1.0:Cargo.toml", true),
+            ("git --no-pager show --no-color HEAD:src/main.rs", true),
+            ("git show :0:src/lib.rs", true),
+            ("git show HEAD", false),
+            ("git show --stat HEAD:src/main.rs", false),
+            ("git show HEAD:src/", false),
+            ("git show HEAD:src/main.rs | head -40", true),
+            ("git show HEAD:src/main.rs > copy.rs", false),
+            ("git show HEAD:src/main.rs\ngit status", true),
         ];
         let wrong: Vec<_> = cases
             .iter()

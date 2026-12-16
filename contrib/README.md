@@ -361,9 +361,9 @@ and does not chain it again. Settings retain their other fields, including
 padding and refresh interval. Existing files changed by the installer are
 copied to a sibling `.bak` before the change.
 
-The Headroom status line itself is a chain of six files. The usage dump is
+The Headroom status line itself is a chain of helpers. The usage dump is
 installed beside `statusline-with-cache.sh` because it calls it by path; the
-remaining four helpers live in the checkout's `contrib/` directory. Every
+other helpers live in the checkout's `contrib/` directory. Every
 segment prints nothing when the proxy is down, so Headroom's line then reads
 exactly like the usage dump on its own.
 
@@ -374,9 +374,28 @@ exactly like the usage dump on its own.
 | `~/.claude/statusline-user-command` | Generated file containing the user's pre-existing statusline command. Edit it to customize that output; an empty file means Headroom only. |
 | `statusline-usage-dump.sh` | Produces the base line — model, context, plan usage — and caches what it was handed in `/tmp/claude-usage-latest.json`. The model shows short, without the `claude-` prefix. Works alone if you point `settings.json` straight at it. |
 | `statusline-cache-health.sh` | Re-cache watchdog: warns when the prompt cache is being thrown away. |
-| `statusline-cache-perf.sh` | Recent cache hit rate. |
+| `statusline-cache-perf.sh` | Recent cache hit rate and subscription quota forecasts. |
+| `statusline-quota-forecast.py` | Renders the 5h projection and, during the final 24h, one 7d forecast from the live gauges and `unified_utilization_sample` log history. It needs three comparable local-time intervals; with five observed 5h windows, it also includes the converted current-rate estimate. |
 | `statusline-codex-limits.sh` | Codex quota left. |
 | `statusline-spark-context.sh` | Spark context use. |
+
+The quota arrows are estimates, not promises. The 5h arrow assumes its
+observed average rate continues. The single 7d estimate is the median of the
+observed 7d increases over the same local-time interval on prior days of the
+same weekday class, with the converted current 5h-rate estimate included as
+one additional candidate when it has enough paired samples. The conversion
+uses the median relationship measured across paired 5h and 7d meter samples.
+The history is learned from proxy
+observations and cannot see usage outside Headroom. If fewer than three
+comparable intervals exist, it omits the 7d forecast. It also shows no 7d
+projection earlier than 24 hours before reset, when the short-horizon schedule
+comparison would not apply.
+
+The helper ingests the proxy log incrementally and caches only meter samples
+and the log offset in
+`${XDG_STATE_HOME:-~/.local/state}/headroom/quota-forecast-history.json` with
+owner-only file permissions. Later statusline refreshes read only new log
+bytes, rather than rescanning the full proxy log.
 
 ## Claude Code hooks (`claude/hooks/`)
 

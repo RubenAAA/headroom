@@ -194,6 +194,10 @@ pub struct SavingsEvent<'a> {
     /// cached prefix and never was new input, so the new-input rate leaves it
     /// out of its numerator.
     pub deferred_tokens: i64,
+    /// The share of the saving that an earlier turn already removed and is
+    /// replayed from the cached prefix (upstream `7499ff421`). Excluded from
+    /// the new-input rate numerator alongside `deferred_tokens`.
+    pub saved_replayed: i64,
     /// The share of `cost_usd` that prices `deferred_tokens`. A deferred token
     /// is worth about a tenth of a compressed one, so the report shows the
     /// two apart.
@@ -254,6 +258,7 @@ pub fn record_from_forwarded(
 pub struct SavingsSplit {
     pub new_input_tokens: Option<i64>,
     pub deferred_tokens: i64,
+    pub saved_replayed: i64,
     pub deferred_cost_usd: f64,
     pub overhead_tokens: i64,
     pub overhead_usd: f64,
@@ -292,6 +297,7 @@ pub fn record_from_forwarded_with_cost(
         path: None,
         new_input_tokens: split.new_input_tokens,
         deferred_tokens: split.deferred_tokens,
+        saved_replayed: split.saved_replayed,
         deferred_cost_usd: split.deferred_cost_usd,
         overhead_tokens: split.overhead_tokens,
         overhead_usd: split.overhead_usd,
@@ -354,11 +360,15 @@ pub fn record_savings_event(event: SavingsEvent) -> bool {
         obj.insert("billing".into(), json!("api"));
     }
     let deferred = event.deferred_tokens.clamp(0, saved);
+    let saved_replayed = event.saved_replayed.clamp(0, (saved - deferred).max(0));
     if let Some(new_input) = event.new_input_tokens {
         obj.insert("new_input".into(), json!(new_input.max(0)));
     }
     if event.new_input_tokens.is_some() || deferred > 0 {
         obj.insert("deferred".into(), json!(deferred));
+    }
+    if saved_replayed > 0 {
+        obj.insert("saved_replayed".into(), json!(saved_replayed));
     }
     if deferred > 0 {
         obj.insert(
@@ -522,6 +532,7 @@ struct Row {
     cost: f64,
     new_input: Option<i64>,
     deferred: i64,
+    saved_replayed: i64,
     deferred_cost: f64,
     overhead_tokens: i64,
     overhead_usd: f64,
@@ -556,6 +567,7 @@ impl Row {
                 .filter(|v| !v.is_null())
                 .map(|v| coerce_i64(Some(v)).max(0)),
             deferred: coerce_i64(obj.get("deferred")).clamp(0, saved),
+            saved_replayed: coerce_i64(obj.get("saved_replayed")).clamp(0, saved),
             deferred_cost: coerce_f64(obj.get("deferred_cost_usd")).clamp(0.0, cost),
             overhead_tokens: coerce_i64(obj.get("overhead_tokens")).max(0),
             overhead_usd: coerce_f64(obj.get("overhead_usd")).max(0.0),
@@ -654,7 +666,7 @@ impl Bucket {
         self.deferred_cost_usd += row.deferred_cost;
         if let Some(tokens) = row.new_input {
             self.new_input_tokens += tokens;
-            self.new_input_saved += row.saved - row.deferred;
+            self.new_input_saved += (row.saved - row.deferred - row.saved_replayed).max(0);
         }
     }
 

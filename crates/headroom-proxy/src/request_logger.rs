@@ -624,6 +624,7 @@ mod tests {
             optimized_tokens: 400,
             output_tokens: 200,
             tokens_saved: 600,
+            replayed_tokens_saved: 0,
             conversation_key: None,
             conversation_tokens_saved: None,
             pays_per_token: false,

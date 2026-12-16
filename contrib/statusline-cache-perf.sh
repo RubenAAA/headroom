@@ -161,42 +161,10 @@ print(f"{ratio(warm) if warm else 0.0:.3f} {ratio(recent_all):.3f} "
 # proxy computes itself and divided by wall clock, so it moved with how hard
 # the session was being driven and never said how close the wall was.
 # Anthropic reports the windows directly, so use its accounting, not ours.
+here=$(dirname "${BASH_SOURCE[0]}")
 usage=$(curl -fsS --max-time 1 "${HEADROOM_METRICS_URL:-http://127.0.0.1:8787/metrics}" 2>/dev/null \
     | grep -E '^proxy_ratelimit_unified_(utilization|reset_seconds)\{window="(5h|7d)"\}' \
-    | python3 -c '
-import re, sys, time
-
-# window -> {utilization, reset epoch}
-w = {}
-for line in sys.stdin:
-    m = re.match(r"proxy_ratelimit_unified_(\w+)\{window=\"(\w+)\"\}\s+(\S+)", line)
-    if m:
-        w.setdefault(m.group(2), {})[m.group(1)] = float(m.group(3))
-
-SPAN = {"5h": 5 * 3600, "7d": 7 * 86400}
-now = time.time()
-out = []
-for name in ("5h", "7d"):
-    d = w.get(name) or {}
-    util, reset = d.get("utilization"), d.get("reset_seconds")
-    if util is None or not reset:
-        continue
-    text = f"{name} {util * 100:.0f}%"
-    # Pace: consumed share over elapsed share. Projecting the total at reset
-    # is the actionable half — 62% used means nothing without knowing whether
-    # the window is nearly over or barely begun. Skip it early in a window,
-    # where a small divisor makes the projection meaningless.
-    elapsed = 1 - (reset - now) / SPAN[name]
-    if 0.15 <= elapsed <= 1:
-        proj = util / elapsed * 100
-        proj_txt = f"{proj:.0f}%"
-        if proj > 100:
-            proj_txt = f"\x1b[31m{proj_txt}\x1b[0m"
-        out.append(f"{text}→{proj_txt}")
-    else:
-        out.append(text)
-print(" · ".join(out))
-' 2>/dev/null)
+    | python3 "$here/statusline-quota-forecast.py" "$LOG" 2>/dev/null)
 
 cache_txt="${cache_pct}%"
 case "$cache_pct" in ''|'?') ;; *)

@@ -562,19 +562,23 @@ pub fn record_unified_rate_limit(snapshot: &UnifiedRateLimitSnapshot, request_id
     // books against — Console reports API-key traffic only. Anthropic's own
     // utilization meter is then the one number about this account that the
     // proxy did not compute itself, and it lived only in a Prometheus gauge,
-    // which holds the present value and no history. Logged here on change so a
-    // window's consumption can be set beside the tokens the books recorded
-    // over the same window. Changes arrive in roughly 1% steps, so this is a
-    // handful of lines an hour, not one per request.
+    // which holds the present value and no history. Log utilization changes
+    // and reset changes so a window's consumption can be set beside the tokens
+    // the books recorded over the same window, and so reset cycles remain
+    // identifiable even when utilization happens to match across a reset.
+    // Utilization changes arrive in roughly 1% steps, so this is a handful of
+    // lines an hour, not one per request.
     for w in &snapshot.windows {
         let Some(util) = w.utilization else {
             continue;
         };
-        static LAST: OnceLock<std::sync::Mutex<std::collections::HashMap<String, f64>>> =
-            OnceLock::new();
+        type WindowLastSeen =
+            std::sync::Mutex<std::collections::HashMap<String, (f64, Option<i64>)>>;
+        static LAST: OnceLock<WindowLastSeen> = OnceLock::new();
         let last = LAST.get_or_init(Default::default);
+        let observation = (util, w.reset);
         let changed = match last.lock() {
-            Ok(mut seen) => seen.insert(w.window.clone(), util) != Some(util),
+            Ok(mut seen) => seen.insert(w.window.clone(), observation) != Some(observation),
             // A poisoned lock must not cost us the sample; log it and move on.
             Err(_) => true,
         };
@@ -586,7 +590,7 @@ pub fn record_unified_rate_limit(snapshot: &UnifiedRateLimitSnapshot, request_id
                 utilization = util,
                 reset_unix = w.reset.unwrap_or(0),
                 status = w.status.as_deref().unwrap_or(""),
-                "anthropic's own meter for this subscription window moved"
+                "anthropic's own subscription meter sample for this window changed"
             );
         }
     }

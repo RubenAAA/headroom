@@ -160,6 +160,8 @@ pub(super) fn intern_dispatch_strategy(strategy: &str) -> Option<&'static str> {
         STRATEGY_DIFF_COMPRESSOR,
         STRATEGY_CODE_COMPRESSOR,
         STRATEGY_CONFIG_LOSSLESS,
+        STRATEGY_LOSSLESS_LOG,
+        STRATEGY_LOSSLESS_SEARCH,
         STRATEGY_KOMPRESS,
         STRATEGY_EMBEDDED_JSON,
         STRATEGY_JSON_MINIFIER,
@@ -298,6 +300,13 @@ pub(super) fn dispatch_compressor_uncached(
         ContentType::BuildOutput => {
             let (result, _stats) = log_compressor().compress(text, DEFAULT_BIAS);
             if result.compressed == result.original {
+                let folded = crate::transforms::lossless_compaction::compact_lossless(text, "log");
+                if folded.len() < text.len() {
+                    return DispatchResult::Compressed {
+                        strategy: STRATEGY_LOSSLESS_LOG,
+                        compressed: folded,
+                    };
+                }
                 return DispatchResult::NoOp {
                     content_type: content_type.as_str(),
                     declined_by: None,
@@ -310,7 +319,15 @@ pub(super) fn dispatch_compressor_uncached(
         }
         ContentType::SearchResults => {
             let (result, _stats) = search_compressor().compress(text, EMPTY_QUERY, DEFAULT_BIAS);
-            if result.compressed == result.original {
+            if result.compressed == result.original || result.compressed.len() >= text.len() {
+                let folded =
+                    crate::transforms::lossless_compaction::compact_lossless(text, "search");
+                if folded.len() < text.len() {
+                    return DispatchResult::Compressed {
+                        strategy: STRATEGY_LOSSLESS_SEARCH,
+                        compressed: folded,
+                    };
+                }
                 return DispatchResult::NoOp {
                     content_type: content_type.as_str(),
                     declined_by: None,
@@ -661,6 +678,8 @@ mod dispatch_cache_tests {
             STRATEGY_DIFF_COMPRESSOR,
             STRATEGY_CODE_COMPRESSOR,
             STRATEGY_CONFIG_LOSSLESS,
+            STRATEGY_LOSSLESS_LOG,
+            STRATEGY_LOSSLESS_SEARCH,
             STRATEGY_KOMPRESS,
             STRATEGY_EMBEDDED_JSON,
             STRATEGY_JSON_MINIFIER,

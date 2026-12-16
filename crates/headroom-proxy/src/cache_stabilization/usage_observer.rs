@@ -245,12 +245,13 @@ struct PendingRequest {
     /// forward path. Parked so the response side can price the saving against
     /// the billed usage that comes back — see [`UsageObserver::complete`].
     compression: Option<(u64, u64)>,
-    /// Body size the client sent, before any transform. The denominator of the
-    /// ground-truth ledger: work requested, measured before the proxy touches
-    /// it and therefore not something the proxy can flatter.
+    /// Body size the client sent, before any transform.
     client_request_bytes: Option<u64>,
     /// Body size actually put on the wire.
     forwarded_request_bytes: Option<u64>,
+    /// Base64 image payload bytes `(client, forwarded)`, stripped when scaling
+    /// wire bytes to tokens for `vs_stock`.
+    image_b64_bytes: Option<(u64, u64)>,
     /// Which compression arm this turn ran under, so an on/off comparison is a
     /// query rather than an argument.
     compression_mode: Option<&'static str>,
@@ -568,6 +569,7 @@ impl UsageObserver {
                 compression: None,
                 client_request_bytes: None,
                 forwarded_request_bytes: None,
+                image_b64_bytes: None,
                 compression_mode: None,
                 prefix,
                 billed_totals: None,
@@ -782,6 +784,14 @@ impl UsageObserver {
             pending.client_request_bytes = Some(client_bytes);
             pending.forwarded_request_bytes = Some(forwarded_bytes);
             pending.compression_mode = Some(compression_mode);
+        }
+    }
+
+    /// Record `(client, forwarded)` base64 image payload bytes for `vs_stock` scaling.
+    pub fn note_image_b64_bytes(&self, request_id: &str, client: u64, forwarded: u64) {
+        let mut inner = self.lock();
+        if let Some(pending) = inner.pending.get_mut(request_id) {
+            pending.image_b64_bytes = Some((client, forwarded));
         }
     }
 
@@ -1975,7 +1985,7 @@ impl UsageObserver {
                         usage.input_tokens,
                         usage.cache_read_input_tokens,
                         usage.cache_creation_input_tokens,
-                        usage.cache_ttl,
+                        prev.effective_ttl.unwrap_or(usage.cache_ttl),
                     ),
                     prev.cache_read_input_tokens
                         .saturating_add(prev.cache_creation_input_tokens),
@@ -2032,6 +2042,10 @@ impl UsageObserver {
             // then so a turn that never reaches the stock arm (empty
             // prompt) leaves a rebuild, never a phantom hit.
             stock_footprint: 0,
+            effective_ttl: turn::effective_ttl_for_turn(
+                pending.forward_markers.as_deref(),
+                usage.cache_write_ttl_split,
+            ),
         };
         // Index of the record just stored, carried out so the stock arm
         // can file this turn's footprint on the stream it priced.
@@ -2260,26 +2274,14 @@ impl UsageObserver {
         let ours_prompt =
             usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens;
         if ours_prompt > 0 && pending.stock_eligible {
-            // Bytes to tokens by proportion, either direction. Both numbers
-            // are the same kind of JSON measured at the same place, so the
-            // ratio carries over even though neither side is a token count.
-            // Injections can make the forwarded body larger than what the
-            // client sent; scaling down there is the same assumption as
-            // scaling up for compression, and what keeps the arm symmetric.
-            // (The fresh tail below is still shared unscaled, so an
-            // injection into the tail overstates stock slightly — the
-            // injected fresh bytes are unseparated here.)
-            let stock_prompt = match (
+            // Bytes to tokens by proportion (excluding base64 image payloads,
+            // which bill by pixel dimensions rather than wire bytes).
+            let stock_prompt = keys::scale_by_wire_bytes(
+                ours_prompt,
                 pending.client_request_bytes,
                 pending.forwarded_request_bytes,
-            ) {
-                (Some(sent), Some(fwd)) if fwd > 0 => {
-                    ((ours_prompt as f64) * (sent as f64) / (fwd as f64)).round() as u64
-                }
-                // No wire sizes to scale by: the stock client would have
-                // sent what we sent.
-                _ => ours_prompt,
-            };
+                pending.image_b64_bytes,
+            );
 
             // This stream's own prior footprint: sibling streams sharing one
             // conversation key (a main loop and its subagent fork) must not
@@ -2323,16 +2325,12 @@ impl UsageObserver {
             let stock_read = if stock_kept {
                 prior.min(stock_cacheable)
             } else if continued_unseen {
-                let read = usage.cache_read_input_tokens;
-                let scaled = match (
+                let scaled = keys::scale_by_wire_bytes(
+                    usage.cache_read_input_tokens,
                     pending.client_request_bytes,
                     pending.forwarded_request_bytes,
-                ) {
-                    (Some(sent), Some(fwd)) if fwd > 0 => {
-                        ((read as f64) * (sent as f64) / (fwd as f64)).round() as u64
-                    }
-                    _ => read,
-                };
+                    pending.image_b64_bytes,
+                );
                 scaled.min(stock_cacheable)
             } else {
                 0
@@ -3470,6 +3468,7 @@ mod tests {
             markers: None,
             forward_model: None,
             stock_footprint: read + creation,
+            effective_ttl: None,
         }
     }
 
@@ -4302,24 +4301,7 @@ mod tests {
             let mut inner = obs.lock();
             inner.conversations.put(
                 "conv-drift".to_string(),
-                vec![TurnRecord {
-                    cache_read_input_tokens: 10_000,
-                    cache_creation_input_tokens: 2_000,
-                    at: SystemTime::now(),
-                    forwarded_request_bytes: None,
-                    msgs: None,
-                    diverged: false,
-                    had_continuation: false,
-                    previous_boundary: None,
-                    head: None,
-                    head_model: None,
-                    head_system: None,
-                    head_tools: None,
-                    beta: None,
-                    markers: None,
-                    forward_model: None,
-                    stock_footprint: 12_000,
-                }],
+                vec![prev(10_000, 2_000, Duration::ZERO)],
             );
         }
         // Drift dims present → the detector saw bytes move.
@@ -4351,24 +4333,11 @@ mod tests {
             let mut inner = obs.lock();
             inner.conversations.put(
                 "conv-ttl2".to_string(),
-                vec![TurnRecord {
-                    cache_read_input_tokens: 10_000,
-                    cache_creation_input_tokens: 2_000,
-                    at: SystemTime::now() - (ANTHROPIC_CACHE_TTL + Duration::from_secs(10)),
-                    forwarded_request_bytes: None,
-                    msgs: None,
-                    diverged: false,
-                    had_continuation: false,
-                    previous_boundary: None,
-                    head: None,
-                    head_model: None,
-                    head_system: None,
-                    head_tools: None,
-                    beta: None,
-                    markers: None,
-                    forward_model: None,
-                    stock_footprint: 12_000,
-                }],
+                vec![prev(
+                    10_000,
+                    2_000,
+                    ANTHROPIC_CACHE_TTL + Duration::from_secs(10),
+                )],
             );
         }
         obs.begin_request("m-t9", "conv-ttl2".into(), None, None, None);
@@ -4400,24 +4369,11 @@ mod tests {
             let mut inner = obs.lock();
             inner.conversations.put(
                 "conv-ttl".to_string(),
-                vec![TurnRecord {
-                    cache_read_input_tokens: 10_000,
-                    cache_creation_input_tokens: 2_000,
-                    at: SystemTime::now() - (ANTHROPIC_CACHE_TTL + Duration::from_secs(10)),
-                    forwarded_request_bytes: None,
-                    msgs: None,
-                    diverged: false,
-                    had_continuation: false,
-                    previous_boundary: None,
-                    head: None,
-                    head_model: None,
-                    head_system: None,
-                    head_tools: None,
-                    beta: None,
-                    markers: None,
-                    forward_model: None,
-                    stock_footprint: 12_000,
-                }],
+                vec![prev(
+                    10_000,
+                    2_000,
+                    ANTHROPIC_CACHE_TTL + Duration::from_secs(10),
+                )],
             );
         }
         obs.begin_request("m-t1", "conv-ttl".into(), None, None, None);

@@ -709,13 +709,15 @@ mod tests {
             })
             .collect();
         let big = big.trim_end().to_string();
+        // Non-read tool (`Grep`): file reads (`Read`) are protected from
+        // cross-turn dedup folding (upstream `5f9896339`).
         let messages = vec![
             json!({"role": "assistant", "content": [
-                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/a.py"}}]}),
+                {"type": "tool_use", "id": "t1", "name": "Grep", "input": {"pattern": "shared"}}]}),
             json!({"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": "t1", "content": big}]}),
             json!({"role": "assistant", "content": [
-                {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": "/a.py"}}]}),
+                {"type": "tool_use", "id": "t2", "name": "Grep", "input": {"pattern": "shared"}}]}),
             json!({"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": "t2", "content": big}]}),
         ];

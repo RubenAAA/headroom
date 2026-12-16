@@ -97,6 +97,10 @@ pub struct RequestOutcome {
     /// `None` on paths that do not distinguish (frozen-prefix providers,
     /// whose `tokens_saved` is already novel-only).
     pub conversation_tokens_saved: Option<i64>,
+    /// Subset of `tokens_saved` that an earlier turn of this conversation
+    /// already removed and is now replayed as cached prefix (upstream
+    /// `7499ff421`). Priced read-first rather than as live-zone input.
+    pub replayed_tokens_saved: i64,
     /// The caller pays per token (an API key) rather than drawing on a
     /// subscription; the savings ledger files the row under `billing: api`.
     pub pays_per_token: bool,
@@ -268,7 +272,9 @@ impl RequestOutcome {
     /// A zero input rate (free tier) prices to 0.0 through the normal mix
     /// math, and pairs with the `"free"` basis above — not a missing price.
     pub fn compression_savings_cost_usd_for(&self, tokens_saved: i64) -> f64 {
-        self.price_removed(tokens_saved, false)
+        let replayed = self.replayed_tokens_saved.clamp(0, tokens_saved.max(0));
+        let novel = (tokens_saved - replayed).max(0);
+        self.price_removed(novel, false) + self.price_removed(replayed, true)
     }
 
     /// Dollar counterfactual for removed PREFIX tokens: tool schemas that
@@ -348,7 +354,9 @@ impl RequestOutcome {
     /// 5h subscription window instead of dollars. `None` when the model does
     /// not draw on the Claude subscription meter.
     pub fn compression_savings_meter_pct_for(&self, tokens_saved: i64) -> Option<f64> {
-        self.meter_removed(tokens_saved, false)
+        let replayed = self.replayed_tokens_saved.clamp(0, tokens_saved.max(0));
+        let novel = (tokens_saved - replayed).max(0);
+        Some(self.meter_removed(novel, false)? + self.meter_removed(replayed, true)?)
     }
 
     pub fn tool_schema_savings_meter_pct_for(&self, tokens_saved: i64) -> Option<f64> {
@@ -578,6 +586,7 @@ impl RequestOutcome {
             optimized_tokens: p.optimized_tokens,
             output_tokens: p.output_tokens,
             tokens_saved: p.tokens_saved,
+            replayed_tokens_saved: 0,
             conversation_key: p.conversation_key,
             conversation_tokens_saved: p.conversation_tokens_saved,
             pays_per_token: p.pays_per_token,
@@ -783,8 +792,11 @@ pub fn emit_request_outcome<S: OutcomeSink + ?Sized>(sink: &S, outcome: &Request
             outcome.conversation_tokens_saved,
         )
         .unwrap_or(outcome.tokens_saved);
+    let replayed_tokens_saved =
+        (outcome.tokens_saved - novel_tokens_saved).clamp(0, outcome.tokens_saved.max(0));
     // The accumulation sinks book through one adjusted view; the ledger
-    // event, request log, and PERF line keep the wire truth.
+    // event keeps the wire token total while tagging `replayed_tokens_saved`
+    // so the replayed share prices as cached prefix (upstream `7499ff421`).
     let booked;
     let booked_outcome = if novel_tokens_saved == outcome.tokens_saved {
         outcome
@@ -794,6 +806,16 @@ pub fn emit_request_outcome<S: OutcomeSink + ?Sized>(sink: &S, outcome: &Request
             ..outcome.clone()
         };
         &booked
+    };
+    let ledger_view;
+    let ledger_outcome = if replayed_tokens_saved == outcome.replayed_tokens_saved {
+        outcome
+    } else {
+        ledger_view = RequestOutcome {
+            replayed_tokens_saved,
+            ..outcome.clone()
+        };
+        &ledger_view
     };
 
     sink.record_request(booked_outcome); // 1
@@ -812,7 +834,7 @@ pub fn emit_request_outcome<S: OutcomeSink + ?Sized>(sink: &S, outcome: &Request
         || outcome.routed_from_model.is_some()
         || outcome.new_input_tokens().is_some()
     {
-        sink.record_savings_ledger(outcome);
+        sink.record_savings_ledger(ledger_outcome);
     }
     sink.record_tokens(booked_outcome); // 2
     sink.log_request(outcome); // 3
@@ -1503,5 +1525,42 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(shrank.tokens_inflated(), 0);
+    }
+
+    /// Upstream `7499ff421`: savings replayed from earlier turns price as cached
+    /// prefix (read-first) rather than fresh/write live-zone input.
+    #[test]
+    fn replayed_savings_price_as_cached_prefix_not_live_zone() {
+        let warm_replayed = RequestOutcome {
+            model: "claude-opus-4-6".into(),
+            tokens_saved: 8_400,
+            replayed_tokens_saved: 5_600,
+            cache_read_tokens: 50_000,
+            cache_write_tokens: 2_800,
+            uncached_input_tokens: 10,
+            ..Default::default()
+        };
+        let warm_novel_only = RequestOutcome {
+            tokens_saved: 2_800,
+            replayed_tokens_saved: 0,
+            ..warm_replayed.clone()
+        };
+        let replayed_part = warm_replayed.tool_schema_savings_cost_usd_for(5_600);
+        let expected = warm_novel_only.compression_savings_cost_usd() + replayed_part;
+        assert!(
+            (warm_replayed.compression_savings_cost_usd() - expected).abs() < 1e-12,
+            "got {}, expected {}",
+            warm_replayed.compression_savings_cost_usd(),
+            expected
+        );
+        // Must be dramatically less than pricing all 8,400 as fresh/write.
+        let unsplit = RequestOutcome {
+            replayed_tokens_saved: 0,
+            ..warm_replayed.clone()
+        };
+        assert!(
+            warm_replayed.compression_savings_cost_usd()
+                < unsplit.compression_savings_cost_usd() * 0.5
+        );
     }
 }

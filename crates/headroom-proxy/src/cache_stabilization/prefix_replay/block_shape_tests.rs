@@ -1225,3 +1225,85 @@ fn an_assistant_tail_is_never_a_side_errand() {
 fn an_empty_conversation_is_not_a_side_errand() {
     assert!(!is_side_errand(&[]));
 }
+
+#[test]
+fn stopping_condition_eval_tail_is_detected_and_never_cached() {
+    let msgs = vec![
+        json!({"role": "user", "content": [{"type": "text", "text": "opener"}]}),
+        json!({"role": "assistant", "content": [{"type": "text", "text": "answer"}]}),
+        json!({"role": "user", "content": [{"type": "text", "text": "next step"}]}),
+        json!({"role": "assistant", "content": [{"type": "text", "text": "done"}]}),
+        json!({
+            "role": "user",
+            "content": [{
+                "type": "text",
+                "text": "Based on the conversation transcript above, has the following stopping condition been satisfied? Answer based on transcript."
+            }]
+        }),
+    ];
+    assert!(is_ephemeral_eval_tail(&msgs));
+    let (out, placed) = place_tail_cache_breakpoints(msgs, 2, false);
+    assert_eq!(placed, 2);
+    // Final ephemeral eval message must NOT hold cache_control.
+    assert!(out[4]["content"][0].get("cache_control").is_none());
+    // Breakpoints seal strictly before it, landing on messages 2 and 3.
+    assert!(out[3]["content"][0].get("cache_control").is_some());
+    assert!(out[2]["content"][0].get("cache_control").is_some());
+}
+
+#[test]
+fn large_jump_anchors_one_tail_slot_on_warm_replayed_boundary() {
+    let mut msgs = Vec::new();
+    for i in 0..40 {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        msgs.push(json!({"role": role, "content": [{"type": "text", "text": format!("msg {i}")}]}));
+    }
+    // Replayed prefix ended at message 10 (10 messages: 0..10), jump is 30 blocks >= 18.
+    let (out, placed) = place_tail_cache_breakpoints_with_anchor(msgs.clone(), 2, false, Some(10));
+    assert_eq!(placed, 2);
+    assert!(out[39]["content"][0].get("cache_control").is_some());
+    assert!(
+        out[9]["content"][0].get("cache_control").is_some(),
+        "second tail slot must anchor on the warm replayed tail (m9)"
+    );
+    assert!(out[38]["content"][0].get("cache_control").is_none());
+
+    // Small jump (<18 blocks): keeps normal [m39, m38] tail placement.
+    let (small, placed_small) = place_tail_cache_breakpoints_with_anchor(msgs, 2, false, Some(34));
+    assert_eq!(placed_small, 2);
+    assert!(small[39]["content"][0].get("cache_control").is_some());
+    assert!(small[38]["content"][0].get("cache_control").is_some());
+    assert!(small[33]["content"][0].get("cache_control").is_none());
+}
+
+#[test]
+fn forwarded_system_digest_ignores_cron_billing_header_churn_but_keeps_subagent_distinct() {
+    let normal = json!([
+        {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.348.abc; cc_entrypoint=cli;"},
+        {"type": "text", "text": "You are Claude Code."}
+    ]);
+    let cron = json!([
+        {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.348.def; cc_entrypoint=cli; cc_workload=cron;"},
+        {"type": "text", "text": "You are Claude Code."}
+    ]);
+    let subagent = json!([
+        {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.348.abc; cc_entrypoint=cli; cc_is_subagent=true;"},
+        {"type": "text", "text": "You are Claude Code."}
+    ]);
+    let different_prompt = json!([
+        {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.348.abc; cc_entrypoint=cli;"},
+        {"type": "text", "text": "You are a different agent."}
+    ]);
+    assert_eq!(
+        forwarded_system_digest(Some(&normal)),
+        forwarded_system_digest(Some(&cron))
+    );
+    assert_ne!(
+        forwarded_system_digest(Some(&normal)),
+        forwarded_system_digest(Some(&subagent))
+    );
+    assert_ne!(
+        forwarded_system_digest(Some(&normal)),
+        forwarded_system_digest(Some(&different_prompt))
+    );
+}

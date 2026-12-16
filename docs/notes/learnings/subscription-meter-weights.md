@@ -53,3 +53,29 @@ a hypothesis the meter was tested against.
   API's 0.1x and 2.0x. The same change prices a conversation the observer
   lost to a proxy restart at par: a full stock rebuild there had been about
   a fifth of the claimed saving.
+
+## Refit 2026-12-09 (first measured 5m write weight)
+
+- **Window:** 2026-11-22 to 2026-12-09 across all five proxy logs. 32,161
+  turns, 1,468 utilization samples; 945 segments over 37 5h windows (946%
+  meter rise), including 17.8M `opus.w5` and 59.7M `opus.w1h` tokens from
+  `--subagent-5m-ttl`.
+- **Free NNLS fit (4.4% window abs error; 300-window bootstrap 5%–95% CI):**
+
+  | 5h meter % per 1M tokens | Opus (Dec 2026) | 5%–95% CI |
+  |---|---|---|
+  | fresh input | 2.04 | 1.37–2.66 |
+  | 5m cache write | 2.70 | 2.48–3.16 |
+  | 1h cache write | 3.40 | 3.25–3.59 |
+  | cache read | 0.081 | 0.077–0.084 |
+  | output | 15.4 | 14.8–16.1 |
+
+- **5m vs 1h settled:** `opus.w5` is genuinely cheaper than `opus.w1h` (non-overlapping
+  5%–95% CIs, saving ~0.70% of a 5h window per 1M tokens written), so
+  `--subagent-5m-ttl` and skipping 1h on one-shot unmarked calls save real
+  quota. The measured 5m/1h ratio is **0.794** (`+26%` 1h premium), not the
+  API's **0.625** (`+60%` premium) that `vs_stock` previously assumed.
+  Sonnet had too little 5m mass (0.7M) to fit freely and keeps its Oct
+  rates with the measured 0.794 5m/1h ratio.
+- **Applied 2026-12-09:** `headroom_core::meter_weights::OPUS` and
+  `WRITE_5M_OF_1H` updated to this fit.

@@ -417,7 +417,7 @@ pub(super) fn observe_recache_cost(
     let list = pricing.input_rate(long);
     let write_5m = pricing.cache_write_rate(long).unwrap_or(list);
     let wrote_1h = usage.cache_write_ttl_split.is_some_and(|(_, h1)| h1 > 0)
-        || usage.cache_ttl >= Duration::from_secs(3600);
+        || (usage.cache_write_ttl_split.is_none() && usage.cache_ttl >= Duration::from_secs(3600));
     let write = if wrote_1h {
         pricing.cache_write_1h_rate(long).unwrap_or(write_5m)
     } else {

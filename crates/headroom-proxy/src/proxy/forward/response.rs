@@ -41,6 +41,7 @@ pub(crate) async fn resolve_ccr_memory_rounds(
     let mut ccr_round_usage = CcrRoundUsage::default();
     let answered = body_bytes.clone();
     let continuation_client = ContinuationClient::from(upstream_client.clone());
+    let mut alternation_budget_exhausted = true;
     for _ in 0..MAX_RESOLVER_ALTERNATIONS {
         let before = body_bytes.clone();
 
@@ -107,7 +108,41 @@ pub(crate) async fn resolve_ccr_memory_rounds(
         }
 
         if body_bytes == before {
+            alternation_budget_exhausted = false;
             break;
+        }
+    }
+    // As on the streamed path, the last memory continuation can return a
+    // retrieval after CCR already ran in that pass. Resolve it locally before
+    // returning a proxy-owned tool call to a client that cannot run it.
+    if alternation_budget_exhausted
+        && state.config.ccr_handle_responses
+        && let Some(offload) = state.ctx_offload.as_ref()
+    {
+        let ccr_provider = if path_for_log.contains("/v1/messages") {
+            Some("anthropic")
+        } else if path_for_log.contains("/v1/chat/completions") {
+            Some("openai")
+        } else if path_for_log.contains("/v1/responses") {
+            Some("openai_responses")
+        } else {
+            None
+        };
+        if let Some(ccr_provider) = ccr_provider {
+            let ccr_store = offload.store.ccr();
+            let ccr_stores = offload.store.stores();
+            body_bytes = crate::proxy::splice_residual_ccr_calls_in_place(
+                &body_bytes,
+                continuation_base,
+                ccr_store.as_ref(),
+                Some(&ccr_stores),
+                &state.config,
+                request_id,
+                outgoing_headers,
+                ccr_provider,
+                None,
+            )
+            .await;
         }
     }
     // A resolved turn is the last continuation's message, not the one
@@ -656,8 +691,15 @@ impl ResponseStreamCtx<'_> {
             .and_then(|h| h.get("anthropic-beta"))
             .and_then(|v| v.to_str().ok());
         let scope = guard::credential_scope_from_headers(outgoing_headers);
-        let armed =
-            guard::stream_guard_for(Some(&model), outbound_beta, client_beta, &scope, request_id)?;
+        let declared_limit = guard::declared_context_limit_from_headers(headers_snapshot);
+        let armed = guard::stream_guard_for(
+            Some(&model),
+            outbound_beta,
+            client_beta,
+            &scope,
+            declared_limit,
+            request_id,
+        )?;
         tracing::debug!(
             request_id = %request_id,
             event = "context_guard_armed",
@@ -855,7 +897,7 @@ pub(crate) async fn assemble_response_stream(
     )
 }
 
-pub(crate) fn build_outcome_context(
+pub(crate) async fn build_outcome_context(
     buffered: &bytes::Bytes,
     endpoint: compression::CompressibleEndpoint,
     headers_snapshot: &Option<HeaderMap>,
@@ -871,103 +913,122 @@ pub(crate) fn build_outcome_context(
         proactive_expansion_applied,
     } = totals;
     // Build OutcomeContext for emit_request_outcome at SSE stream close.
-    // Re-parses `buffered` for model/num_messages (cheap, happens once).
-    {
-        let parsed_body: serde_json::Value = serde_json::from_slice(buffered).unwrap_or_default();
-        let model = parsed_body
-            .get("model")
-            .and_then(|m| m.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-        let provider_label = match endpoint {
-            compression::CompressibleEndpoint::AnthropicMessages => "anthropic",
-            compression::CompressibleEndpoint::OpenAiChatCompletions => "openai_chat",
-            compression::CompressibleEndpoint::OpenAiResponses => "openai_responses",
-        };
-        let num_messages = message_array_length(buffered, endpoint).unwrap_or(0);
+    // Offload JSON parse + waste_signals_for_request (which tokenizes every
+    // message in the body) to Tokio's blocking pool so large requests do not
+    // stall the async runtime worker thread (upstream `2b0e98f58`).
+    let buffered_for_task = buffered.clone();
+    let header_session_id = headers_snapshot.as_ref().and_then(|headers| {
+        headers
+            .get("conversation_id")
+            .or_else(|| headers.get("session_id"))
+            .or_else(|| headers.get("x-headroom-session-id"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    });
+    let hdrs: std::collections::HashMap<String, String> = headers_snapshot
+        .as_ref()
+        .map(|h| {
+            h.iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|val| (k.as_str().to_lowercase(), val.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let project_root_override = state.config.memory_project_root.clone();
 
-        // Resolve project from headers + the working directory the client
-        // stated last (upstream `3f3cf19e`). Claude Code states it in a user
-        // message, not `system`, so a system-only read labelled every turn
-        // with the fallback project.
-        let system_prompt = crate::memory::router::extract_project_prompt(&parsed_body);
-        let hdrs = headers_snapshot
-            .as_ref()
-            .map(|h| {
-                h.iter()
-                    .filter_map(|(k, v)| {
-                        v.to_str()
-                            .ok()
-                            .map(|val| (k.as_str().to_lowercase(), val.to_string()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let project_ctx = crate::memory::router::RequestContext {
-            headers: hdrs,
-            system_prompt,
-            base_user_id: String::new(),
-            project_root_override: state.config.memory_project_root.clone(),
-        };
-        let project = crate::memory::router::ProjectResolver::resolve(&project_ctx)
-            .map(|(key, _display)| key);
+    let (model, num_messages, project, waste_signals, conversation_key) =
+        tokio::task::spawn_blocking(move || {
+            let parsed_body: serde_json::Value =
+                serde_json::from_slice(&buffered_for_task).unwrap_or_default();
+            let model = parsed_body
+                .get("model")
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let num_messages = message_array_length(&buffered_for_task, endpoint).unwrap_or(0);
 
-        // Set thread-local project context for downstream modules
-        // (compression feedback, audit, output shaping).
-        crate::project_context::set_current_project(project.as_deref());
+            // Resolve project from headers + the working directory the client
+            // stated last (upstream `3f3cf19e`). Claude Code states it in a user
+            // message, not `system`, so a system-only read labelled every turn
+            // with the fallback project.
+            let system_prompt = crate::memory::router::extract_project_prompt(&parsed_body);
+            let project_ctx = crate::memory::router::RequestContext {
+                headers: hdrs,
+                system_prompt,
+                base_user_id: String::new(),
+                project_root_override,
+            };
+            let project = crate::memory::router::ProjectResolver::resolve(&project_ctx)
+                .map(|(key, _display)| key);
 
-        // Taken before the struct literal moves `model`.
-        let model_for_waste = model.clone();
-
-        OutcomeContext {
-            sink: Arc::new(ProxyOutcomeSink {
-                cost_tracker: state.cost_tracker.clone(),
-                savings_tracker: state.savings_tracker.clone(),
-                request_logger: state.request_logger.clone(),
-            }),
-            model,
-            provider: provider_label.to_string(),
-            tags,
-            client: None,
-            project,
-            // Keep PERF savings scoped to the compression dispatcher. CTX
-            // offload has its own per-request accounting below; folding it
-            // into this field makes a prior offload re-application look like
-            // compression savings and can re-emit a conversation-sized value.
-            original_tokens: compress_tokens_before,
-            tokens_saved: compress_tokens_saved,
-            transforms_applied: compress_strategies.to_vec(),
-            num_messages: num_messages as i64,
-            total_latency_ms: start.elapsed().as_millis() as f64,
-            // Set once compression has run; see the `stage_timer.record`
-            // call below.
-            overhead_ms: 0.0,
-            started_at: *start,
-            waste_signals: waste_signals_for_request(&parsed_body, &model_for_waste),
-            proactive_expansion_applied,
-            // Filled in at the send point, where the final body exists.
-            wire_bytes: None,
-            forwarded_tokens_estimate: 0,
-            upstream_attempts: 1,
-            // Derived from the client's own body, before compression:
-            // a rewritten first user message must not move the key
-            // mid-conversation. `None` on every shape but
-            // whole-transcript `/v1/responses`, where the booked
-            // per-turn diff is the conversation's running total.
-            conversation_key: headroom_core::conversation_savings::savings_conversation_key(
+            let waste_signals = waste_signals_for_request(&parsed_body, &model);
+            let conversation_key = headroom_core::conversation_savings::savings_conversation_key(
                 &parsed_body,
-                headers_snapshot.as_ref().and_then(|headers| {
-                    headers
-                        .get("conversation_id")
-                        .or_else(|| headers.get("session_id"))
-                        .or_else(|| headers.get("x-headroom-session-id"))
-                        .and_then(|v| v.to_str().ok())
-                }),
-            ),
-            pays_per_token: headers_snapshot
-                .as_ref()
-                .is_some_and(headroom_core::auth_mode::pays_per_token),
-        }
+                header_session_id.as_deref(),
+            );
+            (
+                model,
+                num_messages,
+                project,
+                waste_signals,
+                conversation_key,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| ("unknown".to_string(), 0, None, None, None));
+
+    let provider_label = match endpoint {
+        compression::CompressibleEndpoint::AnthropicMessages => "anthropic",
+        compression::CompressibleEndpoint::OpenAiChatCompletions => "openai_chat",
+        compression::CompressibleEndpoint::OpenAiResponses => "openai_responses",
+    };
+
+    // Set thread-local project context for downstream modules
+    // (compression feedback, audit, output shaping).
+    crate::project_context::set_current_project(project.as_deref());
+
+    OutcomeContext {
+        sink: Arc::new(ProxyOutcomeSink {
+            cost_tracker: state.cost_tracker.clone(),
+            savings_tracker: state.savings_tracker.clone(),
+            request_logger: state.request_logger.clone(),
+        }),
+        model,
+        provider: provider_label.to_string(),
+        tags,
+        client: None,
+        project,
+        // Keep PERF savings scoped to the compression dispatcher. CTX
+        // offload has its own per-request accounting below; folding it
+        // into this field makes a prior offload re-application look like
+        // compression savings and can re-emit a conversation-sized value.
+        original_tokens: compress_tokens_before,
+        tokens_saved: compress_tokens_saved,
+        transforms_applied: compress_strategies.to_vec(),
+        num_messages: num_messages as i64,
+        total_latency_ms: start.elapsed().as_millis() as f64,
+        // Set once compression has run; see the `stage_timer.record`
+        // call below.
+        overhead_ms: 0.0,
+        started_at: *start,
+        waste_signals,
+        proactive_expansion_applied,
+        // Filled in at the send point, where the final body exists.
+        wire_bytes: None,
+        forwarded_tokens_estimate: 0,
+        upstream_attempts: 1,
+        // Derived from the client's own body, before compression:
+        // a rewritten first user message must not move the key
+        // mid-conversation. `None` on every shape but
+        // whole-transcript `/v1/responses`, where the booked
+        // per-turn diff is the conversation's running total.
+        conversation_key,
+        pays_per_token: headers_snapshot
+            .as_ref()
+            .is_some_and(headroom_core::auth_mode::pays_per_token),
     }
 }
 
@@ -1443,15 +1504,20 @@ where
                             .and_then(|h| h.get("anthropic-beta"))
                             .and_then(|v| v.to_str().ok());
                         let scope = guard::credential_scope_from_headers(outgoing_headers);
-                        if let Some((believed, effective)) =
-                            guard::guard_limits_for(&model, outbound_beta, client_beta, &scope)
-                            && let Some(nudged) = guard::nudge_response_usage(
-                                &body_bytes,
-                                believed,
-                                effective,
-                                request_id,
-                            )
-                        {
+                        let declared_limit =
+                            guard::declared_context_limit_from_headers(headers_snapshot.as_ref());
+                        if let Some((believed, effective)) = guard::guard_limits_for(
+                            &model,
+                            outbound_beta,
+                            client_beta,
+                            &scope,
+                            declared_limit,
+                        ) && let Some(nudged) = guard::nudge_response_usage(
+                            &body_bytes,
+                            believed,
+                            effective,
+                            request_id,
+                        ) {
                             body_bytes = nudged;
                         }
                     }

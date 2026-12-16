@@ -467,8 +467,9 @@ U=$(jq -r .exhausted_until "$T/quota/antigravity.json")
 [[ $(stat -c %a "$T/quota/antigravity.json") == 600 ]] || fail "antigravity.json is not mode 600"
 ok "an agy 429 in the tool output records the reset"
 
+# shellcheck disable=SC2088
 for c in "agy -p hi" "cd /r && agy --print-timeout 0 -p=x > out 2>&1" "FOO=1 nohup agy -p x" \
-         "bash -c 'sleep 1; cd /r && agy -p x'" "~/.local/bin/agy -p x"; do
+         "bash -c 'sleep 1; cd /r && agy -p x'" '~/.local/bin/agy -p x'; do
   qg "$(bashpre "$c")"
   [[ $RC -eq 2 && $OUT == "Antigravity quota exhausted until "* ]] || fail "agy run not refused: $c (rc=$RC)"
 done

@@ -959,3 +959,64 @@ fn python_function_body_keeps_each_line_once() {
         r.compressed
     );
 }
+
+#[test]
+fn exported_and_abstract_ts_classes_compress_methods() {
+    let code = concat!(
+        "export abstract class BaseService {\n",
+        "    abstract id(): string;\n",
+        "    run(): number {\n",
+        "        const a = 1;\n",
+        "        const b = 2;\n",
+        "        const c = 3;\n",
+        "        const d = 4;\n",
+        "        const e = 5;\n",
+        "        const f = 6;\n",
+        "        const g = 7;\n",
+        "        const h = 8;\n",
+        "        return a + b + c + d + e + f + g + h;\n",
+        "    }\n",
+        "}\n",
+        "export class ConcreteService extends BaseService {\n",
+        "    id(): string { return 'c'; }\n",
+        "    work(): number {\n",
+        "        const x1 = 10;\n",
+        "        const x2 = 20;\n",
+        "        const x3 = 30;\n",
+        "        const x4 = 40;\n",
+        "        const x5 = 50;\n",
+        "        const x6 = 60;\n",
+        "        const x7 = 70;\n",
+        "        const x8 = 80;\n",
+        "        return x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8;\n",
+        "    }\n",
+        "}\n",
+        "export class OneLine { ok(): number { return 1; } }\n",
+    );
+    let r = small_body_compressor("typescript", 4).compress(code);
+    assert_eq!(
+        r.compressed
+            .matches("export abstract class BaseService")
+            .count(),
+        1,
+        "{}",
+        r.compressed
+    );
+    assert_eq!(
+        r.compressed.matches("export class ConcreteService").count(),
+        1,
+        "{}",
+        r.compressed
+    );
+    assert_eq!(
+        r.compressed.matches("export class OneLine").count(),
+        1,
+        "{}",
+        r.compressed
+    );
+    assert!(
+        r.compressed.len() < code.len(),
+        "expected exported TS class methods to compress:\n{}",
+        r.compressed
+    );
+}

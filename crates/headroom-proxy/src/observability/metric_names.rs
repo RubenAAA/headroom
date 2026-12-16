@@ -380,13 +380,17 @@ pub const METRIC_PROXY_CCR_SPLICE_DROPPED_BLOCKS_TOTAL_HELP: &str = "Content blo
 // ---------- proxy_ccr_retrieval_outcomes_total ----------
 
 pub const METRIC_PROXY_CCR_RETRIEVAL_OUTCOMES_TOTAL: &str = "proxy_ccr_retrieval_outcomes_total";
-pub const METRIC_PROXY_CCR_RETRIEVAL_OUTCOMES_TOTAL_HELP: &str = "How each buffered `headroom_retrieve` ended, labelled by outcome. \
+pub const METRIC_PROXY_CCR_RETRIEVAL_OUTCOMES_TOTAL_HELP: &str = "How each proxy-handled `headroom_retrieve` ended, labelled by outcome. \
      `continuation` is the normal path: a second upstream call carried the \
      content back as a tool_result. `spliced_mixed` is a turn that also held \
      a real client tool call, so the content went in as text instead — that \
      turn used to lose the retrieval outright. `spliced_failed` is a turn \
      whose spliced results all failed, falling through to continuation. \
-     `unresolved` means the model asked and got nothing, and should stay at zero.";
+     `spliced_salvaged` is a turn where the continuation failed after fetch, \
+     so content was inserted as text. `spliced_budget` is a turn where the \
+     resolver alternation limit was reached and remaining retrievals were \
+     answered in place. `unresolved` \
+     means the model asked and got nothing, and should stay at zero.";
 
 // ---------- proxy_ccr_cross_project_hits_total ----------
 

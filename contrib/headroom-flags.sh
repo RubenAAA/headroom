@@ -359,12 +359,13 @@ HEADROOM_FLAGS=(
   # skip the pin. Main-loop bodies, including the unmarked last request
   # before compaction, still pin.
   #
-  # Expected: about 6% of a 5h window a week back, against ~0.1% lost on
-  # subagents relaunched after a 5-minute gap. Judge it by the meter, not by
-  # vs_stock, which prices 5m writes at an assumed weight and so shows a win
-  # by construction: run a week on, then refit with scripts/meter-fit/ and
-  # compare usage per subagent turn against the week before. Due 2026-11-09;
-  # turn it back off if usage per subagent turn did not drop.
+  # VALIDATED 2026-12-09 on the subscription meter (2026-11-22..12-09, 945
+  # segments, 17.8M real opus.w5 tokens): opus.w5 = 2.70 %/1M [2.48..3.16] vs
+  # opus.w1h = 3.40 %/1M [3.25..3.59] (~0.70% of a 5h window saved per 1M
+  # write tokens; non-overlapping CIs). Also skips 1h pinning on unmarked
+  # single-turn helpers (<=1 message, <=1 tool: 428/428 single-turn, 10.1M
+  # tokens over 11-30..12-09). Main compaction turns still pin because 54/56
+  # read warm 1h prefixes (13M tokens) that a 5m marker would bust.
   --subagent-5m-ttl true
 
   # ON 2026-08-17. Holds the working-directory line in the system preamble to

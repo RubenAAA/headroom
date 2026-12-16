@@ -290,6 +290,7 @@ impl headroom_core::request_outcome::OutcomeSink for ProxyOutcomeSink {
         let split = headroom_core::savings_ledger::SavingsSplit {
             new_input_tokens: outcome.new_input_tokens(),
             deferred_tokens: tool_schema_saved,
+            saved_replayed: outcome.replayed_tokens_saved,
             deferred_cost_usd: tool_schema_cost,
             overhead_tokens: outcome.hidden_rounds.total_tokens(),
             overhead_usd: outcome.hidden_rounds_cost_usd(),

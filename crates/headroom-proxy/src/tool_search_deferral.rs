@@ -51,6 +51,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "glob",
     "grep",
     "task",
+    "agent",
     "todowrite",
     "todoread",
     "webfetch",
@@ -1741,5 +1742,31 @@ mod tests {
         let out = inject_deferral(mixed_tools());
         assert!(out.changed);
         assert!(out.core_deferred.is_empty());
+    }
+
+    #[test]
+    fn agent_subagent_tool_stays_resident_by_default() {
+        let tools = many_tools(&[
+            "Bash",
+            "Read",
+            "Write",
+            "Edit",
+            "Glob",
+            "Grep",
+            "ToolSearch",
+            "Agent",
+            "SendMessage",
+            "mcp__srv__a",
+            "mcp__srv__b",
+            "mcp__srv__c",
+        ]);
+        let out = inject_deferral(tools);
+        assert!(out.changed);
+        assert!(
+            !out.deferred
+                .iter()
+                .any(|t| t.get("name").and_then(Value::as_str) == Some("Agent")),
+            "Agent must remain resident in CORE_TOOLS"
+        );
     }
 }

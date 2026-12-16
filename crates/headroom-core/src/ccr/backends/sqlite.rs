@@ -93,6 +93,9 @@ impl SqliteCcrStore {
         // retrieval miss).
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Overwrite deleted/expired CCR originals in SQLite free pages rather
+        // than leaving sensitive tool output readable on disk (upstream #5152).
+        conn.pragma_update(None, "secure_delete", "ON")?;
 
         conn.execute(
             "CREATE TABLE IF NOT EXISTS ccr_entries (
@@ -458,5 +461,33 @@ mod tests {
             .expect("open sqlite store");
         store.put("k", "payload");
         assert_eq!(store.get("k").as_deref(), Some("payload"));
+    }
+
+    #[test]
+    fn secure_delete_overwrites_deleted_ccr_originals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ccr.sqlite");
+        let canary = "SECRET_CANARY_TOKEN_9F2A1B_".repeat(16);
+        let store = SqliteCcrStore::open(&path, 3_600).expect("open sqlite store");
+        {
+            let conn = store.conn.lock().expect("mutex");
+            let flag: i64 = conn
+                .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+                .expect("pragma");
+            assert_eq!(flag, 1, "PRAGMA secure_delete must be ON");
+        }
+        store.put("secret-key", &canary);
+        {
+            let conn = store.conn.lock().expect("mutex");
+            conn.execute("DELETE FROM ccr_entries WHERE hash = ?1", ["secret-key"])
+                .expect("delete row");
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        }
+        drop(store);
+        let raw = std::fs::read(&path).expect("read sqlite file");
+        assert!(
+            !raw.windows(canary.len()).any(|w| w == canary.as_bytes()),
+            "deleted CCR original must not remain readable in SQLite free pages"
+        );
     }
 }

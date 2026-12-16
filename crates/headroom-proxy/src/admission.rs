@@ -65,6 +65,37 @@ fn gemini_generate_model(path: &str) -> Option<&str> {
     matches!(action, "generateContent" | "streamGenerateContent").then_some(model)
 }
 
+/// Billable batch-create and POST passthrough endpoints that cost money when
+/// forwarded upstream, even though they do not pass through the compression
+/// pipeline (upstream #5149). Enforces `--budget` without altering rate-limit
+/// accounting on non-generation routes.
+fn is_budget_only_billable_path(path: &str) -> bool {
+    if matches!(
+        path,
+        "/v1/messages/batches"
+            | "/anthropic/v1/messages/batches"
+            | "/v1/batches"
+            | "/v1/completions"
+            | "/v1/embeddings"
+            | "/v1/images/generations"
+            | "/v1/images/edits"
+            | "/v1/images/variations"
+            | "/v1/audio/speech"
+            | "/v1/audio/transcriptions"
+            | "/v1/audio/translations"
+    ) {
+        return true;
+    }
+    path.strip_prefix("/v1beta/models/")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(_, action)| {
+            matches!(
+                action,
+                "batchGenerateContent" | "embedContent" | "batchEmbedContents"
+            )
+        })
+}
+
 /// Gemini `countTokens` (`/v1beta/models/<model>:countTokens`). It generates
 /// nothing, so neither the budget nor the token rate applies, but each call
 /// still counts against the request rate (upstream `c2292ed0`).
@@ -279,8 +310,15 @@ pub(crate) async fn admission_gate(
     req: Request,
     next: Next,
 ) -> Response {
-    let rate_only = is_request_rate_only_path(req.uri().path());
-    if req.method() != Method::POST || !(rate_only || is_generation_path(req.uri().path())) {
+    let path = req.uri().path();
+    if req.method() == Method::POST && is_budget_only_billable_path(path) {
+        if let Some(refusal) = budget_refusal(&state) {
+            return refusal;
+        }
+        return next.run(req).await;
+    }
+    let rate_only = is_request_rate_only_path(path);
+    if req.method() != Method::POST || !(rate_only || is_generation_path(path)) {
         return next.run(req).await;
     }
     let limiter = state.rate_limiter.clone();
@@ -513,5 +551,37 @@ mod tests {
         let h = headers(&[("x-api-key", "k1")]);
         let ident = rate_limit_identity(false, None, &h, &gateway());
         assert_eq!(ident, "peer:unknown");
+    }
+
+    #[test]
+    fn billable_batch_and_passthrough_paths_enforce_budget() {
+        for path in [
+            "/v1/messages/batches",
+            "/anthropic/v1/messages/batches",
+            "/v1/batches",
+            "/v1/completions",
+            "/v1/embeddings",
+            "/v1/images/generations",
+            "/v1/audio/speech",
+            "/v1beta/models/gemini-2.5-pro:batchGenerateContent",
+            "/v1beta/models/text-embedding-004:embedContent",
+            "/v1beta/models/text-embedding-004:batchEmbedContents",
+        ] {
+            assert!(
+                is_budget_only_billable_path(path),
+                "expected billable: {path}"
+            );
+        }
+        for free in [
+            "/healthz",
+            "/v1/models",
+            "/v1beta/models/gemini-2.5-pro:countTokens",
+            "/v1/messages",
+        ] {
+            assert!(
+                !is_budget_only_billable_path(free),
+                "unexpected billable: {free}"
+            );
+        }
     }
 }

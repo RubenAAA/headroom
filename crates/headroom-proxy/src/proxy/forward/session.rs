@@ -477,15 +477,16 @@ mod tests {
     use crate::cache_stabilization::drift_detector::{ApiKind, compute_structural_hash_with};
     use serde_json::{Value, json};
 
-    /// Claude Code's shape: core tools plus enough others to defer, with
-    /// the Agent tool's description carrying the agent list.
-    fn body(agent_desc: &str, bash_desc: &str) -> Value {
+    /// Claude Code's shape: core tools (including `Agent`, upstream `ff1851a95`)
+    /// plus enough deferred MCP tools to trigger deferral.
+    fn body(deferred_desc: &str, bash_desc: &str) -> Value {
         let mut tools = vec![
             json!({"name": "Bash", "description": bash_desc, "input_schema": {"type": "object"}}),
             json!({"name": "Read", "description": "read", "input_schema": {"type": "object"}}),
-            json!({"name": "Agent", "description": agent_desc, "input_schema": {"type": "object"}}),
+            json!({"name": "Agent", "description": "subagent", "input_schema": {"type": "object"}}),
+            json!({"name": "mcp__x__t0", "description": deferred_desc, "input_schema": {"type": "object"}}),
         ];
-        for i in 0..12 {
+        for i in 1..12 {
             tools.push(json!({"name": format!("mcp__x__t{i}"), "description": "t",
                               "input_schema": {"type": "object"}}));
         }

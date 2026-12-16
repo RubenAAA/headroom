@@ -397,6 +397,32 @@ pub fn pin_1h_applies(shape: ClientTtl, respect_client_5m: bool) -> bool {
     true
 }
 
+/// Whether a body looks like a single-turn helper call (`messages.len() <= 1`,
+/// `tools.len() <= 1`, and no `system` `cache_control` marker — e.g.,
+/// WebFetch/classifier/hook prompts where only a tail marker sits on `m0`).
+///
+/// Measured across 2026-11-30..2026-12-09 (428 turns, 10.13M write tokens):
+/// 428 of 428 unmarked turns with this shape were single-turn with zero cache
+/// reads, zero `system` markers, and zero follow-up turns. Pinning them to 1h
+/// pays the 1h write premium (~0.70% of a 5h window per 1M tokens) for entries
+/// never read back. Multi-turn conversations, main-loop compaction turns, and
+/// bodies that cache a reusable `system` prefix all return false.
+pub fn is_oneshot_helper(body: &Value) -> bool {
+    let msg_count = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let tool_count = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let has_system_marker = body
+        .get("system")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| blocks.iter().any(|b| b.get("cache_control").is_some()));
+    msg_count <= 1 && tool_count <= 1 && !has_system_marker
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,5 +695,30 @@ mod tests {
         let once = body.clone();
         assert!(!force_1h_ttl(&mut body));
         assert_eq!(body, once);
+    }
+
+    #[test]
+    fn oneshot_helper_matches_single_message_minimal_tool_bodies() {
+        assert!(is_oneshot_helper(&json!({
+            "messages": [{"role": "user", "content": "summarize"}],
+            "tools": [{"name": "emit"}]
+        })));
+        assert!(is_oneshot_helper(&json!({
+            "messages": [{"role": "user", "content": "classify"}]
+        })));
+        // Multi-turn or full-roster bodies (including main compaction turns)
+        // must keep the 1h pin so warm 1h prefixes are not busted.
+        assert!(!is_oneshot_helper(&json!({
+            "messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}],
+            "tools": [{"name": "emit"}]
+        })));
+        assert!(!is_oneshot_helper(&json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "tools": [{"name": "Read"}, {"name": "Bash"}]
+        })));
+        assert!(!is_oneshot_helper(&json!({
+            "system": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": "a"}]
+        })));
     }
 }

@@ -36,6 +36,9 @@ if [[ "$base" != *ctx:* ]]; then
   spark=$("$here/statusline-spark-context.sh" --segment "$model" "$session")
 fi
 perf=$("$here/statusline-cache-perf.sh")
+# Keep forecast assumptions out of the narrow statusline; the values convey
+# the estimate.
+perf=${perf// pace/}
 
 # Fold a `|`-separated line so no segment is cut by the terminal edge.
 # Width comes from the tty when there is one; statusline commands run without

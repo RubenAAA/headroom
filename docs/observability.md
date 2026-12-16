@@ -228,11 +228,11 @@ served as plain values on `/ctx/stats`.
 
 `ctx_retrieval_hits_total` counts the store lookup, not whether the
 content ever reached the model. These say what became of each
-buffered `headroom_retrieve`.
+proxy-handled `headroom_retrieve`.
 
 | Name | Type | Labels | Purpose |
 |------|------|--------|---------|
-| `proxy_ccr_retrieval_outcomes_total` | Counter | `outcome` | Terminal fate: `continuation` (normal — second upstream call carried it back), `spliced_mixed` (shared the turn with a real client tool call, went in as text), `spliced_failed` (all-failed splice, fell through to continuation), `unresolved` (asked and got nothing — must stay 0). |
+| `proxy_ccr_retrieval_outcomes_total` | Counter | `outcome` | Terminal fate: `continuation` (normal — second upstream call carried it back), `spliced_mixed` (shared the turn with a real client tool call, went in as text), `spliced_failed` (all-failed splice, fell through to continuation), `spliced_salvaged` (fetch succeeded but the continuation failed), `spliced_budget` (resolver alternations ended; remaining retrieve answered in place), `unresolved` (asked and got nothing — must stay 0). |
 | `proxy_ccr_continuation_retries_total` | Counter | _none_ | Continuation POSTs re-sent after transport error / 5xx / 429. Rising retries with flat `unresolved` means the backoff works. |
 | `proxy_ccr_cross_project_hits_total` | Counter | _none_ | Blocks the CCR store missed that the per-project content index recovered from the cold tier. Each one saved a continuation round. |
 | `proxy_ccr_local_tier_hits_total` | Counter | _none_ | Same expiry shape, recovered from the requesting project's own index (the sweep skips it by design). True information loss reads as `ctx_retrieval_misses_total` minus both hit counters — never from the miss counter alone. |
@@ -352,7 +352,7 @@ grep. Field lists are the identifying fields, not the full line.
 |-------|-------|-----------|---------|
 | `stream_incomplete` | WARN | — | SSE stream ended without `message_stop`; turn dropped from the cost books. Pairs with `proxy_stream_incomplete_total`. |
 | `upstream_rejection_rate_high` | ERROR | `rejected`, `of_last`, `rate_pct`, `status`, `error_type`, `error_message` | 50-response window refuses ≥10% (≥3) with 4xx≠429. At most one line per 5 min. |
-| `unified_utilization_sample` | INFO | `request_id`, `window`, `utilization`, `reset_unix`, `status` | Subscription meter moved (emitted on change, ~1% steps). |
+| `unified_utilization_sample` | INFO | `request_id`, `window`, `utilization`, `reset_unix`, `status` | Subscription meter utilization or reset changed. Utilization changes are usually ~1% steps; reset-only changes preserve window boundaries for statusline history. |
 | `passthrough_bytes_modified` | WARN | `path`, `bytes`, `request_id` | The cache-safety alarm firing. Pairs with `proxy_passthrough_bytes_modified_total`. |
 | `service_tier_unknown` | WARN | `raw`, `bucket="other"` | Unrecognised `service_tier` bucketed to `other` to bound cardinality. |
 | `metric_recorded` | DEBUG | `metric`, labels, `request_id` | Paired with Bedrock / rate-limit / service-tier / status increments for incident correlation under `RUST_LOG=headroom_proxy::observability=debug`. |

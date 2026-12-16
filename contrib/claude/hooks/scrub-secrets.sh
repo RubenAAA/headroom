@@ -28,6 +28,7 @@ BLOCKED_PATTERNS=(
   'cat.*id_rsa'
   'cat.*\.pem'
   'cat.*credentials'
+  '(glpat|gldt|glptt|glrt|glcbt|gloas|glsoat)-[a-z0-9_-]{20,}'
 )
 
 # Secret stores: reading one is legitimate work, printing the answer into the

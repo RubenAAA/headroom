@@ -116,6 +116,7 @@ pub(super) fn adoption_head_hash(messages: &[Value]) -> Option<String> {
 /// which only ever equals another absent system.
 pub fn forwarded_system_digest(system: Option<&Value>) -> String {
     use sha2::{Digest, Sha256};
+    const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
     fn stripped(value: &Value) -> Value {
         match value {
             Value::Object(map) => {
@@ -132,7 +133,42 @@ pub fn forwarded_system_digest(system: Option<&Value>) -> String {
             other => other.clone(),
         }
     }
-    let canonical = system.map(stripped).unwrap_or(Value::Null);
+    // Exclude Claude Code's leading `x-anthropic-billing-header:` metadata block
+    // from the replay system identity (upstream #5131): fields like
+    // `cc_workload=cron;` toggle between scheduled and interactive turns of the
+    // same conversation without changing the cached system prompt. Keep
+    // `cc_is_subagent=true` distinct so a subagent can never alias a main loop.
+    fn strip_leading_billing_header(value: Value) -> Value {
+        let Value::Array(mut items) = value else {
+            return value;
+        };
+        let is_billing = items.first().and_then(|first| {
+            let obj = first.as_object()?;
+            if obj.get("type").and_then(Value::as_str) != Some("text") {
+                return None;
+            }
+            let text = obj.get("text").and_then(Value::as_str)?;
+            let rest = text.strip_prefix(BILLING_HEADER_PREFIX)?;
+            let is_subagent = rest
+                .split(';')
+                .any(|field| field.trim() == "cc_is_subagent=true");
+            Some(is_subagent)
+        });
+        if let Some(is_subagent) = is_billing {
+            if is_subagent {
+                items[0] = serde_json::json!({
+                    "type": "text",
+                    "text": "x-anthropic-billing-header: cc_is_subagent=true;"
+                });
+            } else {
+                items.remove(0);
+            }
+        }
+        Value::Array(items)
+    }
+    let canonical = system
+        .map(|s| strip_leading_billing_header(stripped(s)))
+        .unwrap_or(Value::Null);
     let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
     hex::encode(Sha256::digest(&bytes))
 }

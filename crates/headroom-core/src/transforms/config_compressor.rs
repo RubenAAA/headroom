@@ -39,10 +39,135 @@ fn comment_re(flavor: &str) -> &'static Regex {
     }
 }
 
-/// A `#` line inside a YAML block scalar is DATA, not a comment.
-fn yaml_block_scalar_re() -> &'static Regex {
+/// Standalone block-scalar indicator on its own line (`    |` after `  key:`).
+/// Its baseline indentation belongs to the preceding mapping node, so we bail
+/// out conservatively rather than guessing (upstream `6dc021147`).
+fn yaml_standalone_block_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?m):\s*[|>][+-]?\d*\s*$").expect("valid"))
+    RE.get_or_init(|| Regex::new(r"^[ \t]*[|>][1-9+-]*[ \t]*(?:#[^\r\n]*)?\r?$").expect("valid"))
+}
+
+/// Trailing block-scalar indicator (`|`, `>`, `|-`, `>+2`, optional `# comment`).
+fn yaml_block_indicator_tail_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:(?:&[^\s\[\]\{\},]+|![^\s]+)[ \t]+)*[|>][1-9+-]*[ \t]*(?:#[^\r\n]*)?\r?$")
+            .expect("valid")
+    })
+}
+
+/// If `line` opens a YAML block scalar (`key: |`, `- |`, `- run: |`), return
+/// the indentation baseline column for its body lines (upstream `6dc021147`).
+fn yaml_block_header_baseline(line: &str) -> Option<usize> {
+    let trimmed_left = line.trim_start_matches([' ', '\t']);
+    let base_indent = line.len() - trimmed_left.len();
+    // Sequence item: `- |` or compact sequence-mapping `- run: |`.
+    if let Some(after_dash) = trimmed_left.strip_prefix('-')
+        && let Some(first_ws) = after_dash.chars().next()
+        && matches!(first_ws, ' ' | '\t')
+    {
+        let rest = after_dash.trim_start_matches([' ', '\t']);
+        let dash_ws = after_dash.len() - rest.len();
+        if yaml_block_indicator_tail_re().is_match(rest) {
+            return Some(base_indent);
+        }
+        // Compact sequence-mapping (`- run: |`): key column is baseline.
+        if !rest.starts_with(['!', '&', '*'])
+            && let Some(val) = yaml_mapping_value_after_colon(rest)
+            && yaml_block_indicator_tail_re().is_match(val)
+        {
+            return Some(base_indent + 1 + dash_ws);
+        }
+        return None;
+    }
+    let val = yaml_mapping_value_after_colon(trimmed_left)?;
+    yaml_block_indicator_tail_re()
+        .is_match(val)
+        .then_some(base_indent)
+}
+
+/// Return the slice after `key: ` for a YAML mapping line, honoring quoted keys
+/// and rejecting `#` comments that precede the colon.
+fn yaml_mapping_value_after_colon(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || matches!(bytes[0], b'#' | b'[' | b'{') {
+        return None;
+    }
+    let mut i = 0;
+    if bytes[0] == b'"' {
+        i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            return None;
+        }
+        i += 1;
+    } else if bytes[0] == b'\'' {
+        i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            return None;
+        }
+        i += 1;
+    } else {
+        let mut found = None;
+        while i < bytes.len() {
+            if bytes[i] == b'#' && i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
+                return None;
+            }
+            if bytes[i] == b':' && i + 1 < bytes.len() && matches!(bytes[i + 1], b' ' | b'\t') {
+                found = Some(i + 1);
+                break;
+            }
+            i += 1;
+        }
+        i = found?;
+    }
+    let rest = &s[i..];
+    let after_ws = rest.trim_start_matches([' ', '\t']);
+    (after_ws.len() < rest.len()).then_some(after_ws)
+}
+
+/// Length of a CCR store hash used when estimating marker overhead.
+const CCR_HASH_ESTIMATE_LEN: usize = 24;
+
+fn elision_marker(elided: usize, hash: &str) -> String {
+    format!("[{elided} comment/blank lines elided. Retrieve original: hash={hash}]")
+}
+
+/// A quoted YAML scalar left open at the end of a line: continuation lines
+/// starting with `#` are string data, not comments (upstream `3277f5037`).
+fn yaml_open_quote_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?m)(?:^|[\s\[{,:?])(?:"(?:[^"\\\n]|\\.)*\\?|'(?:[^'\n]|'')*)$"#)
+            .expect("valid")
+    })
 }
 
 /// Likewise for a `#` inside a TOML multi-line string.
@@ -160,20 +285,22 @@ impl ConfigCompressor {
 
         // Tier 2: comment/blank elision behind a CCR marker. The original is
         // persisted FIRST — the elided lines are only droppable because it is
-        // recoverable.
+        // recoverable — and skipped when elision cannot beat marker overhead.
         if self.config.enable_ccr && elision_safe(content, &flavor) {
             let (stripped, elided) = strip_comment_lines(content, &flavor);
+            let displayed = if stripped.ends_with('\n') {
+                stripped.clone()
+            } else {
+                format!("{stripped}\n")
+            };
+            let projected =
+                displayed.len() + elision_marker(elided, &"0".repeat(CCR_HASH_ESTIMATE_LEN)).len();
             if elided > 0
+                && content.len().saturating_sub(projected) >= self.config.min_savings_chars
                 && let Some(hash) = store_original(content, &stripped)
             {
-                let marker = format!(
-                    "[{elided} comment/blank lines elided. Retrieve original: hash={hash}]"
-                );
-                working = if stripped.ends_with('\n') {
-                    format!("{stripped}{marker}")
-                } else {
-                    format!("{stripped}\n{marker}")
-                };
+                let marker = elision_marker(elided, &hash);
+                working = format!("{displayed}{marker}");
                 lines_elided = elided;
                 ccr_hash = Some(hash);
             }
@@ -255,13 +382,74 @@ impl ConfigCompressor {
     }
 }
 
-/// False when a `#` line could be data rather than a comment.
+/// Shared YAML line-by-line block-scalar scanner for safety and elision
+/// (port of upstream `6dc021147` `_scan_yaml`).
 ///
-/// Deliberately over-broad: when in doubt, Tier 2 stays off. A false negative
-/// costs a little compression; a false positive silently deletes data.
+/// Comments and blank lines inside YAML block scalars (`|` / `>`) stay
+/// verbatim while outer comments/blanks are elided. Returns
+/// `(safe_to_elide, stripped_text, elided_count)`.
+fn scan_yaml(content: &str) -> (bool, String, usize) {
+    let had_trailing = content.ends_with('\n');
+    let body = if had_trailing {
+        &content[..content.len() - 1]
+    } else {
+        content
+    };
+    let re = comment_re("yaml");
+    let mut kept: Vec<&str> = Vec::new();
+    let mut outer: Vec<&str> = Vec::new();
+    let mut elided = 0usize;
+    let mut block_indent: Option<usize> = None;
+
+    for line in body.split('\n') {
+        if let Some(bi) = block_indent {
+            if line.trim().is_empty() {
+                kept.push(line);
+                continue;
+            }
+            let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+            if indent > bi {
+                kept.push(line);
+                continue;
+            }
+            block_indent = None;
+        }
+
+        if re.is_match(line) || line.trim().is_empty() {
+            elided += 1;
+            continue;
+        }
+
+        if yaml_standalone_block_re().is_match(line) {
+            return (false, content.to_string(), 0);
+        }
+
+        kept.push(line);
+        outer.push(line);
+        if let Some(bi) = yaml_block_header_baseline(line) {
+            block_indent = Some(bi);
+        }
+    }
+
+    if block_indent.is_some() && !had_trailing {
+        return (false, content.to_string(), 0);
+    }
+
+    if yaml_open_quote_re().is_match(&outer.join("\n")) {
+        return (false, content.to_string(), 0);
+    }
+
+    let mut out = kept.join("\n");
+    if had_trailing {
+        out.push('\n');
+    }
+    (true, out, elided)
+}
+
+/// False when a `#` line could be data rather than a comment.
 fn elision_safe(content: &str, flavor: &str) -> bool {
     match flavor {
-        "yaml" => !yaml_block_scalar_re().is_match(content),
+        "yaml" => scan_yaml(content).0,
         "toml" => !toml_multiline_re().is_match(content),
         _ => true,
     }
@@ -271,6 +459,10 @@ fn elision_safe(content: &str, flavor: &str) -> bool {
 ///
 /// Returns `(kept_text, elided_count)`.
 fn strip_comment_lines(content: &str, flavor: &str) -> (String, usize) {
+    if flavor == "yaml" {
+        let (_, stripped, elided) = scan_yaml(content);
+        return (stripped, elided);
+    }
     let re = comment_re(flavor);
     let keep_blanks = flavor == "ini";
     let had_trailing = content.ends_with('\n');
@@ -307,12 +499,23 @@ mod tests {
         assert!(elision_safe("key: value\nother: 1\n", "yaml"));
         assert!(elision_safe("a = \"x\"\n", "toml"));
         assert!(elision_safe("[s]\nk = v\n", "ini"));
-        // A `#` inside a YAML block scalar is DATA — eliding it would delete
-        // part of a value, so the whole tier must switch off.
-        assert!(!elision_safe(
-            "script: |\n  # not a comment\n  echo hi\n",
+        // YAML block scalar with trailing newline: safe to elide outer comments
+        // while keeping `#` lines inside the block scalar verbatim (upstream #5249).
+        assert!(elision_safe(
+            "# outer comment\nscript: |\n  # not a comment\n  echo hi\n",
             "yaml"
         ));
+        let (stripped, elided) = strip_comment_lines(
+            "# outer comment\n\nscript: |\n  # not a comment\n\n  echo hi\n# trailing outer\n",
+            "yaml",
+        );
+        assert_eq!(elided, 3);
+        assert!(stripped.contains("  # not a comment\n\n  echo hi\n"));
+        assert!(!stripped.contains("# outer comment"));
+        assert!(!stripped.contains("# trailing outer"));
+        // Standalone indicator or unterminated block scalar without trailing '\n' bails out.
+        assert!(!elision_safe("script:\n  |\n    # data\n", "yaml"));
+        assert!(!elision_safe("script: |\n  # data", "yaml"));
         // Same for a TOML multi-line string.
         assert!(!elision_safe(
             "a = \"\"\"\n# not a comment\n\"\"\"\n",
@@ -409,6 +612,19 @@ mod tests {
         assert!(
             r.compressed.contains("# keep me"),
             "block-scalar content must survive: {}",
+            r.compressed
+        );
+        assert_eq!(r.lines_elided, 0);
+    }
+
+    #[test]
+    fn a_yaml_multiline_quoted_scalar_disables_elision_end_to_end() {
+        let cc = ConfigCompressor::new(ConfigCompressorConfig::default());
+        let yaml = "note: \"first line\n  # keep inside quotes\n  last line\"\nname: run\nother: 1\nmore: 2\n";
+        let r = cc.compress(yaml, &|_, _| Some("abc123def456".into()));
+        assert!(
+            r.compressed.contains("# keep inside quotes"),
+            "multiline quoted scalar content must survive: {}",
             r.compressed
         );
         assert_eq!(r.lines_elided, 0);

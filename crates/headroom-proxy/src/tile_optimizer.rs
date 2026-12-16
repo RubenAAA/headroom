@@ -254,10 +254,9 @@ fn optimize_content_block(item: &Value, provider: &str) -> Option<(Value, TileOp
         }
 
         let resized = jpeg_ready(img.resize(opt_w, opt_h, image::imageops::FilterType::Lanczos3));
-        let mut buf = std::io::Cursor::new(Vec::new());
-        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85);
-        resized.write_with_encoder(encoder).ok()?;
-        let resized_bytes = buf.into_inner();
+        let orig_is_jpeg = url.starts_with("data:image/jpeg") || url.starts_with("data:image/jpg");
+        let (resized_bytes, media_type) =
+            encode_resized_smallest(&resized, orig_is_jpeg, image_data.len())?;
         let b64 =
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &resized_bytes);
 
@@ -265,7 +264,7 @@ fn optimize_content_block(item: &Value, provider: &str) -> Option<(Value, TileOp
         if let Some(iu) = new_item.get_mut("image_url")
             && let Some(url_val) = iu.get_mut("url")
         {
-            *url_val = Value::String(format!("data:image/jpeg;base64,{b64}"));
+            *url_val = Value::String(format!("data:{media_type};base64,{b64}"));
         }
 
         let result = TileOptResult {
@@ -304,10 +303,12 @@ fn optimize_content_block(item: &Value, provider: &str) -> Option<(Value, TileOp
         }
 
         let resized = jpeg_ready(img.resize(opt_w, opt_h, image::imageops::FilterType::Lanczos3));
-        let mut buf = std::io::Cursor::new(Vec::new());
-        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85);
-        resized.write_with_encoder(encoder).ok()?;
-        let resized_bytes = buf.into_inner();
+        let orig_is_jpeg = matches!(
+            source.get("media_type").and_then(Value::as_str),
+            Some("image/jpeg" | "image/jpg")
+        );
+        let (resized_bytes, media_type) =
+            encode_resized_smallest(&resized, orig_is_jpeg, image_data.len())?;
         let new_b64 =
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &resized_bytes);
 
@@ -317,7 +318,7 @@ fn optimize_content_block(item: &Value, provider: &str) -> Option<(Value, TileOp
                 *data_val = Value::String(new_b64);
             }
             if let Some(mt) = src.get_mut("media_type") {
-                *mt = Value::String("image/jpeg".to_string());
+                *mt = Value::String(media_type.to_string());
             }
         }
 
@@ -335,6 +336,41 @@ fn optimize_content_block(item: &Value, provider: &str) -> Option<(Value, TileOp
     }
 
     None
+}
+
+/// Encode a resized RGB image as JPEG (quality 85), or PNG when the source was
+/// not already a smaller JPEG and PNG produces fewer wire bytes.
+///
+/// Flat UI screenshots compress much tighter as PNG than JPEG q85 — forcing
+/// JPEG bloated a 5-screenshot turn by +350 KB of base64 on 2026-12-09. Picking
+/// the smaller encoding keeps PNG screenshots compact and sharp while still
+/// using JPEG for photographic images.
+fn encode_resized_smallest(
+    resized: &image::DynamicImage,
+    orig_is_jpeg: bool,
+    orig_bytes: usize,
+) -> Option<(Vec<u8>, &'static str)> {
+    let mut jpeg_buf = std::io::Cursor::new(Vec::new());
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_buf, 85);
+    resized.write_with_encoder(encoder).ok()?;
+    let jpeg_bytes = jpeg_buf.into_inner();
+
+    if orig_is_jpeg && jpeg_bytes.len() <= orig_bytes {
+        return Some((jpeg_bytes, "image/jpeg"));
+    }
+
+    let mut png_buf = std::io::Cursor::new(Vec::new());
+    if resized
+        .write_to(&mut png_buf, image::ImageFormat::Png)
+        .is_ok()
+    {
+        let png_bytes = png_buf.into_inner();
+        if png_bytes.len() < jpeg_bytes.len() {
+            return Some((png_bytes, "image/png"));
+        }
+    }
+
+    Some((jpeg_bytes, "image/jpeg"))
 }
 
 // ─── Caching ─────────────────────────────────────────────────────────────
@@ -718,6 +754,37 @@ mod tests {
             res.tokens_before,
             res.tokens_after
         );
+        assert_eq!(new_item["source"]["media_type"], json!("image/png"));
+        assert!(
+            new_item["source"]["data"].as_str().unwrap().len() <= b64.len(),
+            "flat PNG resize must not bloat base64 payload"
+        );
+    }
+
+    #[test]
+    fn optimize_anthropic_photographic_image_picks_jpeg() {
+        // High-entropy RGB image compresses much smaller as JPEG than PNG.
+        let mut rgb = image::RgbImage::new(1800, 1800);
+        let mut s: u32 = 0x1234_5678;
+        for px in rgb.pixels_mut() {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            let r = (s >> 24) as u8;
+            let g = (s >> 16) as u8;
+            let b = (s >> 8) as u8;
+            *px = image::Rgb([r, g, b]);
+        }
+        let img = image::DynamicImage::ImageRgb8(rgb);
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        let b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, buf.into_inner());
+        let item = json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": b64}
+        });
+
+        let (new_item, res) = optimize_content_block(&item, "anthropic").expect("resized");
+        assert!(res.tokens_after < res.tokens_before);
         assert_eq!(new_item["source"]["media_type"], json!("image/jpeg"));
     }
 

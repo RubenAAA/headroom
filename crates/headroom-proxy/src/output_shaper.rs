@@ -356,11 +356,14 @@ pub fn apply_openai_chat_verbosity_steering(body: &mut Value, level: i32) -> boo
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return false;
     };
+    // Skip system/developer messages that carry dynamic tool declarations
+    // (`tools` field, e.g. Kimi `select_tools`): adding `content` to them
+    // triggers a 400 (upstream #5237).
     let target = messages.iter().rposition(|m| {
         matches!(
             m.get("role").and_then(Value::as_str),
             Some("system" | "developer")
-        )
+        ) && m.get("tools").is_none()
     });
     let Some(target) = target else {
         messages.insert(0, serde_json::json!({"role": "system", "content": text}));
@@ -1112,6 +1115,34 @@ mod requested_effort_tests {
         let parts = chat["messages"][0]["content"].as_array().unwrap();
         assert_eq!(parts.len(), 2, "one client part plus one steering part");
         assert_eq!(parts[1]["text"], steering_text(2).unwrap());
+    }
+
+    #[test]
+    fn openai_chat_steering_skips_system_messages_carrying_dynamic_tools() {
+        let mut chat = json!({"messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "system", "tools": [{"type": "function", "function": {"name": "read"}}]},
+            {"role": "user", "content": "hi"}
+        ]});
+        assert!(apply_openai_chat_verbosity_steering(&mut chat, 2));
+        assert!(
+            chat["messages"][1].get("content").is_none(),
+            "dynamic tool declaration must stay content-free"
+        );
+        assert!(
+            chat["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains(STEERING_SENTINEL)
+        );
+
+        let mut only_tools = json!({"messages": [
+            {"role": "system", "tools": [{"type": "function", "function": {"name": "read"}}]},
+            {"role": "user", "content": "hi"}
+        ]});
+        assert!(apply_openai_chat_verbosity_steering(&mut only_tools, 2));
+        assert_eq!(only_tools["messages"].as_array().unwrap().len(), 3);
+        assert!(only_tools["messages"][1].get("content").is_none());
     }
 
     #[test]

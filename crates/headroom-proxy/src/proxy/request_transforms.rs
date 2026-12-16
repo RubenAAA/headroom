@@ -616,11 +616,21 @@ pub(super) fn maybe_pin_cache_ttl(
     body: bytes::Bytes,
     request_id: &str,
     split: bool,
+    skip_oneshot: bool,
 ) -> bytes::Bytes {
     let mut value: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => return body,
     };
+    if skip_oneshot && cache_stabilization::cache_ttl::is_oneshot_helper(&value) {
+        tracing::info!(
+            event = "ttl_1h_pin_skipped",
+            request_id = %request_id,
+            reason = "oneshot",
+            "one-shot unmarked body left on the 5m default (--subagent-5m-ttl)"
+        );
+        return body;
+    }
     let changed = if split {
         cache_stabilization::cache_ttl::tail_5m_prefix_1h(&mut value)
     } else {

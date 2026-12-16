@@ -1697,6 +1697,7 @@ async fn run_resolver_alternation(
     let mut usage = crate::proxy::CcrRoundUsage::default();
     // Answering a shadow call gets the model one more round, once per turn.
     let mut shadow_answered = false;
+    let mut alternation_budget_exhausted = true;
     for _ in 0..crate::proxy::MAX_RESOLVER_ALTERNATIONS {
         let before = resolved_bytes.clone();
 
@@ -1752,8 +1753,29 @@ async fn run_resolver_alternation(
         }
 
         if resolved_bytes == before {
+            alternation_budget_exhausted = false;
             break;
         }
+    }
+    // A memory continuation can produce a fresh retrieval after CCR already
+    // ran in the final pass. Do one last local store lookup, without another
+    // model call, so the proxy-owned tool is answered instead of dropped by
+    // the stream splice below. The Claude Stop/SubagentStop recovery hook can
+    // then continue from the retrieved_context block if the model has not
+    // answered yet.
+    if alternation_budget_exhausted {
+        resolved_bytes = crate::proxy::splice_residual_ccr_calls_in_place(
+            &resolved_bytes,
+            &continuation_request,
+            ctx.ccr_store.as_ref(),
+            ctx.ccr_stores.as_ref(),
+            &ctx.config,
+            &ctx.request_id,
+            &ctx.outgoing_headers,
+            provider,
+            ctx.redact.clone(),
+        )
+        .await;
     }
     (resolved_bytes, usage)
 }

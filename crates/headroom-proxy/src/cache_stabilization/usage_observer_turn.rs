@@ -78,6 +78,100 @@ pub struct TurnRecord {
     /// traffic. A new lineage starts at 0, which is also what the rebuild
     /// below assumes.
     pub stock_footprint: u64,
+    /// Effective provider cache TTL written on this turn, derived from the
+    /// forwarded marker layout (`:5m` → 300 s, `:1h` → 3600 s) or the response
+    /// TTL split. `None` when unknown, which falls back to the observer's
+    /// configured `cache_ttl`.
+    ///
+    /// Needed because `--subagent-5m-ttl` leaves subagents on 5m while the
+    /// proxy's global `--cache-ttl` is 3600 s: without per-turn TTL tracking,
+    /// every 5m expiry between 5 and 60 minutes was misclassified as an
+    /// `unexplained_after_replay` recache defect.
+    pub effective_ttl: Option<Duration>,
+}
+
+/// Cold-start body size floor above which a `cc_is_subagent=true` conversation
+/// opens directly on 1h TTL instead of 5m. Below this floor subagents start on
+/// 5m and only promote to 1h once a 5m prefix has already expired (>300 s
+/// idle), so promotion never busts a warm 5m cache.
+pub(super) const SUBAGENT_COLD_1H_MIN_BYTES: usize = 200 * 1024;
+
+/// Derive the effective provider cache TTL from a `forward_markers` witness
+/// string (e.g. `"sys[1]:5m,m0.2:5m,m48.0:5m"` vs `"sys[1]:1h,..."`).
+pub(super) fn effective_ttl_from_markers(markers: &str) -> Option<Duration> {
+    if markers.contains(":1h") {
+        Some(Duration::from_secs(3600))
+    } else if markers.contains(":5m") {
+        Some(ANTHROPIC_CACHE_TTL)
+    } else {
+        None
+    }
+}
+
+/// Effective TTL written on a completed turn: prefers the forwarded marker
+/// layout and falls back to the provider's reported `(5m, 1h)` write split.
+pub(super) fn effective_ttl_for_turn(
+    forward_markers: Option<&str>,
+    cache_write_ttl_split: Option<(u64, u64)>,
+) -> Option<Duration> {
+    if let Some(ttl) = forward_markers.and_then(effective_ttl_from_markers) {
+        return Some(ttl);
+    }
+    match cache_write_ttl_split {
+        Some((_, h1)) if h1 > 0 => Some(Duration::from_secs(3600)),
+        Some((w5, 0)) if w5 > 0 => Some(ANTHROPIC_CACHE_TTL),
+        _ => None,
+    }
+}
+
+impl UsageObserver {
+    /// Whether an unmarked `cc_is_subagent=true` request should be pinned to
+    /// 1h TTL instead of staying on 5m under `--subagent-5m-ttl`.
+    ///
+    /// Zero-bust policy (measured over 774 subagent conversations):
+    /// - Never promotes a *warm* 5m prefix mid-conversation (changing `:5m` →
+    ///   `:1h` busts Anthropic's cache key and costs more than it saves).
+    /// - Promotes when the cache is already cold: either a large cold start
+    ///   (`body_len >= 200 KiB`) or the first turn after a 5m expiry (`idle >
+    ///   300 s`).
+    /// - Stays sticky on 1h once the stream has written a 1h prefix so later
+    ///   turns never flip back to 5m and bust it.
+    pub fn subagent_should_upgrade_to_1h(
+        &self,
+        request_id: &str,
+        body_len: usize,
+    ) -> Option<&'static str> {
+        let inner = self.lock();
+        let pending = inner.pending.peek(request_id)?;
+        let matched_prev = inner
+            .conversations
+            .peek(&pending.conversation_key)
+            .and_then(|streams| {
+                let msgs = pending.prefix.as_ref().map(|p| p.stable_msgs);
+                match_stream(streams, msgs).map(|i| streams[i])
+            });
+        match matched_prev {
+            Some(prev) => {
+                if prev
+                    .effective_ttl
+                    .is_some_and(|ttl| ttl >= Duration::from_secs(3600))
+                {
+                    return Some("sticky_1h_subagent");
+                }
+                let prev_ttl = prev.effective_ttl.unwrap_or(ANTHROPIC_CACHE_TTL);
+                let idle = SystemTime::now()
+                    .duration_since(prev.at)
+                    .unwrap_or(Duration::ZERO);
+                if idle > prev_ttl {
+                    Some("expired_5m_subagent")
+                } else {
+                    None
+                }
+            }
+            None if body_len >= SUBAGENT_COLD_1H_MIN_BYTES => Some("cold_large_subagent"),
+            None => None,
+        }
+    }
 }
 
 /// Streams tracked per conversation key before the oldest is dropped.
@@ -227,6 +321,7 @@ mod stream_matching_tests {
             markers: None,
             forward_model: None,
             stock_footprint: 0,
+            effective_ttl: None,
         }
     }
 
@@ -918,5 +1013,125 @@ mod stream_matching_tests {
         let inner = obs.lock();
         let streams = inner.conversations.peek("conv-cap").expect("key tracked");
         assert_eq!(streams.len(), MAX_STREAMS_PER_CONVERSATION);
+    }
+
+    #[test]
+    fn five_min_marked_turn_idle_past_300s_is_ttl_expiry_even_when_global_ttl_is_1h() {
+        let _guard = super::super::tests::miss_metric_test_lock();
+        let obs = UsageObserver::new().with_cache_ttl(Duration::from_secs(3600));
+        obs.begin_request("t1", "conv-5m-exp".into(), None, None, Some(fp(48)));
+        obs.note_forward_witnesses(
+            "t1",
+            "beta".into(),
+            "sys[1]:5m,m0.2:5m,m48.0:5m,m49.0:5m".into(),
+            "claude-opus-5-5".into(),
+        );
+        obs.complete("t1", 10, 20_000, 60_000, Some((60_000, 0)));
+
+        // Back-date the recorded turn to 368s ago (> 5m, < 1h).
+        {
+            let mut inner = obs.lock();
+            let streams = inner.conversations.get_mut("conv-5m-exp").unwrap();
+            assert_eq!(streams[0].effective_ttl, Some(ANTHROPIC_CACHE_TTL));
+            streams[0].at = SystemTime::now() - Duration::from_secs(368);
+        }
+
+        obs.begin_request("t2", "conv-5m-exp".into(), None, None, Some(fp(50)));
+        obs.note_forward_witnesses(
+            "t2",
+            "beta".into(),
+            "sys[1]:5m,m0.2:5m,m50.0:5m,m51.0:5m".into(),
+            "claude-opus-5-5".into(),
+        );
+        let class = obs.complete("t2", 10, 23_500, 62_900, Some((62_900, 0)));
+        assert_eq!(class, Some(CompletionClass::TtlExpiry));
+        let snap = obs.snapshot();
+        assert_eq!(snap.ttl_expiries_total, 1);
+        assert_eq!(snap.recache_events_total, 0);
+    }
+
+    #[test]
+    fn one_hour_marked_turn_idle_368s_is_still_classified_as_recache() {
+        let _guard = super::super::tests::miss_metric_test_lock();
+        let obs = UsageObserver::new().with_cache_ttl(Duration::from_secs(3600));
+        obs.begin_request("h1", "conv-1h-miss".into(), None, None, Some(fp(48)));
+        obs.note_forward_witnesses(
+            "h1",
+            "beta".into(),
+            "sys[1]:1h,m0.2:1h,m48.0:1h,m49.0:1h".into(),
+            "claude-opus-5-5".into(),
+        );
+        obs.complete("h1", 10, 20_000, 60_000, Some((0, 60_000)));
+
+        {
+            let mut inner = obs.lock();
+            let streams = inner.conversations.get_mut("conv-1h-miss").unwrap();
+            assert_eq!(streams[0].effective_ttl, Some(Duration::from_secs(3600)));
+            streams[0].at = SystemTime::now() - Duration::from_secs(368);
+        }
+
+        obs.begin_request("h2", "conv-1h-miss".into(), None, None, Some(fp(50)));
+        obs.note_forward_witnesses(
+            "h2",
+            "beta".into(),
+            "sys[1]:1h,m0.2:1h,m50.0:1h,m51.0:1h".into(),
+            "claude-opus-5-5".into(),
+        );
+        let class = obs.complete("h2", 10, 23_500, 62_900, Some((0, 62_900)));
+        assert!(class.is_some());
+        assert_ne!(class, Some(CompletionClass::TtlExpiry));
+        let snap = obs.snapshot();
+        assert_eq!(snap.ttl_expiries_total, 0);
+        assert_eq!(snap.recache_events_total, 1);
+    }
+
+    #[test]
+    fn subagent_zero_bust_promotion_policy() {
+        let _guard = super::super::tests::miss_metric_test_lock();
+        let obs = UsageObserver::new().with_cache_ttl(Duration::from_secs(3600));
+
+        // 1. Cold small subagent (<200 KiB) stays on 5m.
+        obs.begin_request("s1", "conv-sub".into(), None, None, Some(fp(2)));
+        assert_eq!(obs.subagent_should_upgrade_to_1h("s1", 50 * 1024), None);
+        obs.note_forward_witnesses("s1", "b".into(), "sys[1]:5m,m1.0:5m".into(), "opus".into());
+        obs.complete("s1", 10, 0, 15_000, Some((15_000, 0)));
+
+        // 2. Warm 5m subagent (<300s idle) NEVER promotes mid-warm even if body > 200 KiB.
+        obs.begin_request("s2", "conv-sub".into(), None, None, Some(fp(20)));
+        assert_eq!(
+            obs.subagent_should_upgrade_to_1h("s2", 350 * 1024),
+            None,
+            "must not bust a warm 5m prefix mid-conversation"
+        );
+        obs.note_forward_witnesses("s2", "b".into(), "sys[1]:5m,m19.0:5m".into(), "opus".into());
+        obs.complete("s2", 10, 15_000, 5_000, Some((5_000, 0)));
+
+        // 3. After >300s idle (5m already expired), promotes to 1h with zero bust.
+        {
+            let mut inner = obs.lock();
+            inner.conversations.get_mut("conv-sub").unwrap()[0].at =
+                SystemTime::now() - Duration::from_secs(320);
+        }
+        obs.begin_request("s3", "conv-sub".into(), None, None, Some(fp(22)));
+        assert_eq!(
+            obs.subagent_should_upgrade_to_1h("s3", 100 * 1024),
+            Some("expired_5m_subagent")
+        );
+        obs.note_forward_witnesses("s3", "b".into(), "sys[1]:1h,m21.0:1h".into(), "opus".into());
+        obs.complete("s3", 10, 0, 22_000, Some((0, 22_000)));
+
+        // 4. Subsequent turns stay sticky on 1h so we never flip back to 5m.
+        obs.begin_request("s4", "conv-sub".into(), None, None, Some(fp(24)));
+        assert_eq!(
+            obs.subagent_should_upgrade_to_1h("s4", 100 * 1024),
+            Some("sticky_1h_subagent")
+        );
+
+        // 5. Cold large subagent (>=200 KiB on turn 0) opens straight on 1h.
+        obs.begin_request("s-big", "conv-sub-big".into(), None, None, Some(fp(100)));
+        assert_eq!(
+            obs.subagent_should_upgrade_to_1h("s-big", SUBAGENT_COLD_1H_MIN_BYTES),
+            Some("cold_large_subagent")
+        );
     }
 }

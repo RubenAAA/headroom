@@ -741,15 +741,54 @@ pub(super) fn log_replay_decline(
 /// of its two, and the scaffolding marker yields before the tail as well;
 /// `tools` is PR-E3's and is never touched.
 /// Extracted from `apply_prefix_replay` without behavior change.
+fn compute_replay_anchor(
+    replayed_prefix: bool,
+    skip_reason: Option<cache_stabilization::prefix_replay::ReplaySkip>,
+    prev_fwd: Option<&[serde_json::Value]>,
+) -> Option<usize> {
+    if !replayed_prefix {
+        return None;
+    }
+    match skip_reason {
+        Some(cache_stabilization::prefix_replay::ReplaySkip::PrefixContentDiverged {
+            replayed_prefix_msgs,
+            ..
+        }) => (replayed_prefix_msgs > 0).then_some(replayed_prefix_msgs),
+        None => prev_fwd.map(<[serde_json::Value]>::len).filter(|&n| n > 0),
+        _ => None,
+    }
+}
+
+fn trim_ephemeral_eval_tail(
+    originals: &mut Vec<serde_json::Value>,
+    forwarded: &mut Vec<serde_json::Value>,
+    request_id: &str,
+) {
+    if cache_stabilization::prefix_replay::is_ephemeral_eval_tail(originals)
+        && originals.len() == forwarded.len()
+        && originals.len() >= 2
+    {
+        originals.pop();
+        forwarded.pop();
+        tracing::debug!(
+            event = "prefix_replay_eval_tail_trimmed",
+            request_id = %request_id,
+            stored_messages = originals.len(),
+            "prefix replay: trimmed ephemeral eval tail before parking"
+        );
+    }
+}
+
 pub(super) fn place_replay_breakpoints(
     parsed: &mut serde_json::Value,
     overlaid: Vec<serde_json::Value>,
     tail_breakpoints: usize,
+    replay_anchor_msgs: Option<usize>,
     request_id: &str,
 ) -> (Vec<serde_json::Value>, usize, usize) {
     use crate::cache_stabilization::prefix_replay::{
-        ANTHROPIC_CACHE_CONTROL_LIMIT, message_slots_within_budget, place_tail_cache_breakpoints,
-        trim_system_breakpoints_to_budget,
+        ANTHROPIC_CACHE_CONTROL_LIMIT, message_slots_within_budget,
+        place_tail_cache_breakpoints_with_anchor, trim_system_breakpoints_to_budget,
     };
 
     // Anthropic counts `cache_control` across `system`, `tools` and `messages`
@@ -770,8 +809,12 @@ pub(super) fn place_replay_breakpoints(
              to keep the request under the provider's limit"
         );
     }
-    let (normalized, breakpoints_placed) =
-        place_tail_cache_breakpoints(overlaid, slots.tail, slots.scaffold);
+    let (normalized, breakpoints_placed) = place_tail_cache_breakpoints_with_anchor(
+        overlaid,
+        slots.tail,
+        slots.scaffold,
+        replay_anchor_msgs,
+    );
     // Pay for the scaffolding marker out of `system`, and do it from what is
     // really on the body rather than from what was planned, so a plan that did
     // not come off cannot leave the request over the limit.
@@ -1189,10 +1232,16 @@ fn replay_prefix(
             uptime_seconds,
         );
     }
+    let replay_anchor_msgs =
+        compute_replay_anchor(replayed_prefix, skip_reason, prev_fwd.as_deref());
     let (normalized, breakpoints_placed, system_markers_trimmed) = match markers {
-        Some((tail_breakpoints, _)) => {
-            place_replay_breakpoints(&mut parsed, overlaid, tail_breakpoints, request_id)
-        }
+        Some((tail_breakpoints, _)) => place_replay_breakpoints(
+            &mut parsed,
+            overlaid,
+            tail_breakpoints,
+            replay_anchor_msgs,
+            request_id,
+        ),
         None => {
             let tools = parsed
                 .get("tools")
@@ -1247,11 +1296,15 @@ fn replay_prefix(
         return final_body;
     }
 
+    let mut store_originals = original_messages;
+    let mut store_forwarded = forwarded_messages;
+    trim_ephemeral_eval_tail(&mut store_originals, &mut store_forwarded, request_id);
+
     store.begin_request(
         request_id,
         session_key,
-        original_messages,
-        forwarded_messages,
+        store_originals,
+        store_forwarded,
         cache_stabilization::prefix_replay::forwarded_system_digest(parsed.get("system")),
     );
     final_body

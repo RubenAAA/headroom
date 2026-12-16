@@ -268,7 +268,7 @@ fn lang_config(language: CodeLanguage) -> Option<LangConfig> {
         CodeLanguage::Typescript => LangConfig {
             import_nodes: &["import_statement", "import_declaration"],
             function_nodes: &["function_declaration", "method_definition"],
-            class_nodes: &["class_declaration"],
+            class_nodes: &["class_declaration", "abstract_class_declaration"],
             type_nodes: &["interface_declaration", "type_alias_declaration"],
             body_node_types: &["statement_block"],
             class_body_node_types: Some(&["class_body"]),
@@ -1998,23 +1998,41 @@ impl<'a> Ctx<'a> {
             return false;
         }
         let leading = self.leading_comment_text(node, captured);
-        let text = leading + self.node_text(node);
         let mut has_func_or_class = false;
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            if self.lang.is_function(child.kind()) || self.lang.is_class(child.kind()) {
+            let ck = child.kind();
+            let is_class = self.lang.is_class(ck) || ck == "class";
+            if self.lang.is_function(ck) || is_class {
                 has_func_or_class = true;
-                let compressed = self.compress_function_ast(child);
+                let raw = if is_class && child.start_position().row < child.end_position().row {
+                    self.compress_class_ast(child)
+                } else {
+                    self.compress_function_ast(child)
+                };
+                // Both `compress_class_ast` and `compress_function_ast` slice
+                // whole lines from column 0, which already includes the
+                // same-line `export ` prefix; drop those leading columns before
+                // reattaching `export_prefix` so `export` is never doubled.
+                let col = child.start_position().column;
+                let compressed = if col > 0 && raw.len() >= col && raw.is_char_boundary(col) {
+                    &raw[col..]
+                } else {
+                    raw.as_str()
+                };
                 let export_prefix = &self.code[node.start_byte()..child.start_byte()];
                 let export_suffix = &self.code[child.end_byte()..node.end_byte()];
-                structure
-                    .function_signatures
-                    .push(format!("{export_prefix}{compressed}{export_suffix}"));
+                let full = format!("{leading}{export_prefix}{compressed}{export_suffix}");
+                if is_class {
+                    structure.class_definitions.push(full);
+                } else {
+                    structure.function_signatures.push(full);
+                }
                 break;
             }
         }
         if !has_func_or_class {
-            structure.imports.push(text);
+            structure.imports.push(leading + self.node_text(node));
         }
         captured.insert(range);
         true

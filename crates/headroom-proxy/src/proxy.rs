@@ -822,7 +822,7 @@ pub(crate) async fn forward_http(
             path_for_log: &path_for_log,
         });
 
-        outcome_ctx = Some(forward::build_outcome_context(
+        let mut ctx = forward::build_outcome_context(
             &buffered,
             endpoint,
             &headers_snapshot,
@@ -835,10 +835,9 @@ pub(crate) async fn forward_http(
                 proactive_expansion_applied,
             },
             _tags.clone(),
-        ));
-        if let Some(ctx) = outcome_ctx.as_mut() {
-            ctx.transforms_applied.extend(shaper_labels);
-        }
+        )
+        .await;
+        ctx.transforms_applied.extend(shaper_labels);
         forward::record_compression_observations(
             &state,
             &request_id,
@@ -853,9 +852,8 @@ pub(crate) async fn forward_http(
         stage_timer.record("compression", compression_ms);
         // Same number the stage timer just took: this is headroom's own cost,
         // which is what `overhead_ms` means everywhere it is reported.
-        if let Some(ctx) = outcome_ctx.as_mut() {
-            ctx.overhead_ms = compression_ms;
-        }
+        ctx.overhead_ms = compression_ms;
+        outcome_ctx = Some(ctx);
 
         let body_to_send = forward::consume_compression_outcome(
             outcome,
@@ -1023,7 +1021,6 @@ pub(crate) async fn forward_http(
             forward::PresendBodies {
                 body_to_send: &body_to_send,
                 original_buffered: &original_buffered,
-                original_buffered_len,
             },
             forward::RequestScope {
                 state: &state,

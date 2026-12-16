@@ -867,6 +867,104 @@ pub(crate) async fn handle_ccr_response(
     }
 }
 
+/// Resolve headroom_retrieve calls left after the retrieval/memory
+/// alternation budget, without spending another model round. The last memory
+/// continuation can itself ask for a retrieval, after CCR already ran in that
+/// pass; leaving it in the response would make the stream rewriter drop a tool
+/// the client cannot run. Fetch it locally and splice the answer into the
+/// response so the client can continue with the recovered context.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn splice_residual_ccr_calls_in_place(
+    body_bytes: &bytes::Bytes,
+    forwarded_request: &bytes::Bytes,
+    ccr_store: &dyn headroom_core::ccr::CcrStore,
+    stores: Option<&std::sync::Arc<crate::ctx::projects::ProjectStores>>,
+    config: &Config,
+    request_id: &str,
+    outgoing_headers: &http::HeaderMap,
+    provider: &str,
+    redact: Option<crate::redact::RedactRef>,
+) -> bytes::Bytes {
+    use headroom_core::ccr::response_handler::{CCRResponseHandler, ResponseHandlerConfig};
+
+    let handler = CCRResponseHandler::new(Some(ResponseHandlerConfig {
+        enabled: true,
+        max_retrieval_rounds: config.ccr_max_retrieval_rounds,
+        strip_ccr_from_response: false,
+    }));
+    let Some(mut response) = ccr_response::parse_ccr_response(body_bytes, request_id) else {
+        return body_bytes.clone();
+    };
+    let (calls, _) = handler.parse_ccr_tool_calls(&response, provider);
+    if calls.is_empty() {
+        return body_bytes.clone();
+    }
+    let Some(current_request) = ccr_response::parse_ccr_request(forwarded_request, request_id)
+    else {
+        return body_bytes.clone();
+    };
+
+    let items_field = if provider == "openai_responses" {
+        "input"
+    } else {
+        "messages"
+    };
+    let stale_reads = current_request
+        .get(items_field)
+        .and_then(serde_json::Value::as_array)
+        .map(|messages| crate::compression::ctx_offload::stale_offloaded_reads(messages))
+        .unwrap_or_default();
+
+    let mut results = Vec::with_capacity(calls.len());
+    for call in &calls {
+        results.push(
+            ccr_response::fetch_one_ccr_call(
+                call,
+                ccr_store,
+                stores,
+                outgoing_headers,
+                &current_request,
+                config,
+                &stale_reads,
+                &redact,
+                request_id,
+                0,
+            )
+            .await,
+        );
+    }
+
+    let spliced = handler.splice_ccr_results_as_text(&mut response, &results, provider);
+    if spliced != calls.len() {
+        tracing::warn!(
+            event = "ccr_resolver_limit_splice_incomplete",
+            request_id = %request_id,
+            calls = calls.len(),
+            spliced,
+            "ccr: could not splice every retrieval left after resolver alternations"
+        );
+    }
+    if spliced == 0 {
+        return body_bytes.clone();
+    }
+
+    tracing::warn!(
+        event = "ccr_resolver_limit_spliced",
+        request_id = %request_id,
+        calls = calls.len(),
+        spliced,
+        "ccr: resolver alternation limit reached; served remaining retrievals in place"
+    );
+    crate::observability::ccr_retrieval::observe_outcome(
+        crate::observability::ccr_retrieval::OUTCOME_SPLICED_BUDGET,
+        spliced as u64,
+    );
+
+    serde_json::to_vec(&response)
+        .map(bytes::Bytes::from)
+        .unwrap_or_else(|_| body_bytes.clone())
+}
+
 /// Retries for a memory continuation that fails for a reason that may pass.
 pub(super) const MEMORY_CONTINUATION_RETRIES: u32 = 2;
 

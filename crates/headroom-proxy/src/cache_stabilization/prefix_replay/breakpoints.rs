@@ -384,7 +384,7 @@ pub fn normalize_message_cache_control(messages: Vec<Value>) -> Vec<Value> {
 }
 
 /// One `cache_control` position: which message, and which block within it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct CacheTarget {
     pub(super) message_idx: usize,
     pub(super) block_idx: usize,
@@ -426,10 +426,41 @@ pub(super) struct CacheTarget {
 /// The second slot is a hedge against a longer jump, not a requirement. That is
 /// the margin the scaffolding marker is allowed to spend when the budget leaves
 /// no other way to pay for it.
+/// Anthropic's prompt cache only looks back ~20 content blocks from each
+/// `cache_control` breakpoint to find a prior cached entry. When a turn jumps
+/// forward by at least this many blocks past the replayed warm prefix tail
+/// (e.g. a forked transcript-eval turn arriving 37–62 messages later), placing
+/// both tail slots on the new tail misses the warm entry and rebuilds 150K+
+/// tokens from `m0`. Anchoring one tail slot at `replayed_len - 1` hits the
+/// warm prefix directly. Normal turns add ≤10 blocks, so this never fires on
+/// ordinary steps.
+const LOOKBACK_ANCHOR_BLOCK_THRESHOLD: usize = 18;
+
+fn message_block_count(msg: &Value) -> usize {
+    msg.get("content")
+        .and_then(Value::as_array)
+        .map_or(1, |arr| arr.len().max(1))
+}
+
 pub fn place_tail_cache_breakpoints(
     messages: Vec<Value>,
     tail_slots: usize,
     scaffold: bool,
+) -> (Vec<Value>, usize) {
+    place_tail_cache_breakpoints_with_anchor(messages, tail_slots, scaffold, None)
+}
+
+/// Like [`place_tail_cache_breakpoints`], with an optional `replay_anchor_msgs`
+/// naming the length of the warm replayed prefix. When `tail_slots >= 2` and
+/// the newest cacheable target sits at least [`LOOKBACK_ANCHOR_BLOCK_THRESHOLD`]
+/// content blocks past `replay_anchor_msgs`, one tail slot is anchored on the
+/// warm boundary (`< replay_anchor_msgs`) so Anthropic's 20-block lookback hits
+/// the previously cached prefix instead of falling back to message 0.
+pub fn place_tail_cache_breakpoints_with_anchor(
+    messages: Vec<Value>,
+    tail_slots: usize,
+    scaffold: bool,
+    replay_anchor_msgs: Option<usize>,
 ) -> (Vec<Value>, usize) {
     let mut out: Vec<Value> = Vec::with_capacity(messages.len());
     // The last cacheable target of each message, oldest first. Only the tail of
@@ -517,9 +548,17 @@ pub fn place_tail_cache_breakpoints(
                     // marked block, so a marker placed after this one would
                     // pull the ephemeral block into the cached prefix — the
                     // exact thing that costs 19% of the bill.
+                    let is_ephemeral_block = is_ephemeral_client_block(block)
+                        || (i == final_message
+                            && out[i].get("role").and_then(Value::as_str) == Some("user")
+                            && block.get("type").and_then(Value::as_str) == Some("text")
+                            && block
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(is_non_cacheable_tail_text));
                     if i > 0
                         && (i == final_message || latest_user_message == Some(i))
-                        && is_ephemeral_client_block(block)
+                        && is_ephemeral_block
                     {
                         sealed = true;
                     }
@@ -564,7 +603,10 @@ pub fn place_tail_cache_breakpoints(
             // simply never selected while it is the final message.
             let final_ephemeral = i > 0
                 && (i == final_message || latest_user_message == Some(i))
-                && is_ephemeral_client_text(&text);
+                && (is_ephemeral_client_text(&text)
+                    || (i == final_message
+                        && msg.get("role").and_then(Value::as_str) == Some("user")
+                        && is_non_cacheable_tail_text(&text)));
             let eligible = !text.trim().is_empty() && !is_proactive_expansion_text(&text);
             if eligible {
                 let mut m = msg.as_object().cloned().unwrap_or_default();
@@ -602,14 +644,50 @@ pub fn place_tail_cache_breakpoints(
         None
     };
 
-    // Re-place the breakpoints on the latest ordinary blocks, newest first. A
-    // proactive expansion is a one-time tail and must never become the cache
-    // target: doing so converts its first appearance into a cache write.
-    let mut placed = 0usize;
-    for target in scaffold_target
-        .iter()
-        .chain(cacheable_targets.iter().rev().take(tail_slots))
+    // Select up to `tail_slots` targets from `cacheable_targets`. Normally
+    // these are the `tail_slots` newest targets; when a turn jumps past
+    // Anthropic's ~20-block lookback from a warm replayed prefix, spend one of
+    // the ≥2 tail slots on the last cacheable target inside that replayed
+    // prefix so the provider hits the warm cache instead of rebuilding from m0.
+    let mut selected_tail: Vec<CacheTarget> = Vec::with_capacity(tail_slots);
+    if tail_slots >= 2
+        && let Some(anchor_len) = replay_anchor_msgs.filter(|&n| n > 0 && n < out.len())
+        && let Some(&newest) = cacheable_targets.last()
+        && newest.message_idx >= anchor_len
     {
+        let gap_blocks: usize = out[anchor_len..=newest.message_idx]
+            .iter()
+            .map(message_block_count)
+            .sum();
+        if gap_blocks >= LOOKBACK_ANCHOR_BLOCK_THRESHOLD
+            && let Some(&anchor) = cacheable_targets
+                .iter()
+                .rev()
+                .find(|t| t.message_idx < anchor_len)
+            && Some(anchor) != scaffold_target
+        {
+            selected_tail.push(newest);
+            selected_tail.push(anchor);
+            for &extra in cacheable_targets
+                .iter()
+                .rev()
+                .skip(1)
+                .filter(|&&t| t != anchor)
+                .take(tail_slots.saturating_sub(2))
+            {
+                selected_tail.push(extra);
+            }
+        }
+    }
+    if selected_tail.is_empty() {
+        selected_tail.extend(cacheable_targets.iter().rev().take(tail_slots).copied());
+    }
+
+    // Re-place the breakpoints on the selected ordinary blocks. A proactive
+    // expansion is a one-time tail and must never become the cache target:
+    // doing so converts its first appearance into a cache write.
+    let mut placed = 0usize;
+    for target in scaffold_target.iter().chain(selected_tail.iter()) {
         let CacheTarget {
             message_idx,
             block_idx,

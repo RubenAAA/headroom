@@ -14,6 +14,9 @@ number to its window; do not quote across windows.
 - [`subscription-meter-weights.md`](subscription-meter-weights.md): the
   subscription meter, fitted per token class: output 39% of use, cache
   reads 33%, 1h writes 27%, fresh input 1%; forced 1h TTL rechecked.
+- [`subscription-quota-forecast.md`](subscription-quota-forecast.md): 5h and
+  7d percentages have different bucket sizes; combine typical-time and
+  current-rate estimates into one point, and keep reset windows identifiable.
 - [`sqlite-copy-needs-backup-api.md`](sqlite-copy-needs-backup-api.md):
   a file copy of a live WAL-mode DB without its `-wal` reads as malformed;
   copy with the backup API.
@@ -75,3 +78,7 @@ number to its window; do not quote across windows.
   Zen's free-tier 429 follows the exit IP and resets at 00:00 UTC; a fresh exit
   carried about 150 requests; Nord rejects most logins; rotation is budgeted,
   backed off and probed against Zen.
+- [retrieval-after-resolver-budget.md](retrieval-after-resolver-budget.md):
+  the last memory continuation can ask for CCR after the bounded resolver loop
+  has already run CCR; the proxy now splices that retrieval locally, and the
+  Claude subagent hook reads its own transcript to continue.

@@ -803,6 +803,7 @@ impl OutcomeSink for CodexWsOutcomeSink {
         let priced_basis = outcome.compression_savings_cost_basis().to_string();
         let split = headroom_core::savings_ledger::SavingsSplit {
             new_input_tokens: outcome.new_input_tokens(),
+            saved_replayed: outcome.replayed_tokens_saved,
             overhead_tokens: outcome.hidden_rounds.total_tokens(),
             overhead_usd: outcome.hidden_rounds_cost_usd(),
             ..Default::default()

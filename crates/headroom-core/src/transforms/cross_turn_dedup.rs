@@ -468,12 +468,91 @@ pub fn dedup_messages(messages: &mut [Value], frozen_message_count: usize) -> De
 /// [`dedup_messages`]. A message that ages out of the tail is rewritten on a
 /// later request, so this changes bytes already sent once: use it where the
 /// prompt cache is not paid for.
+/// Map every `tool_use` / `tool_calls` id in `messages` to `(tool_name, bash_command)`
+/// so cross-turn dedup never folds verbatim/byte-exact file reads (`Read`,
+/// `read_file`, `Skill`, `headroom_retrieve`, or `HEADROOM_PROTECT_READS` shell reads)
+/// into unfollowable `[↑NL same as msg M: ...]` pointers (upstream `5f9896339`).
+fn collect_tool_call_meta(
+    messages: &[Value],
+) -> (
+    std::collections::HashMap<String, String>,
+    std::collections::HashMap<String, String>,
+) {
+    let mut names = std::collections::HashMap::new();
+    let mut read_cmds = std::collections::HashMap::new();
+    let protect_shell_reads = super::read_protection::read_protection_enabled();
+
+    let mut record = |id: &str, name: &str, cmd: Option<&str>| {
+        if id.is_empty() {
+            return;
+        }
+        names.insert(id.to_string(), name.to_string());
+        if protect_shell_reads
+            && let Some(c) = cmd
+            && super::read_protection::is_read_command(c)
+        {
+            read_cmds.insert(id.to_string(), c.to_string());
+        }
+    };
+
+    for msg in messages {
+        if let Some(content) = msg.get("content").and_then(Value::as_array) {
+            for block in content {
+                if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                    continue;
+                }
+                let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+                let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                let cmd = block
+                    .get("input")
+                    .and_then(|v| v.get("command").or_else(|| v.get("cmd")))
+                    .and_then(Value::as_str);
+                record(id, name, cmd);
+            }
+        }
+        if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                let id = call.get("id").and_then(Value::as_str).unwrap_or("");
+                let func = call.get("function");
+                let name = func
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let args_val = func.and_then(|f| f.get("arguments")).and_then(|a| {
+                    a.as_str()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .or_else(|| a.is_object().then(|| a.clone()))
+                });
+                let cmd = args_val
+                    .as_ref()
+                    .and_then(|v| v.get("command").or_else(|| v.get("cmd")))
+                    .and_then(Value::as_str);
+                record(id, name, cmd);
+            }
+        }
+    }
+    (names, read_cmds)
+}
+
 pub fn dedup_messages_with_user_text(
     messages: &mut [Value],
     frozen_message_count: usize,
     user_text_tail: usize,
 ) -> DedupStats {
     let tail_start = messages.len().saturating_sub(user_text_tail);
+    let (tool_names, read_cmds) = collect_tool_call_meta(messages);
+    let is_protected_tool = |tool_id: Option<&str>, text: &str| -> bool {
+        let Some(id) = tool_id else {
+            return false;
+        };
+        if tool_names.get(id).is_some_and(|name| {
+            crate::tool_exclusion::is_verbatim_excluded(name)
+                || crate::tool_exclusion::is_byte_exact_excluded(name)
+        }) {
+            return true;
+        }
+        read_cmds.contains_key(id) && super::read_protection::read_output_should_be_protected(text)
+    };
     // (message index, Some(block index) for content-list blocks or None for
     // string-content tool messages, Some(sub-block index) when the block's own
     // content is a list holding one text part), parallel to `dblocks`.
@@ -508,6 +587,7 @@ pub fn dedup_messages_with_user_text(
                     if obj.get("type").and_then(Value::as_str) != Some("tool_result") {
                         continue;
                     }
+                    let tool_use_id = obj.get("tool_use_id").and_then(Value::as_str);
                     let protected = frozen || crate::cache_control::carries_cache_control(block);
                     let (text, sub) = match obj.get("content") {
                         Some(Value::String(t)) => (t.as_str(), None),
@@ -537,7 +617,7 @@ pub fn dedup_messages_with_user_text(
                     dblocks.push(DedupBlock {
                         text: text.to_string(),
                         turn: i,
-                        protected,
+                        protected: protected || is_protected_tool(tool_use_id, text),
                     });
                 }
             }
@@ -555,11 +635,13 @@ pub fn dedup_messages_with_user_text(
                 if content.is_empty() {
                     continue;
                 }
+                let tool_call_id = msg.get("tool_call_id").and_then(Value::as_str);
                 let protected = frozen
                     || (user_text && i >= tail_start)
                     || msg
                         .as_object()
-                        .is_some_and(|o| o.contains_key("cache_control"));
+                        .is_some_and(|o| o.contains_key("cache_control"))
+                    || (!user_text && is_protected_tool(tool_call_id, content));
                 locs.push((i, None, None));
                 dblocks.push(DedupBlock {
                     text: content.clone(),
@@ -1242,5 +1324,38 @@ mod tests {
             out1[..],
             "prompt-cache prefix must stay byte-stable"
         );
+    }
+
+    /// Upstream `5f9896339`: a re-read `Read` tool result must stay byte-exact
+    /// (never folded into `[↑NL same as msg M]`), while still serving as a
+    /// reference target for non-read tool outputs like `Bash`.
+    #[test]
+    fn dedup_messages_never_folds_read_tool_results() {
+        let span = code("", 14);
+        let mut messages = vec![
+            serde_json::json!({
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "a.py"}}]
+            }),
+            tool_result_msg(&span, "r1"),
+            serde_json::json!({
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "r2", "name": "Read", "input": {"file_path": "a.py"}}]
+            }),
+            tool_result_msg(&span, "r2"),
+            serde_json::json!({
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "git diff"}}]
+            }),
+            tool_result_msg(&format!("diff header\n{span}\nfooter"), "b1"),
+        ];
+
+        let stats = dedup_messages(&mut messages, 0);
+        // Second Read stays completely verbatim.
+        assert_eq!(messages[3]["content"][0]["content"], span);
+        // Bash output can still fold against the protected Read.
+        assert_eq!(stats.spans_folded, 1);
+        let bash_out = messages[5]["content"][0]["content"].as_str().unwrap();
+        assert!(bash_out.contains("same as msg"), "{bash_out}");
     }
 }

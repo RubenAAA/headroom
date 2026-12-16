@@ -84,10 +84,11 @@ pub const DEFAULT_VERBATIM_EXCLUDE_TOOLS: &[&str] = &[
     "caveman_retrieve",
 ];
 
-/// File-READ tools whose output the excluded-tool lossless fold must never
-/// REWRITE. A strictly weaker protection than
-/// [`DEFAULT_VERBATIM_EXCLUDE_TOOLS`]: this gates only the fold, so these
-/// tools keep cross-turn dedup and the age-based lossy fall-through.
+/// File-READ tools whose output neither the excluded-tool lossless fold nor
+/// cross-turn dedup may REWRITE (upstream `5f9896339`). A strictly weaker
+/// protection than [`DEFAULT_VERBATIM_EXCLUDE_TOOLS`]: age-based lossy
+/// fall-through still applies when configured, and read results still serve as
+/// reference targets for later non-read dedup blocks.
 ///
 /// Mirrors Python `DEFAULT_BYTE_EXACT_EXCLUDE_TOOLS`. A read result hands
 /// the fold raw file bytes; the fold inverts on our side, but the model

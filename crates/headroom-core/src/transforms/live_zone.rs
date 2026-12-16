@@ -153,6 +153,23 @@ const STRATEGY_JSON_MINIFIER: &str = "json_minifier";
 /// The comment-elision tier (which mints a CCR marker) and the schema fold are
 /// NOT ported — `headroom/transforms/config_compressor.py` still owns those.
 const STRATEGY_CONFIG_LOSSLESS: &str = "config_lossless";
+/// Reversible fold of a build/log block (ANSI strip + repeated-line runs) when
+/// `LogCompressor` declines (upstream #5095).
+const STRATEGY_LOSSLESS_LOG: &str = "lossless_log";
+/// Reversible fold of a grep/search block (heading fold) when `SearchCompressor`
+/// declines or fails to shrink (upstream #5095).
+const STRATEGY_LOSSLESS_SEARCH: &str = "lossless_search";
+
+/// Lossless strategies drop nothing recoverable, so they never emit CCR markers.
+pub(super) fn is_lossless_strategy(strategy: &str) -> bool {
+    matches!(
+        strategy,
+        STRATEGY_JSON_MINIFIER
+            | STRATEGY_CONFIG_LOSSLESS
+            | STRATEGY_LOSSLESS_LOG
+            | STRATEGY_LOSSLESS_SEARCH
+    )
+}
 /// Strategy tag emitted when a block belonging to an `--exclude-tools` tool was
 /// folded losslessly instead of compressed. Distinct from
 /// [`STRATEGY_CONFIG_LOSSLESS`] so the manifest shows *why* the cheaper fold
