@@ -4,7 +4,7 @@
 # Turn 1 uses --model; later turns use --continue. Logs to <arm-dir>/turns.log.
 set -u
 ARM_DIR="$1"; MODEL="$2"; START="$3"; END="$4"
-SOURCE=/home/ruben/headroom-proxy.log.4
+SOURCE="${HEADROOM_LOG:-$HOME/headroom-proxy.log.4}"
 CHUNK=60000   # bytes per turn (~15k tokens)
 STRIDE=100000  # byte offset step (keeps chunks fresh)
 LOG="$ARM_DIR/turns.log"

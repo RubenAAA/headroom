@@ -39,7 +39,7 @@ through `paths.rs` helpers.
 
 | path | owner |
 |---|---|
-| `~/.claude-personal/context-mode/` | the **context-mode MCP plugin** — its own `sessions/`, `content/`, `ccr.db` |
+| `~/.claude/context-mode/` | the **context-mode MCP plugin** — its own `sessions/`, `content/`, `ccr.db` |
 | `~/.claude-work/`, `~/.claude-personal/` | Claude Code config roots (`CLAUDE_CONFIG_DIR`) |
 | `~/.local/state/headroom/proxy.log` | wherever the launcher redirected proxy stdout — not a path headroom chooses |
 
@@ -58,7 +58,7 @@ and is stale, that is why — check `/proc` before trusting it.
 
 The ctx content store was ported from the context-mode plugin and kept that
 tool's directory, so until this change headroom's sessions DB was written to
-`~/.claude-personal/context-mode/sessions/proxy.db` — inside an unrelated
+`~/.claude/context-mode/sessions/proxy.db` — inside an unrelated
 tool's state, beside that tool's own identically-named `sessions/` and
 `content/` directories. Two independent programs writing DBs of the same shape
 into one tree is a bad place to debug from, and it is not where an operator
@@ -69,7 +69,7 @@ kept — pointing `--ctx-store-dir` at the old directory still works, and is how
 you keep an existing store:
 
 ```
---ctx-store-dir ~/.claude-personal/context-mode
+--ctx-store-dir ~/.claude/context-mode
 ```
 
 There is no automatic migration. An upgraded proxy that is not given the flag

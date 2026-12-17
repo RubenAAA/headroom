@@ -41,7 +41,7 @@ seconds.
 ### Why memory costs 1.5 s
 
 Measured against the live index
-(`~/.claude-personal/context-mode/memory/memories_index.db`: 4,125 chunks,
+(`~/.claude/context-mode/memory/memories_index.db`: 4,125 chunks,
 28k vocabulary words, 552 sources), read-only, from Python:
 
 - The query is the whole last user text block (`extract_user_query`), cut to

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3 -I
 """Schema discovery for drops audit: emit only key names and value-type histograms, no raw values."""
-import json, collections, sys
-path = "/home/ruben/headroom-proxy.log"
+import json, collections, sys, os
+path = os.environ.get("HEADROOM_LOG", os.path.expanduser("~/headroom-proxy.log"))
 targets = ("codex_unhandled_stream_event", "responses_stream_event_shape")
 top_keys = collections.Counter()
 nested = collections.Counter()

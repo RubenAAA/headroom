@@ -1,10 +1,9 @@
 #!/usr/bin/env python3 -I
 """List tool/call/name-ish event names (counts only) + key schemas (names+types) for candidates."""
-import json, collections
+import json, collections, os
 
-FILES = ["/home/ruben/headroom-proxy.log", "/home/ruben/headroom-proxy.log.1",
-         "/home/ruben/headroom-proxy.log.2", "/home/ruben/headroom-proxy.log.3",
-         "/home/ruben/headroom-proxy.log.4"]
+LOG = os.environ.get("HEADROOM_LOG", os.path.expanduser("~/headroom-proxy.log"))
+FILES = [LOG] + [f"{LOG}.{i}" for i in range(1, 5)]
 CANDS = {"model_route_translate", "ccr_retrieval_call", "memory_tools_injected",
          "tool_search_deferral", "routed_function_call_without_added",
          "routed_duplicate_call_id_renamed", "routed_done_with_open_block",

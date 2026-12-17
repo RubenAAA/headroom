@@ -1,7 +1,7 @@
 #!/usr/bin/env python3 -I
 """Final drops-audit aggregation. Exact fields.event match only."""
 import json, collections, re
-path = "/home/ruben/headroom-proxy.log"
+path = os.environ.get("HEADROOM_LOG", os.path.expanduser("~/headroom-proxy.log"))
 uh_n = 0; sh_n = 0
 uh_ts = [None, None]; sh_ts = [None, None]
 uh_by = collections.Counter(); uh_max = {}

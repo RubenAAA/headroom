@@ -1,7 +1,7 @@
 #!/usr/bin/env python3 -I
 """Compact structural summary of responses_stream_event_shape lines. No raw values."""
-import json, collections
-path = "/home/ruben/headroom-proxy.log"
+import json, collections, os
+path = os.environ.get("HEADROOM_LOG", os.path.expanduser("~/headroom-proxy.log"))
 
 def struct_sig(v, depth=0):
     if isinstance(v, dict):

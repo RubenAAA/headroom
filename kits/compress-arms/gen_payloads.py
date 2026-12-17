@@ -110,11 +110,10 @@ def prose_block(nbytes):
     return "\n\n".join(paras)[:nbytes]
 
 
-REAL_CODE = (Path("/home/ruben/headroom/crates/headroom-core/src/transforms/"
-                "dense_line_elider.rs").read_text() +
-             Path("/home/ruben/headroom/crates/headroom-core/src/tool_exclusion.rs")
-             .read_text())
-REAL_PROSE = Path("/home/ruben/headroom/AGENTS.md").read_text()
+REPO = Path(__file__).resolve().parents[2]
+REAL_CODE = ((REPO / "crates/headroom-core/src/transforms/dense_line_elider.rs").read_text() +
+             (REPO / "crates/headroom-core/src/tool_exclusion.rs").read_text())
+REAL_PROSE = (REPO / "AGENTS.md").read_text()
 
 
 def code_block(nbytes):

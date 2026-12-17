@@ -346,7 +346,7 @@ Options:
           [possible values: true, false]
 
       --ctx-store-dir <CTX_STORE_DIR>
-          CTX-2: base directory for the sessions/content DBs. When unset, defaults to `<workspace>/ctx` (`~/.headroom/ctx`). Only consulted when `ctx_capture` is enabled. Point this at `~/.claude-personal/context-mode` to keep reading a store written before the default moved under the workspace root.
+          CTX-2: base directory for the sessions/content DBs. When unset, defaults to `<workspace>/ctx` (`~/.headroom/ctx`). Only consulted when `ctx_capture` is enabled. Point this at `~/.claude/context-mode` to keep reading a store written before the default moved under the workspace root.
           
           Source priority: CLI flag → `HEADROOM_PROXY_CTX_STORE_DIR` env var → default.
           

@@ -23,7 +23,7 @@
 > # (should go to ~0), and usage_baseline_skipped counts
 > import json
 > ev = skipped = 0
-> for l in open("/home/ruben/headroom-proxy.log", errors="replace"):
+> for l in open("~/headroom-proxy.log", errors="replace"):
 >     if "cache_recache_observed" in l or "usage_baseline_skipped" in l:
 >         fl = (json.loads(l).get("fields") or json.loads(l))
 >         skipped += fl.get("event") == "usage_baseline_skipped"

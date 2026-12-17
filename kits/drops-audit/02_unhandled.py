@@ -1,7 +1,7 @@
 #!/usr/bin/env python3 -I
 """Aggregate codex_unhandled_stream_event: names, line counts, count-field stats, time range."""
-import json, collections
-path = "/home/ruben/headroom-proxy.log"
+import json, collections, os
+path = os.environ.get("HEADROOM_LOG", os.path.expanduser("~/headroom-proxy.log"))
 by_name = collections.Counter()
 count_vals = collections.defaultdict(list)
 ts_min = ts_max = None

@@ -7,7 +7,7 @@
 //! markdown/blank-line chunker.
 //!
 //! The schema is **byte-compatible** with the TS store, so a context-mode DB
-//! at `~/.claude-personal/context-mode/content/<hash>.db` opens cleanly if one
+//! at `~/.claude/context-mode/content/<hash>.db` opens cleanly if one
 //! is pointed at with `--ctx-store-dir`. Headroom's own store defaults to
 //! `<workspace>/ctx` (see [`store::default_base_dir`]) — schema compatibility
 //! is not a reason to write into another tool's state directory.

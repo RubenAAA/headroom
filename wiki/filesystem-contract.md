@@ -84,7 +84,7 @@ on first sight. Everything is keyed by project except the CCR store:
 
 The schema is byte-compatible with the old TypeScript context-mode store,
 so a pre-move store still opens: point `--ctx-store-dir` at
-`~/.claude-personal/context-mode` to keep reading it. No migration runs —
+`~/.claude/context-mode` to keep reading it. No migration runs —
 a fresh default starts empty.
 
 ### Config bucket (`HEADROOM_CONFIG_DIR`)
@@ -143,7 +143,7 @@ proxy up by port.
 ## Capture corpus and bench copies
 
 - `HEADROOM_CAPTURE_DIR` (unset by default — `restart-headroom.sh` execs with `env -u`) arms request-body capture for the offload simulator: `$DIR/req-<run_id>-<seq>.json` plus final wire bytes in `$DIR/out/<request_id>.json` (`cache_stabilization::capture`). Re-arm per question into a fresh directory (e.g. `$HOME/headroom-capture-<question>`); bodies only, never headers, and capture never blocks a live request.
-- `target/memory_search_bench/memories_index.db` (+ `-wal`) is the `memory_search` bench's copy of the live memory index, so the bench never opens the proxy's file. The source defaults to `~/.claude-personal/context-mode/memory/memories_index.db` (`HEADROOM_MEMORY_INDEX` overrides it; `CARGO_TARGET_DIR` moves the copy).
+- `target/memory_search_bench/memories_index.db` (+ `-wal`) is the `memory_search` bench's copy of the live memory index, so the bench never opens the proxy's file. The source defaults to `~/.claude/context-mode/memory/memories_index.db` (`HEADROOM_MEMORY_INDEX` overrides it; `CARGO_TARGET_DIR` moves the copy).
 
 ## Retired paths (read-only mirror in `upstream-python/`)
 

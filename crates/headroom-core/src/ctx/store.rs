@@ -5,7 +5,7 @@
 //! Reciprocal Rank Fusion with `K = 60`, proximity re-rank, Levenshtein typo
 //! correction against a `vocabulary` table), and the markdown/blank-line
 //! chunker are ported 1:1 so an existing per-project DB created by the TS
-//! implementation at `~/.claude-personal/context-mode/content/<hash>.db`
+//! implementation at `~/.claude/context-mode/content/<hash>.db`
 //! opens cleanly and returns the same top-k for the same query.
 //!
 //! # Concurrency
@@ -1977,7 +1977,7 @@ pub fn content_db_path(base: &Path, project_dir: &str) -> PathBuf {
 /// unset and no workspace override is set (we never guess a home path).
 ///
 /// This store was ported from the context-mode plugin and initially kept that
-/// tool's directory (`~/.claude-personal/context-mode`), which put headroom's
+/// tool's directory (`~/.claude/context-mode`), which put headroom's
 /// sessions DB inside an unrelated tool's state — invisible where an operator
 /// looks for it, and mixed in with that tool's own `sessions/` and `content/`
 /// shards. Everything headroom writes belongs under the workspace root defined

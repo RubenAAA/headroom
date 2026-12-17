@@ -1,7 +1,7 @@
 #!/usr/bin/env python3 -I
 """Analyze truncated (len=700, non-JSON) shapes: key names only, values masked."""
 import json, re, collections
-path = "/home/ruben/headroom-proxy.log"
+path = os.environ.get("HEADROOM_LOG", os.path.expanduser("~/headroom-proxy.log"))
 keyre = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:')
 by_event_keys = collections.defaultdict(collections.Counter)
 by_event_n = collections.Counter()

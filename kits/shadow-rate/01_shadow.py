@@ -1,10 +1,9 @@
 #!/usr/bin/env python3 -I
 """Shadow-call distinguishability aggregation. Counts/buckets/hashes only; never prints raw log values."""
-import json, collections, hashlib
+import json, collections, hashlib, os
 
-FILES = ["/home/ruben/headroom-proxy.log", "/home/ruben/headroom-proxy.log.1",
-         "/home/ruben/headroom-proxy.log.2", "/home/ruben/headroom-proxy.log.3",
-         "/home/ruben/headroom-proxy.log.4"]
+LOG = os.environ.get("HEADROOM_LOG", os.path.expanduser("~/headroom-proxy.log"))
+FILES = [LOG] + [f"{LOG}.{i}" for i in range(1, 5)]
 SHADOW = {"bash", "edit", "glob", "grep", "read"}
 
 def h(v):

@@ -3,6 +3,7 @@
 import json
 import os
 import urllib.request
+from pathlib import Path
 
 BASE = "/tmp/compress-arms"
 CAP = os.path.join(BASE, "capture", "baseline")
@@ -40,10 +41,10 @@ def main():
     lines += ["2026-10-08T10:01:00Z ERROR boom id=999"] * 3
     probes = [
         ("rep-log", "\n".join(lines)),
-        ("real-code", open("/home/ruben/headroom/crates/headroom-core/src/transforms/detection.rs").read()),
+        ("real-code", open(Path(__file__).resolve().parents[2] / "crates/headroom-core/src/transforms/detection.rs").read()),
         ("real-diff", open("/tmp/compress-arms/probe-diff.txt").read()),
         ("real-grep", open("/tmp/compress-arms/probe-grep.txt").read() * 8),
-        ("prose-md", open("/home/ruben/headroom/docs/notes/ideas/README.md").read() * 6),
+        ("prose-md", open(Path(__file__).resolve().parents[2] / "docs/notes/ideas/README.md").read() * 6),
     ]
     for i, (name, text) in enumerate(probes):
         st, orig, new = post(text, "tu_%d" % i)

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3 -I
 """Denominator split: model_route_translate by model bucket x stream flag. Counts only."""
-import json, collections
-FILES = ["/home/ruben/headroom-proxy.log", "/home/ruben/headroom-proxy.log.1",
-         "/home/ruben/headroom-proxy.log.2", "/home/ruben/headroom-proxy.log.3",
-         "/home/ruben/headroom-proxy.log.4"]
+import json, collections, os
+LOG = os.environ.get("HEADROOM_LOG", os.path.expanduser("~/headroom-proxy.log"))
+FILES = [LOG] + [f"{LOG}.{i}" for i in range(1, 5)]
 c = collections.Counter()
 n = 0
 for path in FILES:

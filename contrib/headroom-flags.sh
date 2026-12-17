@@ -148,7 +148,9 @@ HEADROOM_FLAGS=(
   # Look for `prefix_replay_rehydrated` to confirm after any future restart.
   --replay-store-dir "$HOME/.local/state/headroom/replay-prefixes"
 
-  --ctx-store-dir "$HOME/.claude-personal/context-mode"
+  # CTX store: the proxy's default (${HEADROOM_WORKSPACE_DIR:-~/.headroom}/ctx)
+  # unless an operator points it elsewhere. A personal profile directory used
+  # to be hardcoded here; that is local setup, not a repo default.
 
   # 15000 -> 8000 on 2026-08-17. A block only offloads if the digest is smaller
   # in TOKENS, and the preview cut now scales with the block, so the floor is

@@ -71,7 +71,7 @@ Left unexplained, and worth knowing before quoting a replay counter:
 Where the memory store actually lives, since two paths and a decoy made this
 expensive to establish:
 
-- `~/.claude-personal/context-mode` is a symlink to `~/.claude-work/context-mode`
+- `~/.claude/context-mode` is a symlink to `~/.claude-work/context-mode`
   and the proxy runs with `--ctx-store-dir` pointed at the former, so both paths
   are one physical store at
   `~/.claude-work/context-mode/memory/memories.db`. `~/.headroom/memories` is

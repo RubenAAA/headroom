@@ -10,7 +10,7 @@
 //! Run with:
 //!     cargo bench -p headroom-core --bench memory_search
 //!
-//! Reads `~/.claude-personal/context-mode/memory/memories_index.db`
+//! Reads `~/.claude/context-mode/memory/memories_index.db`
 //! (`HEADROOM_MEMORY_INDEX` overrides the path), copies it under `target/`
 //! and opens only the copy. Without the index it prints a note and registers
 //! nothing, so the bench still builds and runs elsewhere.

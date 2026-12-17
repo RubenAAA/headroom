@@ -1,7 +1,7 @@
 #!/usr/bin/env python3 -I
 """Aggregate responses_stream_event_shape: distinct (stream_event, item_type, shape), time range."""
-import json, collections
-path = "/home/ruben/headroom-proxy.log"
+import json, collections, os
+path = os.environ.get("HEADROOM_LOG", os.path.expanduser("~/headroom-proxy.log"))
 by_key = collections.Counter()
 by_event = collections.Counter()
 by_item = collections.Counter()
