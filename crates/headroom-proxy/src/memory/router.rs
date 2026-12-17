@@ -827,8 +827,8 @@ mod tests {
         );
 
         let other = key(&repo(
-            "ext/letro",
-            Some("https://github.com/HugoDulce/letro.git"),
+            "ext/widgets",
+            Some("https://github.com/acme/widgets.git"),
         ));
         assert_ne!(other.0, before.0, "different remotes share a project");
 

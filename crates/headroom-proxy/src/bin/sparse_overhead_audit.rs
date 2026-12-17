@@ -397,12 +397,12 @@ mod tests {
 
     #[test]
     fn path_spans_detected() {
-        assert!(is_path_span("/home/ruben/headroom/x.rs"));
+        assert!(is_path_span("/home/dev/project/x.rs"));
         assert!(!is_path_span("hello"));
         assert!(!is_path_span("a/b"));
         assert_eq!(
-            path_root("/home/ruben/headroom/crates/x.rs").as_deref(),
-            Some("/home/ruben/headroom")
+            path_root("/home/dev/project/crates/x.rs").as_deref(),
+            Some("/home/dev/project")
         );
     }
 

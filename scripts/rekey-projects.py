@@ -11,7 +11,7 @@ nothing resolves to any more.
 
 A key does not say which path it came from, so this hashes candidate paths
 until one matches: every git repository under $HOME, and every path spelled by
-a Claude Code project folder (`-home-ruben-ext-ai-lens`, which can be decoded
+a Claude Code project folder (`-home-user-ext-ai-lens`, which can be decoded
 several ways, so all of them are tried). A path that no longer exists is looked
 up by folder name among the repositories that do; two with the same name is
 ambiguous and is left alone.
@@ -153,7 +153,7 @@ def slug_paths(slug):
     for n in range(1, len(tokens) + 1):
         for seps in itertools.product("/-", repeat=n - 1):
             path = "/" + tokens[0] + "".join(s + t for s, t in zip(seps, tokens[1:n]))
-            # `--` in a slug is a `/.` (a dot folder): `ruben--claude`.
+            # `--` in a slug is a `/.` (a dot folder): `user--claude`.
             yield path.replace("//", "/.")
 
 

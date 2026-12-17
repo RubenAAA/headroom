@@ -1938,7 +1938,7 @@ SELECT group_id FROM team_members GROUP BY group_id
 Exit code 1
 #!/bin/bash
 # read-only query helper
-cd /home/ruben/meta
+cd /srv/app
 PW=$(grep -A5 'x' .env | head -1)
 PGPASSWORD=\"$PW\" psql -h example.com
 echo done
@@ -1954,7 +1954,7 @@ echo done
         // (analysis prose is full of `dob=both`) must never fire it.
         let content = "\
 # read-only query helper
-cd /home/ruben/meta
+cd /srv/app
 PW=$(grep -A5 'x' .env | head -1)
 PGPASSWORD=\"$PW\" psql -h example.com
 echo done
