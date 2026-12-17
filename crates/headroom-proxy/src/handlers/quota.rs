@@ -202,6 +202,57 @@ struct ClaudeAccount {
 static CLAUDE_ACCOUNTS: LazyLock<Mutex<BTreeMap<String, ClaudeAccount>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+const CLAUDE_LABELS_FILE: &str = "claude-accounts.json";
+
+fn claude_labels_path() -> std::path::PathBuf {
+    quota_dir().join(CLAUDE_LABELS_FILE)
+}
+
+/// Read a labels file: digest id → display name. A missing or unreadable
+/// file is simply no labels.
+pub fn read_claude_labels(path: &std::path::Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Write the labels file, creating its directory. Pretty JSON, so the file
+/// stays hand-editable.
+pub fn write_claude_labels(
+    path: &std::path::Path,
+    labels: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(labels).map_err(|e| e.to_string())?;
+    std::fs::write(path, text + "\n")
+        .map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+/// The user's names for Claude accounts, keyed by the digest id `/quota`
+/// shows.
+pub fn claude_labels() -> BTreeMap<String, String> {
+    read_claude_labels(&claude_labels_path())
+}
+
+/// Set one account's display name, or clear it with `None`. The proxy reads
+/// the file per request, so a rename shows on the next `/quota`.
+pub fn set_claude_label(account: &str, label: Option<&str>) -> Result<(), String> {
+    let mut labels = claude_labels();
+    match label.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(label) => {
+            labels.insert(account.to_string(), label.to_string());
+        }
+        None => {
+            labels.remove(account);
+        }
+    }
+    write_claude_labels(&claude_labels_path(), &labels)
+}
+
 /// Remember the subscription windows under the account that sent the turn.
 pub(crate) fn record_claude_account(
     credential: Option<&str>,
@@ -237,10 +288,14 @@ pub(crate) fn claude_state(now: i64) -> Value {
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
-    claude_state_from(now, &accounts)
+    claude_state_from(now, &accounts, &claude_labels())
 }
 
-fn claude_state_from(now: i64, accounts: &BTreeMap<String, ClaudeAccount>) -> Value {
+fn claude_state_from(
+    now: i64,
+    accounts: &BTreeMap<String, ClaudeAccount>,
+    labels: &BTreeMap<String, String>,
+) -> Value {
     if accounts.is_empty() {
         return json!({
             "state": "unknown",
@@ -251,7 +306,14 @@ fn claude_state_from(now: i64, accounts: &BTreeMap<String, ClaudeAccount>) -> Va
     }
     let rows: Vec<Value> = accounts
         .iter()
-        .map(|(account, observed)| claude_account_state(now, account, observed))
+        .map(|(account, observed)| {
+            claude_account_state(
+                now,
+                account,
+                observed,
+                labels.get(account).map(String::as_str),
+            )
+        })
         .collect();
     let exhausted = rows.iter().any(|row| row["state"] == "exhausted");
     let warning = rows.iter().any(|row| row["warning"] == json!(true));
@@ -268,7 +330,13 @@ fn claude_state_from(now: i64, accounts: &BTreeMap<String, ClaudeAccount>) -> Va
     })
 }
 
-fn claude_account_state(now: i64, account: &str, observed: &ClaudeAccount) -> Value {
+fn claude_account_state(
+    now: i64,
+    account: &str,
+    observed: &ClaudeAccount,
+    label: Option<&str>,
+) -> Value {
+    let display = label.unwrap_or(account);
     let snapshot = &observed.snapshot;
     let mut until: Option<i64> = None;
     let mut warning = false;
@@ -309,11 +377,12 @@ fn claude_account_state(now: i64, account: &str, observed: &ClaudeAccount) -> Va
         until = snapshot.overall_reset.filter(|reset| *reset > now);
     }
     let message = match until {
-        Some(at) => format!("{account} exhausted until {}", utc(at)),
-        None => format!("{account}: {}", summary.join(", ")),
+        Some(at) => format!("{display} exhausted until {}", utc(at)),
+        None => format!("{display}: {}", summary.join(", ")),
     };
     json!({
         "account": account,
+        "label": label,
         "state": if until.is_some() { "exhausted" } else { "ok" },
         "warning": warning,
         "exhausted_until": until,
@@ -841,24 +910,48 @@ mod tests {
                 ),
             },
         );
-        let out = claude_state_from(NOW, &accounts);
+        let labels = BTreeMap::from([("claude-bbbb".to_string(), "work".to_string())]);
+        let out = claude_state_from(NOW, &accounts, &labels);
         assert_eq!(out["state"], json!("exhausted"));
         assert_eq!(out["accounts"].as_array().unwrap().len(), 2);
         let first = &out["accounts"][0];
         assert_eq!(first["state"], json!("ok"));
+        assert_eq!(first["label"], Value::Null);
         assert_eq!(first["warning"], json!(false));
         assert_eq!(first["age_seconds"], json!(5));
         assert_eq!(first["windows"]["5h"]["percent"], json!(40.0));
         let second = &out["accounts"][1];
         assert_eq!(second["state"], json!("exhausted"));
+        assert_eq!(second["label"], json!("work"));
+        assert!(
+            second["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("work exhausted until ")
+        );
         assert_eq!(second["exhausted_until"], json!(NOW + 500));
         assert_eq!(second["windows"]["5h"]["percent"], json!(100.0));
     }
 
     #[test]
+    fn labels_round_trip_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claude-accounts.json");
+        assert!(read_claude_labels(&path).is_empty());
+        let mut labels = BTreeMap::new();
+        labels.insert("claude-aaaa".to_string(), "personal".to_string());
+        labels.insert("claude-bbbb".to_string(), "work".to_string());
+        write_claude_labels(&path, &labels).unwrap();
+        assert_eq!(read_claude_labels(&path), labels);
+        // An unreadable file is no labels, not an error.
+        std::fs::write(&path, "not json").unwrap();
+        assert!(read_claude_labels(&path).is_empty());
+    }
+
+    #[test]
     fn claude_empty_store_is_unknown() {
         assert_eq!(
-            claude_state_from(NOW, &BTreeMap::new())["state"],
+            claude_state_from(NOW, &BTreeMap::new(), &BTreeMap::new())["state"],
             json!("unknown")
         );
     }

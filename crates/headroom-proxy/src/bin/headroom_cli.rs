@@ -164,6 +164,27 @@ enum Command {
         #[command(subcommand)]
         command: UnwrapCommand,
     },
+    /// Manage the names shown for Claude accounts in the proxy's /quota.
+    Quota {
+        #[command(subcommand)]
+        command: QuotaCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum QuotaCommand {
+    /// Name a Claude account (the id GET /quota shows).
+    Label {
+        /// Account id, e.g. claude-880613697b8f.
+        account: String,
+        /// Display name.
+        name: Option<String>,
+        /// Remove the account's label instead.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// List the Claude account labels.
+    Labels,
 }
 
 #[derive(Subcommand)]
@@ -407,6 +428,35 @@ fn main() {
                 }
                 Err(e) => Err(std::io::Error::other(e).into()),
             },
+        },
+        Command::Quota { command } => match command {
+            QuotaCommand::Label {
+                account,
+                name,
+                clear,
+            } => {
+                let label = if clear { None } else { name.as_deref() };
+                match headroom_proxy::handlers::quota::set_claude_label(&account, label) {
+                    Ok(()) => {
+                        match label {
+                            Some(label) => println!("{account} = {label}"),
+                            None => println!("{account}: label cleared"),
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(std::io::Error::other(e).into()),
+                }
+            }
+            QuotaCommand::Labels => {
+                let labels = headroom_proxy::handlers::quota::claude_labels();
+                if labels.is_empty() {
+                    println!("No Claude account labels.");
+                }
+                for (account, label) in labels {
+                    println!("{account}\t{label}");
+                }
+                Ok(())
+            }
         },
     };
 
