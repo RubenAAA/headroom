@@ -28,9 +28,13 @@
 //! `$XDG_STATE_HOME/headroom/quota` (`~/.local/state/headroom/quota`).
 //! Account data, so gated like `/codex-limits`.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+
+use sha2::{Digest, Sha256};
 
 use axum::Json;
 use axum::extract::{ConnectInfo, State};
@@ -40,9 +44,6 @@ use serde_json::{Value, json};
 use crate::codex_rate_limits::CodexRateLimitSnapshot;
 use crate::proxy::AppState;
 use crate::routed::usage_limit::UsageLimit;
-
-/// Backends that read their state from a file in the quota dir.
-const FILE_BACKENDS: &[&str] = &["antigravity"];
 
 const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/inference/go/v1/usage";
 const OPENCODE_GO_USAGE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -96,14 +97,10 @@ pub async fn handle_quota(
                 .map(|snapshot| (snapshot.observed_at, &snapshot.usage)),
         ),
     );
-    let dir = quota_dir();
-    for name in FILE_BACKENDS {
-        let contents = std::fs::read_to_string(dir.join(format!("{name}.json"))).ok();
-        backends.insert(
-            (*name).to_string(),
-            file_state(now, name, contents.as_deref()),
-        );
-    }
+    // Every Claude subscription turn carries the unified rate-limit family;
+    // the store groups them by credential digest.
+    backends.insert("claude".to_string(), claude_state(now));
+    backends.insert("antigravity".to_string(), antigravity_state(now).await);
     Json(json!({"now": now, "now_utc": utc(now), "backends": backends}))
 }
 
@@ -187,6 +184,304 @@ pub(crate) fn note_opencode_go_status(is_go_subscription: bool, status: StatusCo
     if is_go_subscription && status == StatusCode::TOO_MANY_REQUESTS {
         invalidate_opencode_go_cache();
     }
+}
+
+// ── Claude subscriptions ────────────────────────────────────────────────
+//
+// The proxy sees Anthropic's `anthropic-ratelimit-unified-*` headers on every
+// subscription turn, but it has no account identity beyond the credential the
+// caller sent. Accounts are therefore labelled by a digest of that
+// credential; the same login keeps its label for as long as its token does.
+
+#[derive(Clone)]
+struct ClaudeAccount {
+    observed_at: i64,
+    snapshot: crate::observability::UnifiedRateLimitSnapshot,
+}
+
+static CLAUDE_ACCOUNTS: LazyLock<Mutex<BTreeMap<String, ClaudeAccount>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Remember the subscription windows under the account that sent the turn.
+pub(crate) fn record_claude_account(
+    credential: Option<&str>,
+    snapshot: &crate::observability::UnifiedRateLimitSnapshot,
+    now: i64,
+) {
+    let Some(credential) = credential.map(str::trim).filter(|c| !c.is_empty()) else {
+        // No credential: nothing that tells two subscriptions apart.
+        return;
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(credential.as_bytes());
+    let digest = hasher.finalize();
+    let account: String = digest
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if let Ok(mut accounts) = CLAUDE_ACCOUNTS.lock() {
+        accounts.insert(
+            format!("claude-{account}"),
+            ClaudeAccount {
+                observed_at: now,
+                snapshot: snapshot.clone(),
+            },
+        );
+    }
+}
+
+/// One row per Claude account seen since the proxy started.
+pub(crate) fn claude_state(now: i64) -> Value {
+    let accounts = CLAUDE_ACCOUNTS
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    claude_state_from(now, &accounts)
+}
+
+fn claude_state_from(now: i64, accounts: &BTreeMap<String, ClaudeAccount>) -> Value {
+    if accounts.is_empty() {
+        return json!({
+            "state": "unknown",
+            "source": "rate-limit headers",
+            "message": "Claude subscription quota not observed yet",
+            "accounts": [],
+        });
+    }
+    let rows: Vec<Value> = accounts
+        .iter()
+        .map(|(account, observed)| claude_account_state(now, account, observed))
+        .collect();
+    let exhausted = rows.iter().any(|row| row["state"] == "exhausted");
+    let warning = rows.iter().any(|row| row["warning"] == json!(true));
+    json!({
+        "state": if exhausted { "exhausted" } else { "ok" },
+        "warning": warning,
+        "source": "rate-limit headers",
+        "message": if exhausted {
+            "at least one Claude subscription is exhausted"
+        } else {
+            "Claude subscription quota ok"
+        },
+        "accounts": rows,
+    })
+}
+
+fn claude_account_state(now: i64, account: &str, observed: &ClaudeAccount) -> Value {
+    let snapshot = &observed.snapshot;
+    let mut until: Option<i64> = None;
+    let mut warning = false;
+    let mut windows = serde_json::Map::new();
+    let mut summary: Vec<String> = Vec::new();
+    for window in &snapshot.windows {
+        let utilization = window.utilization.unwrap_or(0.0);
+        let spent =
+            utilization >= 1.0 || matches!(window.status.as_deref(), Some("rejected" | "blocked"));
+        if spent && let Some(reset) = window.reset.filter(|reset| *reset > now) {
+            until = Some(until.map_or(reset, |current: i64| current.max(reset)));
+        }
+        if utilization >= 0.9 || window.status.as_deref() == Some("allowed_warning") {
+            warning = true;
+        }
+        summary.push(format!(
+            "{} {:.0}% used",
+            window.window,
+            utilization * 100.0
+        ));
+        windows.insert(
+            window.window.clone(),
+            json!({
+                "status": window.status,
+                "utilization": window.utilization,
+                "percent": window.utilization.map(|u| (u * 100.0).round()),
+                "reset": window.reset,
+                "reset_utc": window.reset.map(utc),
+            }),
+        );
+    }
+    if until.is_none()
+        && matches!(
+            snapshot.overall_status.as_deref(),
+            Some("rejected" | "blocked")
+        )
+    {
+        until = snapshot.overall_reset.filter(|reset| *reset > now);
+    }
+    let message = match until {
+        Some(at) => format!("{account} exhausted until {}", utc(at)),
+        None => format!("{account}: {}", summary.join(", ")),
+    };
+    json!({
+        "account": account,
+        "state": if until.is_some() { "exhausted" } else { "ok" },
+        "warning": warning,
+        "exhausted_until": until,
+        "exhausted_until_utc": until.map(utc),
+        "last_seen": observed.observed_at,
+        "last_seen_utc": utc(observed.observed_at),
+        "age_seconds": now.saturating_sub(observed.observed_at),
+        "source": "rate-limit headers",
+        "message": message,
+        "overall_status": snapshot.overall_status,
+        "representative_claim": snapshot.representative_claim,
+        "windows": Value::Object(windows),
+    })
+}
+
+// ── Antigravity ────────────────────────────────────────────────────────
+
+const ANTIGRAVITY_USAGE_TTL_SECS: i64 = 60;
+const ANTIGRAVITY_USAGE_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone)]
+struct AntigravitySnapshot {
+    observed_at: i64,
+    /// `None` when the last probe failed; kept so a failure is retried only
+    /// after the TTL instead of on every request.
+    usage: Option<Value>,
+}
+
+static ANTIGRAVITY_SNAPSHOT: LazyLock<Mutex<Option<AntigravitySnapshot>>> =
+    LazyLock::new(|| Mutex::new(None));
+static ANTIGRAVITY_REFRESHING: AtomicBool = AtomicBool::new(false);
+
+/// Live `agy usage` when it is cached, a background refresh otherwise, and
+/// the hook-written file as the fallback until the first probe lands.
+/// `agy usage` takes seconds (it asks the account service), so it never runs
+/// inline.
+async fn antigravity_state(now: i64) -> Value {
+    let cached = ANTIGRAVITY_SNAPSHOT
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let fresh = cached
+        .as_ref()
+        .is_some_and(|s| now.saturating_sub(s.observed_at) < ANTIGRAVITY_USAGE_TTL_SECS);
+    if !fresh && !ANTIGRAVITY_REFRESHING.swap(true, Ordering::AcqRel) {
+        tokio::spawn(async move {
+            let usage = fetch_agy_usage().await;
+            if let Ok(mut guard) = ANTIGRAVITY_SNAPSHOT.lock() {
+                *guard = Some(AntigravitySnapshot {
+                    observed_at: crate::routed::usage_limit::now_unix(),
+                    usage,
+                });
+            }
+            ANTIGRAVITY_REFRESHING.store(false, Ordering::Release);
+        });
+    }
+    match cached {
+        Some(AntigravitySnapshot {
+            observed_at,
+            usage: Some(usage),
+        }) => antigravity_live_state(now, observed_at, &usage),
+        _ => antigravity_file_state(now),
+    }
+}
+
+async fn fetch_agy_usage() -> Option<Value> {
+    let mut command = tokio::process::Command::new("agy");
+    command.arg("usage").kill_on_drop(true);
+    let output = tokio::time::timeout(ANTIGRAVITY_USAGE_TIMEOUT, command.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_agy_usage(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Parse `agy usage`'s tab-separated table:
+/// `Gemini Models<TAB>Weekly Limit Remaining<TAB>8%<TAB>2026-12-23T12:37:18Z`.
+/// One family holds one entry per window; `percent` is used, `percent_remaining`
+/// is what the CLI printed.
+pub(crate) fn parse_agy_usage(text: &str) -> Option<Value> {
+    let mut families: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if fields.len() < 3 {
+            continue;
+        }
+        let (family, label, value) = (fields[0], fields[1], fields[2]);
+        if family.is_empty() {
+            continue;
+        }
+        let window = if label.starts_with("Weekly") {
+            "weekly"
+        } else if label.starts_with("Five Hour") {
+            "five_hour"
+        } else {
+            continue;
+        };
+        let Ok(remaining) = value.trim_end_matches('%').trim().parse::<f64>() else {
+            continue;
+        };
+        let reset_raw = fields.get(3).copied().unwrap_or("");
+        let reset = parse_utc_timestamp(reset_raw);
+        families.entry(family.to_string()).or_default().insert(
+            window.to_string(),
+            json!({
+                "percent_remaining": remaining,
+                "percent": (100.0 - remaining).clamp(0.0, 100.0),
+                "status": if remaining > 0.0 { "ok" } else { "rate-limited" },
+                "resetsAt": if reset_raw.is_empty() { Value::Null } else { json!(reset_raw) },
+                "reset": reset,
+            }),
+        );
+    }
+    if families.is_empty() {
+        return None;
+    }
+    let families: serde_json::Map<String, Value> = families
+        .into_iter()
+        .map(|(family, windows)| {
+            let until = windows
+                .values()
+                .filter(|w| w["status"] == json!("rate-limited"))
+                .filter_map(|w| w["reset"].as_i64())
+                .max();
+            (
+                family,
+                json!({
+                    "state": if until.is_some() { "exhausted" } else { "ok" },
+                    "exhausted_until": until,
+                    "windows": windows,
+                }),
+            )
+        })
+        .collect();
+    Some(json!({ "families": families }))
+}
+
+fn antigravity_live_state(now: i64, observed_at: i64, usage: &Value) -> Value {
+    let families = usage.get("families").cloned().unwrap_or(Value::Null);
+    let all_spent = families
+        .as_object()
+        .is_some_and(|f| !f.is_empty() && f.values().all(|v| v["state"] == "exhausted"));
+    let until = all_spent
+        .then(|| {
+            families
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, v)| v["exhausted_until"].as_i64())
+                .max()
+        })
+        .flatten();
+    entry(
+        now,
+        "antigravity",
+        until,
+        Some(observed_at),
+        "agy usage",
+        json!({ "families": families }),
+    )
+}
+
+fn antigravity_file_state(now: i64) -> Value {
+    let contents = std::fs::read_to_string(quota_dir().join("antigravity.json")).ok();
+    file_state(now, "antigravity", contents.as_deref())
 }
 
 fn parse_utc_timestamp(raw: &str) -> Option<i64> {
@@ -497,5 +792,109 @@ mod tests {
             file_state(NOW, "antigravity", Some("not json"))["state"],
             "unknown"
         );
+    }
+
+    fn unified(
+        windows: Vec<(&str, f64, &str, Option<i64>)>,
+        overall: Option<&str>,
+    ) -> crate::observability::UnifiedRateLimitSnapshot {
+        crate::observability::UnifiedRateLimitSnapshot {
+            windows: windows
+                .into_iter()
+                .map(
+                    |(window, utilization, status, reset)| crate::observability::UnifiedWindow {
+                        window: window.to_string(),
+                        utilization: Some(utilization),
+                        status: Some(status.to_string()),
+                        reset,
+                    },
+                )
+                .collect(),
+            overall_status: overall.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn claude_accounts_group_by_credential_and_flag_exhaustion() {
+        let mut accounts = BTreeMap::new();
+        accounts.insert(
+            "claude-aaaa".to_string(),
+            ClaudeAccount {
+                observed_at: NOW - 5,
+                snapshot: unified(
+                    vec![
+                        ("5h", 0.4, "allowed", Some(NOW + 1000)),
+                        ("7d", 0.1, "allowed", None),
+                    ],
+                    Some("allowed"),
+                ),
+            },
+        );
+        accounts.insert(
+            "claude-bbbb".to_string(),
+            ClaudeAccount {
+                observed_at: NOW,
+                snapshot: unified(
+                    vec![("5h", 1.0, "rejected", Some(NOW + 500))],
+                    Some("rejected"),
+                ),
+            },
+        );
+        let out = claude_state_from(NOW, &accounts);
+        assert_eq!(out["state"], json!("exhausted"));
+        assert_eq!(out["accounts"].as_array().unwrap().len(), 2);
+        let first = &out["accounts"][0];
+        assert_eq!(first["state"], json!("ok"));
+        assert_eq!(first["warning"], json!(false));
+        assert_eq!(first["age_seconds"], json!(5));
+        assert_eq!(first["windows"]["5h"]["percent"], json!(40.0));
+        let second = &out["accounts"][1];
+        assert_eq!(second["state"], json!("exhausted"));
+        assert_eq!(second["exhausted_until"], json!(NOW + 500));
+        assert_eq!(second["windows"]["5h"]["percent"], json!(100.0));
+    }
+
+    #[test]
+    fn claude_empty_store_is_unknown() {
+        assert_eq!(
+            claude_state_from(NOW, &BTreeMap::new())["state"],
+            json!("unknown")
+        );
+    }
+
+    #[test]
+    fn agy_usage_parses_families_and_windows() {
+        let text = concat!(
+            "Gemini Models\tWeekly Limit Remaining\t8%\t2026-12-23T12:37:18Z\n",
+            "Gemini Models\tFive Hour Limit Remaining\t50%\t2026-12-17T18:05:33Z\n",
+            "Claude and GPT models\tWeekly Limit Remaining\t100%\t\n",
+        );
+        let usage = parse_agy_usage(text).expect("parses");
+        let gemini = &usage["families"]["Gemini Models"];
+        assert_eq!(gemini["state"], json!("ok"));
+        assert_eq!(gemini["windows"]["weekly"]["percent"], json!(92.0));
+        assert_eq!(gemini["windows"]["weekly"]["percent_remaining"], json!(8.0));
+        assert!(gemini["windows"]["weekly"]["reset"].as_i64().is_some());
+        assert_eq!(gemini["windows"]["five_hour"]["percent"], json!(50.0));
+        assert_eq!(
+            usage["families"]["Claude and GPT models"]["windows"]["weekly"]["percent"],
+            json!(0.0)
+        );
+        assert!(parse_agy_usage("no table here").is_none());
+    }
+
+    #[test]
+    fn agy_spent_window_marks_the_family_exhausted() {
+        let text = "Gemini Models\tWeekly Limit Remaining\t0%\t2026-12-23T12:37:18Z\n";
+        let usage = parse_agy_usage(text).expect("parses");
+        assert_eq!(
+            usage["families"]["Gemini Models"]["state"],
+            json!("exhausted")
+        );
+        let state = antigravity_live_state(NOW, NOW - 5, &usage);
+        assert_eq!(state["state"], json!("exhausted"));
+        assert_eq!(state["source"], json!("agy usage"));
+        assert_eq!(state["age_seconds"], json!(5));
     }
 }

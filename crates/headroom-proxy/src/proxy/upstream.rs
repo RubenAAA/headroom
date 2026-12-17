@@ -280,6 +280,7 @@ pub(super) struct UpstreamBodyRetry {
 /// unified snapshot is self-attributing, so no provider label is needed.
 pub(super) fn record_upstream_rate_limits(
     headers: &http::HeaderMap,
+    account_credential: Option<&str>,
     has_anthropic_request_id: bool,
     has_openai_request_id: bool,
     request_path: &str,
@@ -334,6 +335,13 @@ pub(super) fn record_upstream_rate_limits(
         || unified_snapshot.fallback_percentage.is_some()
     {
         crate::observability::record_unified_rate_limit(&unified_snapshot, request_id);
+        // Per-account view for GET /quota: the credential is the only stable
+        // handle the proxy has on which subscription sent the turn.
+        crate::handlers::quota::record_claude_account(
+            account_credential,
+            &unified_snapshot,
+            crate::routed::usage_limit::now_unix(),
+        );
     }
 }
 

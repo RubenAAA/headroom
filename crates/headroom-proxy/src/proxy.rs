@@ -434,6 +434,15 @@ pub(crate) async fn forward_http(
     // discard the headers along with the body. Snapshot here keeps
     // both branches clean.
     let headers_snapshot = should_intercept.then(|| req.headers().clone());
+    // The credential identifies which account a subscription turn belongs
+    // to; GET /quota groups the unified rate-limit windows by its digest.
+    let account_credential: Option<String> = headers_snapshot.as_ref().and_then(|headers| {
+        headers
+            .get(http::header::AUTHORIZATION)
+            .or_else(|| headers.get("x-api-key"))
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    });
 
     let reqwest_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
         .map_err(|e| ProxyError::InvalidHeader(e.to_string()))?;
@@ -1164,6 +1173,7 @@ pub(crate) async fn forward_http(
         &request_id,
         state.config.enable_responses_streaming,
         configured_http_proxy,
+        account_credential.as_deref(),
     );
     // A non-2xx upstream is a failed request: it counts in the
     // ledger but accrues no savings (enforced there on the flag).

@@ -30,6 +30,7 @@ pub(crate) fn observe_upstream_head(
     request_id: &str,
     enable_responses_streaming: bool,
     configured_http_proxy: bool,
+    account_credential: Option<&str>,
 ) -> (
     StatusCode,
     HeaderMap,
@@ -84,6 +85,7 @@ pub(crate) fn observe_upstream_head(
 
     record_upstream_rate_limits(
         upstream_resp.headers(),
+        account_credential,
         upstream_request_id_anthropic.is_some(),
         upstream_request_id_openai.is_some(),
         path_for_log,
