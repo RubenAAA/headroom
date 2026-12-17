@@ -738,6 +738,16 @@ pub(crate) async fn resolve_selected_upstream(
     // trim whitespace and strip a trailing `/`; an empty/whitespace-only
     // value falls through to the default upstream, and a malformed or
     // guard-refused one is a 400 (see `header_upstream_override`).
+    // An exact target is always a trusted route URL, so it also pins the
+    // trusted client: a caller-controlled base URL must not get a say.
+    if let Some(target) = extensions.get::<UpstreamTarget>() {
+        return Ok(SelectedUpstream {
+            base: target.0.clone(),
+            client: state.client.clone(),
+            configured_http_proxy: state.config.http_proxy.is_some(),
+            allow_slow_path_probe: true,
+        });
+    }
     Ok(match extensions.get::<UpstreamOverride>() {
         Some(o) => SelectedUpstream {
             base: o.0.clone(),

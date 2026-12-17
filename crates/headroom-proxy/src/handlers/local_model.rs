@@ -604,7 +604,7 @@ async fn maybe_answer_sidecar(
 
 /// Cursor route: derive the session key and run the Cursor agent CLI.
 /// Extracted from `handle_messages` without behavior change.
-async fn dispatch_cursor_route(
+pub(crate) async fn dispatch_cursor_route(
     state: AppState,
     headers: &HeaderMap,
     client_addr: &SocketAddr,

@@ -8,6 +8,7 @@
 //! `response` and `stream` come back — buffered and streaming respectively,
 //! because the streaming case needs a state machine and the buffered one does
 //! not.
+pub(crate) mod inbound;
 pub(crate) mod request;
 pub(crate) mod response;
 pub(crate) mod stream;

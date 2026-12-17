@@ -32,6 +32,8 @@ mod classify;
 mod copilot_auth;
 #[path = "headroom_cli/network_diff.rs"]
 mod network_diff;
+#[path = "headroom_cli/opencode.rs"]
+mod opencode;
 #[path = "headroom_cli/tools.rs"]
 mod tools;
 
@@ -152,6 +154,36 @@ enum Command {
         #[command(subcommand)]
         command: ToolsCommand,
     },
+    /// Point a coding agent's config at the Headroom proxy.
+    Wrap {
+        #[command(subcommand)]
+        command: WrapCommand,
+    },
+    /// Undo a `headroom wrap`.
+    Unwrap {
+        #[command(subcommand)]
+        command: UnwrapCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum WrapCommand {
+    /// Route OpenCode's providers through the proxy (writes its config).
+    Opencode {
+        /// Advertise a model under the `headroom` provider (repeatable),
+        /// `id[=name[=context[=output]]]`.
+        #[arg(long = "model")]
+        models: Vec<String>,
+        /// OpenCode transport plugin package or directory to load.
+        #[arg(long)]
+        plugin: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum UnwrapCommand {
+    /// Restore OpenCode's config to its pre-wrap content.
+    Opencode,
 }
 
 #[derive(Subcommand)]
@@ -353,6 +385,27 @@ fn main() {
                 Ok(code) if code != 0 => std::process::exit(code),
                 Ok(_) => Ok(()),
                 Err(e) => Err(e),
+            },
+        },
+        Command::Wrap { command } => match command {
+            WrapCommand::Opencode { models, plugin } => {
+                match opencode::wrap_opencode(&cli.proxy_url, &models, plugin.as_deref(), true) {
+                    Ok(path) => {
+                        println!("Wrapped OpenCode: {}", path.display());
+                        println!("Undo with: headroom unwrap opencode");
+                        Ok(())
+                    }
+                    Err(e) => Err(std::io::Error::other(e).into()),
+                }
+            }
+        },
+        Command::Unwrap { command } => match command {
+            UnwrapCommand::Opencode => match opencode::unwrap_opencode() {
+                Ok(path) => {
+                    println!("Unwrapped OpenCode: {}", path.display());
+                    Ok(())
+                }
+                Err(e) => Err(std::io::Error::other(e).into()),
             },
         },
     };

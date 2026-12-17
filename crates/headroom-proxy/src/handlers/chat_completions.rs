@@ -44,12 +44,16 @@
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
-use axum::http::{HeaderMap, Method, Request, Uri};
-use axum::response::Response;
+use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use serde_json::{Value, json};
 use std::net::SocketAddr;
 
-use crate::proxy::{AppState, forward_http};
+use crate::proxy::{AppState, UpstreamTarget, forward_http};
+use crate::routed::auth::anthropic_auth_headers;
+use crate::routed::quirks::classify_upstream;
+use crate::routed::routing::RouteTarget;
 use crate::tool_schema_compaction::{compact_tool_descriptions, tool_desc_max_chars};
 
 /// Translate the legacy OpenAI `max_tokens` field to
@@ -142,7 +146,7 @@ pub(crate) fn compact_chat_tool_descriptions(body: Bytes) -> Bytes {
 }
 
 /// Axum POST handler for `/v1/chat/completions`. Buffers the body,
-/// stitches a fresh `Request<Body>` together, and forwards via
+/// decides which wire shape the resolved upstream speaks, and forwards via
 /// [`forward_http`]. Compression dispatch + SSE telemetry is handled
 /// inside `forward_http`'s shared gate (PR-C1 + PR-C2).
 pub async fn handle_chat_completions(
@@ -185,41 +189,400 @@ pub async fn handle_chat_completions(
     );
     let (body, seam) = gate.seam_bytes(body);
 
-    // Reconstruct the Request<Body> shape forward_http expects.
-    // Cloning the headers into a fresh builder keeps the original
-    // method/uri/version intact. `axum::body::Body::from(Bytes)` is
-    // a single-shot stream, which is exactly what the buffered
-    // compression branch wants.
+    let response = forward_chat(state, client_addr, method, uri, headers, body).await;
+    crate::redact::restore_response(seam, response)
+}
+
+/// Dispatch one buffered chat turn.
+///
+/// OpenAI-format clients are the proxy's secondary wire shape, so the turn
+/// is classified before it is forwarded:
+///
+/// - a route that speaks OpenAI keeps the body verbatim and pins the route's
+///   upstream (the same passthrough the Anthropic path does for
+///   `translate` routes);
+/// - a route that speaks Anthropic, and the default upstream for a
+///   Claude-family model id, get the full translation: request to
+///   `/v1/messages`, reply back to the OpenAI shape, buffered or streamed.
+///
+/// With no route, a non-Claude id keeps the old verbatim passthrough: an
+/// operator fronting an OpenAI-shaped gateway configures it as a route, and
+/// guessing a translation for an unknown model would only break it.
+async fn forward_chat(
+    state: AppState,
+    client_addr: SocketAddr,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let parsed: Option<Value> = serde_json::from_slice(&body).ok();
+    let model = parsed
+        .as_ref()
+        .and_then(|v| v.get("model"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let decision = crate::handlers::route_resolve::resolve_route(
+        &state.config,
+        parsed.as_ref().unwrap_or(&Value::Null),
+        &model,
+    );
+    // Cursor routes have no upstream URL, so the URL match below cannot see
+    // them. The agent wants an Anthropic-shaped turn, so translate first.
+    if let (crate::handlers::route_resolve::RouteDecision::Cursor { cursor_model }, Some(parsed)) =
+        (&decision, &parsed)
+    {
+        let anthropic = match crate::openai::inbound::openai_chat_to_anthropic(parsed) {
+            Ok(anthropic) => anthropic,
+            Err(detail) => {
+                return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", &detail);
+            }
+        };
+        let request_id = crate::proxy::ensure_request_id(&headers);
+        return crate::handlers::local_model::dispatch_cursor_route(
+            state,
+            &headers,
+            &client_addr,
+            &anthropic,
+            &model,
+            cursor_model,
+            &request_id,
+        )
+        .await;
+    }
+    let route = match decision {
+        crate::handlers::route_resolve::RouteDecision::Route { target } => Some(target),
+        _ => None,
+    };
+    let anthropic_shaped = match &route {
+        Some(target) => !target.translate,
+        None => model_looks_anthropic(&model),
+    };
+
+    match parsed {
+        Some(parsed) if anthropic_shaped => {
+            forward_as_anthropic(
+                state,
+                client_addr,
+                method,
+                headers,
+                &parsed,
+                &model,
+                route,
+                InboundShape::Chat,
+            )
+            .await
+        }
+        _ => match route {
+            Some(target) => {
+                forward_openai_route(state, client_addr, method, uri, headers, body, &target).await
+            }
+            None => forward_plain(state, client_addr, method, uri, headers, body).await,
+        },
+    }
+}
+
+/// The OpenAI wire shape of an inbound request, for the translation arms.
+#[derive(Clone, Copy)]
+pub(crate) enum InboundShape {
+    Chat,
+    Responses,
+}
+
+/// Without an explicit route, only Claude-family ids are known to belong to
+/// the Anthropic upstream. Everything else keeps the verbatim passthrough.
+pub(crate) fn model_looks_anthropic(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.starts_with("claude") || model.contains("anthropic")
+}
+
+async fn forward_plain(
+    state: AppState,
+    client_addr: SocketAddr,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let req = match build_request(method, uri, headers, body) {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+    forward_http(state, client_addr, req)
+        .await
+        .unwrap_or_else(|e| e.into_response())
+}
+
+/// OpenAI-shaped route: the body already is what the upstream speaks, so it
+/// is forwarded unchanged with the route's upstream and credential.
+///
+/// Shared with the `/v1/responses` handler: the route decision is about the
+/// upstream, not the inbound OpenAI shape.
+pub(crate) async fn forward_openai_route(
+    state: AppState,
+    client_addr: SocketAddr,
+    method: Method,
+    uri: Uri,
+    mut headers: HeaderMap,
+    mut body: Bytes,
+    target: &RouteTarget,
+) -> Response {
+    let request_id = crate::proxy::ensure_request_id(&headers);
+    // Same credential rules as the Anthropic routed path: a route credential
+    // when it names one, the Codex headers when the route is Codex-bound, the
+    // caller's own Authorization otherwise.
+    let (auth, is_chatgpt_auth) = match crate::routed::auth::auth_headers(
+        target.auth_env.as_deref(),
+        &headers,
+        state.config.codex_auth_file.as_deref(),
+        &target.upstream,
+        &request_id,
+        None,
+    ) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    headers.remove(http::header::AUTHORIZATION);
+    headers.remove("x-api-key");
+    for (name, value) in auth.iter() {
+        headers.insert(name.clone(), value.clone());
+    }
+    if let Some(target_model) = target.target_model.as_deref()
+        && let Ok(mut parsed) = serde_json::from_slice::<Value>(&body)
+        && let Some(obj) = parsed.as_object_mut()
+    {
+        obj.insert("model".to_string(), json!(target_model));
+        if let Ok(bytes) = serde_json::to_vec(&parsed) {
+            body = Bytes::from(bytes);
+        }
+    }
+    headers.remove(http::header::CONTENT_LENGTH);
+    let exact = route_endpoint(
+        &classify_upstream(&target.upstream, is_chatgpt_auth),
+        &target.upstream,
+        &uri,
+    );
+    let mut req = match build_request(method, uri, headers, body) {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+    if let Some(exact) = exact {
+        req.extensions_mut().insert(UpstreamTarget(exact));
+    }
+    forward_http(state, client_addr, req)
+        .await
+        .unwrap_or_else(|e| e.into_response())
+}
+
+/// The exact endpoint for an OpenAI-shaped turn on a route: the provider
+/// quirk owns the version handling, so a base ending in `/v1` or `/v4` is
+/// not repeated by the client path.
+fn route_endpoint(
+    kind: &crate::routed::quirks::UpstreamKind,
+    upstream: &url::Url,
+    uri: &Uri,
+) -> Option<url::Url> {
+    let path = uri.path();
+    let endpoint = if path.ends_with("/chat/completions") {
+        kind.chat_url(upstream)
+    } else if path.ends_with("/responses") {
+        kind.responses_url(upstream)
+    } else {
+        return crate::proxy::join_upstream_path(upstream, path, uri.query()).ok();
+    };
+    url::Url::parse(&endpoint).ok()
+}
+
+/// Anthropic-shaped target: translate the chat request to Messages, send it
+/// through the normal forwarder (so compression, SSE plumbing and stats all
+/// stay single-source), then translate the reply back to the OpenAI shape.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn forward_as_anthropic(
+    state: AppState,
+    client_addr: SocketAddr,
+    method: Method,
+    mut headers: HeaderMap,
+    parsed: &Value,
+    model: &str,
+    route: Option<RouteTarget>,
+    shape: InboundShape,
+) -> Response {
+    let include_usage = match shape {
+        InboundShape::Chat => parsed
+            .pointer("/stream_options/include_usage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        InboundShape::Responses => false,
+    };
+    let translated = match shape {
+        InboundShape::Chat => crate::openai::inbound::openai_chat_to_anthropic(parsed),
+        InboundShape::Responses => crate::openai::inbound::openai_responses_to_anthropic(parsed),
+    };
+    let mut anthropic = match translated {
+        Ok(anthropic) => anthropic,
+        Err(detail) => {
+            return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", &detail);
+        }
+    };
+    if let Some(target_model) = route.as_ref().and_then(|r| r.target_model.as_deref()) {
+        anthropic["model"] = json!(target_model);
+    }
+
+    let request_id = crate::proxy::ensure_request_id(&headers);
+    let auth_env = route.as_ref().and_then(|r| r.auth_env.as_deref());
+    // The default upstream has no route table entry, so it gets no
+    // provider-gated extras; a route gets its own upstream's.
+    let auth_upstream = route.as_ref().map(|r| &r.upstream);
+    match anthropic_auth_headers(auth_env, &headers, auth_upstream, &request_id) {
+        Ok(auth) => {
+            if auth_env.is_some() {
+                // The route's credential replaces whatever the client sent.
+                // Merging left an OpenAI bearer beside the route's x-api-key.
+                headers.remove(http::header::AUTHORIZATION);
+                headers.remove("x-api-key");
+            }
+            for (name, value) in auth.iter() {
+                headers.insert(name.clone(), value.clone());
+            }
+        }
+        Err(response) => return response,
+    }
+    headers.remove(http::header::CONTENT_LENGTH);
+
+    let body = serde_json::to_vec(&anthropic).unwrap_or_default();
+    let uri = Uri::from_static("/v1/messages");
+    let mut req = match build_request(method, uri, headers, Bytes::from(body)) {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+    if let Some(target) = &route
+        && let Ok(exact) = url::Url::parse(&crate::routed::quirks::v1_endpoint(
+            &target.upstream,
+            "/messages",
+        ))
+    {
+        req.extensions_mut().insert(UpstreamTarget(exact));
+    }
+    let response = forward_http(state.clone(), client_addr, req)
+        .await
+        .unwrap_or_else(|e| e.into_response());
+    convert_anthropic_response(&state, response, model, include_usage, shape).await
+}
+
+/// Turn an Anthropic reply into the OpenAI shape the chat client asked for.
+/// SSE bodies are reframed chunk by chunk; buffered bodies are rebuilt once.
+async fn convert_anthropic_response(
+    state: &AppState,
+    response: Response,
+    model: &str,
+    include_usage: bool,
+    shape: InboundShape,
+) -> Response {
+    let (parts, body) = response.into_parts();
+    let is_sse = parts
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.trim()
+                .to_ascii_lowercase()
+                .starts_with("text/event-stream")
+        });
+
+    let (mut parts, body) = if is_sse {
+        let body = match shape {
+            InboundShape::Chat => {
+                crate::openai::inbound::translate_sse_body(body, model, include_usage)
+            }
+            InboundShape::Responses => {
+                crate::openai::inbound::translate_responses_sse_body(body, model)
+            }
+        };
+        (parts, body)
+    } else {
+        let limit = state.config.max_body_bytes as usize;
+        let bytes = match axum::body::to_bytes(body, limit).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    "api_error",
+                    "could not read the upstream reply",
+                );
+            }
+        };
+        let converted = if parts.status.is_success() {
+            serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .map(|value| match shape {
+                    InboundShape::Chat => {
+                        crate::openai::inbound::anthropic_message_to_openai_chat(&value, model)
+                    }
+                    InboundShape::Responses => {
+                        crate::openai::inbound::anthropic_message_to_openai_responses(&value, model)
+                    }
+                })
+        } else {
+            crate::openai::inbound::error_body_to_openai(&bytes)
+        };
+        match converted {
+            Some(value) => (
+                parts,
+                Body::from(serde_json::to_vec(&value).unwrap_or_default()),
+            ),
+            // A shape we cannot translate: hand the upstream's bytes on.
+            None => return Response::from_parts(parts, Body::from(bytes)),
+        }
+    };
+    parts.headers.remove(http::header::CONTENT_LENGTH);
+    parts.headers.insert(
+        http::header::CONTENT_TYPE,
+        if is_sse {
+            "text/event-stream"
+        } else {
+            "application/json"
+        }
+        .parse()
+        .expect("static header"),
+    );
+    Response::from_parts(parts, body)
+}
+
+fn openai_error(status: StatusCode, kind: &str, message: &str) -> Response {
+    let body = json!({ "error": { "message": message, "type": kind } });
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("static response")
+}
+
+/// Reconstruct the `Request<Body>` shape `forward_http` expects. `Err` is the
+/// response to return when the pieces cannot form a request (an internal bug).
+#[allow(clippy::result_large_err)]
+fn build_request(
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Request<Body>, Response> {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(hs) = builder.headers_mut() {
         *hs = headers;
     }
-    let req = match builder.body(Body::from(body)) {
-        Ok(r) => r,
-        Err(e) => {
-            // Building the request out of pieces we already have
-            // shouldn't fail; if it does it's an internal bug. Don't
-            // silently swallow — log loudly and 500.
-            tracing::error!(
-                event = "handler_error",
-                handler = "chat_completions",
-                error = %e,
-                "failed to reconstruct request from buffered body"
-            );
-            return Response::builder()
-                .status(http::StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Body::from("internal handler error"))
-                .expect("static response");
-        }
-    };
-
-    let response = forward_http(state, client_addr, req)
-        .await
-        .unwrap_or_else(|e| {
-            use axum::response::IntoResponse;
-            e.into_response()
-        });
-    crate::redact::restore_response(seam, response)
+    builder.body(Body::from(body)).map_err(|e| {
+        tracing::error!(
+            event = "handler_error",
+            handler = "chat_completions",
+            error = %e,
+            "failed to reconstruct request from buffered body"
+        );
+        Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Body::from("internal handler error"))
+            .expect("static response")
+    })
 }
 
 #[cfg(test)]

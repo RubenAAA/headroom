@@ -948,3 +948,66 @@ async fn representative_request_round_trip() {
     assert_byte_equal_sha256(&body, &got);
     proxy.shutdown().await;
 }
+
+/// A Responses turn for a Claude model is translated into a Messages request,
+/// and the Anthropic reply is translated back into a Responses object.
+#[tokio::test]
+async fn responses_for_a_claude_model_is_translated_to_anthropic_messages() {
+    let upstream = MockServer::start().await;
+    let captured: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let captured_clone = captured.clone();
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(move |req: &wiremock::Request| {
+            *captured_clone.lock().unwrap() = Some(req.body.clone());
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_test",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "hello back"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {"input_tokens": 5, "output_tokens": 2}
+            }))
+        })
+        .mount(&upstream)
+        .await;
+    let proxy = start_proxy_with(&upstream.uri(), |_| {}).await;
+
+    let payload = json!({
+        "model": "claude-sonnet-4-5",
+        "instructions": "Be brief.",
+        "input": [{"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": "hello"}]}],
+        "max_output_tokens": 32,
+    });
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/responses", proxy.url()))
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&payload).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let reply: Value = resp.json().await.unwrap();
+    assert_eq!(reply["object"], json!("response"));
+    assert_eq!(reply["model"], json!("claude-sonnet-4-5"));
+    assert_eq!(
+        reply["output"][0]["content"][0]["text"],
+        json!("hello back")
+    );
+
+    let got: Value = serde_json::from_slice(
+        &captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("upstream got the translated body"),
+    )
+    .unwrap();
+    assert_eq!(got["system"], json!("Be brief."));
+    assert_eq!(got["max_tokens"], json!(32));
+    assert_eq!(got["messages"][0]["content"][0]["text"], json!("hello"));
+    proxy.shutdown().await;
+}

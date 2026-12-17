@@ -414,3 +414,169 @@ async fn streaming_tool_call_argument_accumulation() {
     // warning if the compiler reorders.
     let _: Bytes = Bytes::from_static(b"");
 }
+
+/// A chat turn for a Claude model is translated to a Messages request, and
+/// the Anthropic reply is translated back to a `chat.completion`.
+#[tokio::test]
+async fn openai_chat_is_translated_to_anthropic_messages() {
+    let upstream = MockServer::start().await;
+    let captured: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let captured_clone = captured.clone();
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(move |req: &wiremock::Request| {
+            *captured_clone.lock().unwrap() = Some(req.body.clone());
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "msg_test",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "hello back"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {"input_tokens": 5, "output_tokens": 2}
+            }))
+        })
+        .mount(&upstream)
+        .await;
+    let proxy = start_proxy_with(&upstream.uri(), |_| {}).await;
+
+    let payload = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "hello"},
+        ],
+        "max_tokens": 32,
+    });
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.url()))
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&payload).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let reply: Value = resp.json().await.unwrap();
+    assert_eq!(reply["object"], json!("chat.completion"));
+    assert_eq!(reply["model"], json!("claude-sonnet-4-5"));
+    assert_eq!(
+        reply["choices"][0]["message"]["content"],
+        json!("hello back")
+    );
+    assert_eq!(reply["choices"][0]["finish_reason"], json!("stop"));
+
+    let got: Value = serde_json::from_slice(
+        &captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("upstream got the translated body"),
+    )
+    .unwrap();
+    assert_eq!(got["model"], json!("claude-sonnet-4-5"));
+    assert_eq!(got["system"], json!("Be brief."));
+    assert_eq!(got["max_tokens"], json!(32));
+    assert_eq!(got["messages"][0]["content"][0]["text"], json!("hello"));
+    proxy.shutdown().await;
+}
+
+/// A routed model keeps the OpenAI body and goes to the route's upstream, not
+/// the default one. The route base already ends in `/v1`, so this pins that
+/// the version is not repeated by the join.
+#[tokio::test]
+async fn openai_chat_route_pins_the_upstream() {
+    let default_upstream = MockServer::start().await;
+    let route_upstream = MockServer::start().await;
+    let routed: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let routed_clone = routed.clone();
+    // The base carries /v1; a naive join would request /v1/v1/chat/completions
+    // and this mock would not match.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |req: &wiremock::Request| {
+            *routed_clone.lock().unwrap() = Some(req.body.clone());
+            ResponseTemplate::new(200).set_body_json(json!({"ok": true}))
+        })
+        .mount(&route_upstream)
+        .await;
+    let route_uri = format!("{}/v1", route_upstream.uri());
+    let proxy = start_proxy_with(&default_upstream.uri(), move |c| {
+        c.model_routes = vec![headroom_proxy::config::ProviderRoute {
+            model_prefix: "claude-route-test".to_string(),
+            prefix_match: false,
+            upstream: Some(route_uri.parse().expect("valid url")),
+            translate: true,
+            cursor_agent: None,
+            target_model: None,
+            auth_env: None,
+            chat: false,
+        }];
+    })
+    .await;
+
+    let payload = json!({
+        "model": "claude-route-test",
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.url()))
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&payload).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        routed.lock().unwrap().is_some(),
+        "the route's upstream must receive the turn"
+    );
+    proxy.shutdown().await;
+}
+
+/// A streamed Anthropic reply is reframed as OpenAI `chat.completion.chunk`
+/// frames ending in `[DONE]`.
+#[tokio::test]
+async fn openai_chat_stream_is_translated_from_anthropic_sse() {
+    let upstream = MockServer::start().await;
+    let sse_body = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"usage\":{\"input_tokens\":3}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"streamed\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse_body, "text/event-stream"))
+        .mount(&upstream)
+        .await;
+    let proxy = start_proxy_with(&upstream.uri(), |_| {}).await;
+
+    let payload = json!({
+        "model": "claude-sonnet-4-5",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hello"}],
+    });
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", proxy.url()))
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&payload).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(
+        text.contains("\"object\":\"chat.completion.chunk\""),
+        "not an OpenAI chunk stream: {text}"
+    );
+    assert!(text.contains("streamed"), "{text}");
+    assert!(text.trim_end().ends_with("data: [DONE]"), "{text}");
+    proxy.shutdown().await;
+}

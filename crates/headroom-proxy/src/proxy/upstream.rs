@@ -100,6 +100,16 @@ pub(super) fn append_anthropic_beta(headers: &mut http::HeaderMap, beta: &str) {
 #[derive(Clone, Debug)]
 pub struct UpstreamOverride(pub url::Url);
 
+/// The finished upstream URL for this request, path included.
+///
+/// [`UpstreamOverride`] names a base that the client's path is joined onto.
+/// This names the URL to connect to verbatim. Route dispatch needs it: a
+/// route's base may already carry the API version (`.../v1`, `.../v4`) that
+/// the client path repeats, and a naive join would send `/v1/v1/...`
+/// (upstream `92165d26`).
+#[derive(Clone, Debug)]
+pub struct UpstreamTarget(pub url::Url);
+
 /// A chosen upstream and the only transport permitted to connect to it.
 /// Keeping these together prevents later retry/continuation paths from
 /// accidentally switching a caller-controlled URL back to the trusted client.

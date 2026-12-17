@@ -319,7 +319,12 @@ pub(crate) async fn forward_http(
 
     let selected_upstream =
         forward::resolve_selected_upstream(req.extensions(), req.headers(), &state).await?;
-    let upstream_url = build_upstream_url(&selected_upstream.base, &uri)?;
+    // A route that resolved its own endpoint hands the finished URL over;
+    // joining its base with the client path would repeat a version segment.
+    let upstream_url = match req.extensions().get::<UpstreamTarget>() {
+        Some(target) => target.0.clone(),
+        None => build_upstream_url(&selected_upstream.base, &uri)?,
+    };
     let configured_http_proxy = selected_upstream.configured_http_proxy;
     let allow_slow_path_probe = selected_upstream.allow_slow_path_probe;
     let upstream_client = selected_upstream.client;

@@ -583,18 +583,65 @@ pub async fn handle_responses(
     // Reversible redaction seam.
     let (body, seam) = seam_redaction_body(&state, &headers, &client_addr, body);
 
-    // Reconstruct the Request<Body> shape forward_http expects.
-    let req = match rebuild_forward_request(method, uri, headers, body) {
-        Ok(r) => r,
-        Err(response) => return response,
+    // Same classification as the chat path: an OpenAI-shaped route keeps the
+    // Responses body and goes to that upstream; an Anthropic-shaped route, or
+    // the default upstream for a Claude-family model id, gets the full
+    // Responses→Messages translation and the reply translated back.
+    let parsed: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+    let model = parsed
+        .as_ref()
+        .and_then(|v| v.get("model"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let route = crate::routed::routing::find_route_target(&state.config, &model);
+    let anthropic_shaped = match &route {
+        Some(target) => !target.translate,
+        None => crate::handlers::chat_completions::model_looks_anthropic(&model),
     };
 
-    let response = forward_http(state, client_addr, req)
-        .await
-        .unwrap_or_else(|e| {
-            use axum::response::IntoResponse;
-            e.into_response()
-        });
+    let response = match parsed {
+        Some(parsed) if anthropic_shaped => {
+            crate::handlers::chat_completions::forward_as_anthropic(
+                state,
+                client_addr,
+                method,
+                headers,
+                &parsed,
+                &model,
+                route,
+                crate::handlers::chat_completions::InboundShape::Responses,
+            )
+            .await
+        }
+        _ => match route {
+            Some(target) => {
+                crate::handlers::chat_completions::forward_openai_route(
+                    state,
+                    client_addr,
+                    method,
+                    uri,
+                    headers,
+                    body,
+                    &target,
+                )
+                .await
+            }
+            None => {
+                // Reconstruct the Request<Body> shape forward_http expects.
+                let req = match rebuild_forward_request(method, uri, headers, body) {
+                    Ok(r) => r,
+                    Err(response) => return response,
+                };
+                forward_http(state, client_addr, req)
+                    .await
+                    .unwrap_or_else(|e| {
+                        use axum::response::IntoResponse;
+                        e.into_response()
+                    })
+            }
+        },
+    };
     crate::redact::restore_response(seam, response)
 }
 

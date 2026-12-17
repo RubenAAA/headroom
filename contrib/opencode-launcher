@@ -9,14 +9,20 @@
 #   ln -s opencode-launcher ~/.local/bin/oopencode-work
 #
 # Usage:
-#   oopencode       [--context] [proxy flags...] [opencode args...]   # default setup
-#   oopencode-work  [--context] [proxy flags...] [opencode args...]   # work defaults
+#   oopencode       [--no-context] [proxy flags...] [opencode args...]   # default setup
+#   oopencode-work  [--no-context] [proxy flags...] [opencode args...]   # work defaults
 #
-#   oopencode-work carries defaults (see the profile table). oopencode does
-#   not — it is the bare launcher.
+#   Both profiles route through the proxy by default; --no-context opts out.
 #
-#   --context  route through the headroom proxy (starts it if not running;
-#              reuses the running instance otherwise — it is multi-tenant)
+#   --context     route through the headroom proxy (starts it if not running;
+#                 reuses the running instance otherwise — it is multi-tenant)
+#   --no-context  talk straight to the providers, overriding the default
+#
+#   HEADROOM_OPENCODE_PLUGIN names an OpenCode transport plugin to load (an
+#   npm package or a local directory). Off by default: OPENCODE_CONFIG_CONTENT
+#   replaces the plugin array, which would drop plugins from the user's own
+#   config. With it set, every provider's traffic is rerouted through the
+#   proxy, not just the ones named below.
 #
 #   Proxy flags (passed to headroom-proxy, not opencode):
 #     any long flag that `headroom-proxy --help` lists, e.g.
@@ -46,9 +52,10 @@ PROXY_LOG="${HEADROOM_PROXY_LOG:-$DEFAULT_PROXY_LOG}"
 
 # ── profile from invocation name ──────────────────────────────────────────
 # DEFAULT_FLAGS is prepended to the command line, so anything typed still wins
-# for flags named twice. oopencode keeps none of them — it is the bare
-# launcher, and the one to reach for when a profile's defaults are in the way.
-DEFAULT_FLAGS=()
+# for flags named twice. Both profiles route through the proxy: a launcher
+# named after headroom that silently bypassed it was the old trap, and
+# --no-context is the way out.
+DEFAULT_FLAGS=(--context)
 case "$(basename "$0")" in
     oopencode)      ;;
     oopencode-work) DEFAULT_FLAGS=(--context --auto) ;;
@@ -95,6 +102,7 @@ while [ "$i" -lt "${#args[@]}" ]; do
     arg="${args[$i]}"
     case "$arg" in
         --context) use_context=1 ;;
+        --no-context) use_context=0 ;;
         --*=*)
             if [ -n "${proxy_flag[${arg%%=*}]:-}" ]; then
                 proxy_flags+=("$arg")
@@ -281,14 +289,147 @@ unset HEADROOM_HTTP_PROXY
 unset HEADROOM_ZEN_HTTP_PROXY_POOL
 unset HEADROOM_ZEN_EGRESS_ROTATE_COMMAND
 
+# ── OpenCode 2.x: run a private server so this launch's env applies ───────
+# 2.x attaches to a shared background service by default. A server already
+# running was started with its own environment, so OPENCODE_CONFIG_CONTENT
+# never reaches it. --standalone runs a private server that reads this
+# launch's environment. Verified on 2.6.0: even `opencode models` ignores the
+# injected config without it. Only added when routing is on, and not for the
+# commands that never read the injected provider config.
+add_standalone_if_needed() {
+    local output version major
+    # Unparseable versions mean "unknown": do nothing rather than abort the
+    # launch under `set -e` (the pipelines below can exit 1 on no match).
+    output=$(opencode --version 2>/dev/null) || return 0
+    version=$(printf '%s' "$output" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1) || true
+    [ -n "$version" ] || return 0
+    major=${version%%.*}
+    if [ "$major" -eq 0 ]; then
+        # Dev builds report 0.0.0-v2-<stamp>; the channel marker carries the
+        # real major. Take the highest vN token.
+        major=$(printf '%s' "$output" | grep -oE 'v[0-9]+' | grep -oE '[0-9]+' | sort -n | tail -1) || true
+    fi
+    case "$major" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    [ "$major" -ge 2 ] || return 0
+    local i arg
+    for ((i = 0; i < ${#passthrough[@]}; i++)); do
+        arg="${passthrough[$i]}"
+        case "$arg" in
+            --standalone|--server|--server=*) return 0 ;;
+            --session|-s|--prompt|-p) i=$((i + 1)) ;;
+            -*) ;;
+            run|mini)
+                passthrough=("${passthrough[@]:0:i+1}" --standalone "${passthrough[@]:i+1}")
+                return 0 ;;
+            # Commands that never read the provider config.
+            acp|api|auth|serve|service|upgrade|update|uninstall) return 0 ;;
+            *) break ;;
+        esac
+    done
+    passthrough=(--standalone "${passthrough[@]}")
+}
+if [ "$use_context" -eq 1 ]; then
+    add_standalone_if_needed
+fi
+
 # ── assemble env and exec opencode ────────────────────────────────────────
 # The provider block rides OPENCODE_CONFIG_CONTENT (inline config): it merges
 # over the global (~/.config/opencode/opencode.json) and project configs and
 # touches no files, so removing the launcher leaves no residue. A `headroom`
 # block the user defined themselves loses to this one while the launcher runs.
+#
+# All three providers take the proxy's /v1 base, matching the Python
+# integration (`proxy_base_url`); each SDK appends its own endpoint. Native
+# providers keep their identity and credentials, so Claude models arrive as
+# Anthropic `/v1/messages` and get the full Headroom pipeline. The `headroom`
+# provider speaks OpenAI to `/v1/chat/completions`: routed models pass
+# through, and Claude models are translated by the proxy's inbound support.
+#
+# Models for the `headroom` provider are the ones the proxy advertises on
+# /v1/models (its routes), plus HEADROOM_OPENCODE_MODELS /
+# HEADROOM_OPENCODE_EXTRA_MODELS specs (`id[=name[=context[=output]]]`).
+# OpenCode only resolves `headroom/<id>` for ids in this map.
 env_vars=()
 if [ "$use_context" -eq 1 ]; then
-    env_vars+=("OPENCODE_CONFIG_CONTENT={\"provider\":{\"headroom\":{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"Headroom (local proxy)\",\"options\":{\"baseURL\":\"$PROXY_URL/v1\",\"apiKey\":\"x\"}}}}")
+    opencode_config=$(
+        HEADROOM_PROXY_URL="$PROXY_URL" \
+        HEADROOM_OPENCODE_MODELS="${HEADROOM_OPENCODE_MODELS:-${HEADROOM_OPENCODE_EXTRA_MODELS:-}}" \
+        HEADROOM_OPENCODE_PLUGIN="${HEADROOM_OPENCODE_PLUGIN:-}" \
+        python3 - <<'PY'
+import json
+import os
+import sys
+import urllib.request
+
+proxy = os.environ["HEADROOM_PROXY_URL"].rstrip("/")
+proxy_v1 = proxy + "/v1"
+
+def entry(name, context, output):
+    return {"name": name, "limit": {"context": context, "output": output}}
+
+models = {}
+# Route ids the proxy advertises. Without routes the request reaches the
+# provider unauthenticated and fails, leaving the map empty, which is right.
+try:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(proxy_v1 + "/models", timeout=2) as resp:
+        for item in json.load(resp).get("data", []):
+            model_id = item.get("id") if isinstance(item, dict) else None
+            if isinstance(model_id, str) and model_id:
+                models[model_id] = entry(model_id, 200000, 16384)
+except Exception:
+    pass
+
+for spec in os.environ.get("HEADROOM_OPENCODE_MODELS", "").split(","):
+    spec = spec.strip()
+    if not spec:
+        continue
+    parts = (spec.split("=", 3) + ["", "", ""])[:4]
+    model_id = parts[0].strip()
+    if not model_id:
+        print(f"headroom: ignoring model spec with an empty id: {spec!r}", file=sys.stderr)
+        continue
+    name = parts[1].strip() or model_id
+    try:
+        context = int(parts[2]) if parts[2].strip() else 200000
+        output = int(parts[3]) if parts[3].strip() else min(16384, context)
+    except ValueError:
+        print(f"headroom: ignoring model spec with a non-integer limit: {spec!r}", file=sys.stderr)
+        continue
+    if context <= 0 or output <= 0:
+        print(f"headroom: ignoring model spec with a non-positive limit: {spec!r}", file=sys.stderr)
+        continue
+    models[model_id] = entry(name, context, output)
+
+config = {
+    "provider": {
+        "anthropic": {"options": {"baseURL": proxy_v1}},
+        "openai": {"options": {"baseURL": proxy_v1}},
+        "headroom": {
+            "npm": "@ai-sdk/openai-compatible",
+            "name": "Headroom (local proxy)",
+            "options": {"baseURL": proxy_v1},
+            "models": models,
+        },
+    }
+}
+plugin = os.environ.get("HEADROOM_OPENCODE_PLUGIN", "").strip()
+if plugin:
+    config["plugin"] = [plugin]
+print(json.dumps(config, separators=(",", ":")))
+PY
+    )
+    env_vars+=("OPENCODE_CONFIG_CONTENT=$opencode_config")
+    if [ -n "${HEADROOM_OPENCODE_PLUGIN:-}" ]; then
+        # The plugin reads the proxy address from the environment; without it
+        # it falls back to 127.0.0.1:8787, wrong for a custom listener.
+        env_vars+=("HEADROOM_PROXY_URL=$PROXY_URL")
+        if [ -n "${HEADROOM_OPENCODE_SESSION_TOKEN:-}" ]; then
+            env_vars+=("HEADROOM_OPENCODE_SESSION_TOKEN=$HEADROOM_OPENCODE_SESSION_TOKEN")
+        fi
+    fi
 fi
 
 exec env "${env_vars[@]}" opencode "${passthrough[@]}"
