@@ -252,6 +252,7 @@ pub async fn handle_messages(
     // `--ctx-offload-spark-min-bytes` is the opt-in for Spark on that route.
     let offload = state.config.ctx_offload_zen
         || classify_upstream(&upstream, is_chatgpt_auth) != UpstreamKind::OpenCodeZen
+        || crate::routed::quirks::is_opencode_go_upstream(&upstream)
         || crate::routed::transforms::spark_offload_min_bytes(&state, &parsed).is_some();
     // Read before `parsed` moves into the transforms: the proxy owns memory
     // calls only when the transformed body carries memory tools the client's
@@ -404,7 +405,12 @@ pub async fn handle_messages(
     // 429/5xx/transport errors (honoring Retry-After), like the Codex CLI —
     // plus the Zen rate-limit hold, so a 429 outlives the VPN rotation
     // instead of killing the turn.
-    let is_zen = matches!(quirks, UpstreamKind::OpenCodeZen);
+    let is_go_subscription = crate::routed::quirks::is_opencode_go_upstream(&upstream);
+    // OpenCode Go still needs the Zen session headers (the quirks above), but
+    // its 429s are account-wide subscription quota, not the free tier's
+    // per-egress limit: keep the pipe direct so a spent quota is not answered
+    // by rotating egress lanes or logging zen_egress_rate_limited events.
+    let is_zen = crate::routed::quirks::zen_rate_limit_hold(&quirks, &upstream);
     // Hold a Zen 429 only when the client named the Zen model. A turn the
     // router moved here has its own model to fall back to, and the hold has
     // no budget: it would wait on Zen's limit instead.
@@ -454,6 +460,7 @@ pub async fn handle_messages(
     quirks.capture_turn_state(&upstream_resp, session_key.as_deref());
 
     let upstream_status = upstream_resp.status();
+    crate::handlers::quota::note_opencode_go_status(is_go_subscription, upstream_status);
 
     // Early-drop cover for the streaming arm below: while the client is
     // still uncommitted (opening bytes held), a dropped stream re-sends

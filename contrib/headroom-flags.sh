@@ -616,11 +616,23 @@ HEADROOM_FLAGS=(
   --extra-model-route claude-muse-spark-1.3=https://opencode.ai/zen/v1:openai:muse-spark-1.3-contributor-free:auth=none
   --extra-model-route claude-union-alpha=https://opencode.ai/zen:anthropic:union-alpha:auth=OPENCODE_API_KEY
 
-  # DeepSeek V4.1 Flash, free on Zen. Chat Completions only (its Responses
-  # endpoint answers ModelProtocolUnsupported, probed 2026-10-15), hence
-  # `:chat:` rather than `:openai:`. The same free-tier gate applies: the
-  # proxy lowercases tool names on this shape too.
-  --extra-model-route claude-deepseek-v4.1-flash=https://opencode.ai/inference/openai/v1:chat:deepseek-v4.1-flash-free:auth=none
+  # OpenCode Go subscription routes. The OpenCode CLI stores the key in
+  # ~/.local/share/opencode/auth.json (the same key OpenCode Go uses); the
+  # proxy reads it from OPENCODE_API_KEY. The Go inference host still requires
+  # x-opencode-session: the proxy injects the real session from OpenCode's
+  # local DB for every opencode.ai upstream. The base is
+  # /inference/go/openai/v1, not the anon free tier's /inference/openai/v1.
+  #
+  # DeepSeek V4.1 Flash 1214 (released 2026-12-14): 1M context, 384k output.
+  # Model metadata recommends Chat Completions (`:chat:`), like the free
+  # route it replaces; the proxy lowers tool names on opencode.ai anyway.
+  --extra-model-route claude-deepseek-v4.1-flash=https://opencode.ai/inference/go/openai/v1:chat:deepseek-v4.1-flash:auth=OPENCODE_API_KEY
+
+  # SubQ Savant 1.4 Free (beta): 4M context/output, Responses API only
+  # (`recommended_api: responses`), hence the target form for /v1/responses.
+  # Free on the Go subscription (list cost $0); still authenticated and
+  # session-header gated like DeepSeek.
+  --extra-model-route claude-subq-savant-1.4-free=https://opencode.ai/inference/go/openai/v1:openai:subq-savant-1.4-free:auth=OPENCODE_API_KEY
 
   # GLM-5.3 Flash, free on Zen, for the `glm` and `glm-explore` agents and
   # the no-tools rule above, since Zen retired muse-spark-1.3-contributor-free

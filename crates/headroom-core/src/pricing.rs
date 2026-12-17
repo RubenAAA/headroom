@@ -262,13 +262,26 @@ static TABLE: &[(&str, ModelPricing)] = &[
     // Revisit if the tier ever starts charging; nothing here detects that.
     ("claude-muse-spark", per_1m(0.0, 0.0, Some(0.0), Some(0.0))),
     ("muse-spark", per_1m(0.0, 0.0, Some(0.0), Some(0.0))),
-    // Same two spellings for DeepSeek's free model on Zen.
+    // DeepSeek V4.1 Flash 1214 on the OpenCode Go subscription: list price
+    // $0.15 / $0.60, cache read $0.003, no cache-write price published.
+    // The alias moved off the unavailable Zen free tier to Go; keep the free
+    // upstream id at zero for any old traces that still name it.
     (
         "claude-deepseek-v4.1-flash",
+        per_1m(0.15, 0.60, Some(0.003), None),
+    ),
+    ("deepseek-v4.1-flash", per_1m(0.15, 0.60, Some(0.003), None)),
+    (
+        "deepseek-v4.1-flash-free",
+        per_1m(0.0, 0.0, Some(0.0), Some(0.0)),
+    ),
+    // SubQ Savant 1.4 Free on OpenCode Go: list cost $0.
+    (
+        "claude-subq-savant-1.4-free",
         per_1m(0.0, 0.0, Some(0.0), Some(0.0)),
     ),
     (
-        "deepseek-v4.1-flash-free",
+        "subq-savant-1.4-free",
         per_1m(0.0, 0.0, Some(0.0), Some(0.0)),
     ),
     // And GLM-5.3 Flash.
@@ -491,6 +504,8 @@ mod tests {
             "muse-spark-1.2-contributor-free",
             "claude-glm-5.3-flash",
             "glm-5.3-flash-free",
+            "claude-subq-savant-1.4-free",
+            "subq-savant-1.4-free",
         ] {
             let p = lookup(model).unwrap_or_else(|| panic!("{model} must resolve"));
             assert_eq!(p.input_cost_per_token, 0.0, "{model} input");

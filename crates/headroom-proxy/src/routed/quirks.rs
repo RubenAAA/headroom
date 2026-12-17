@@ -47,6 +47,25 @@ pub(crate) fn classify_upstream(upstream: &url::Url, is_chatgpt_auth: bool) -> U
     }
 }
 
+/// True for an OpenCode Go subscription base (`/inference/go/openai/v1`, also
+/// the `/zen/go/...` spelling). It still sends the OpenCode session headers,
+/// but its 429s are account-wide subscription quota, not the free tier's
+/// per-egress limit, so the routed retry path must not rotate lanes or park a
+/// lane as if another exit would have allowance.
+pub(crate) fn is_opencode_go_upstream(upstream: &url::Url) -> bool {
+    matches!(upstream.host_str(), Some("opencode.ai" | "www.opencode.ai")) && {
+        let path = upstream.path();
+        path.starts_with("/inference/go/") || path.starts_with("/zen/go/")
+    }
+}
+
+/// Whether a turn should take the Zen rate-limit hold: the free tier's
+/// per-egress limit, not OpenCode Go's account-wide subscription quota
+/// (Go still needs the Zen session headers, which the quirks keep sending).
+pub(crate) fn zen_rate_limit_hold(quirks: &UpstreamKind, upstream: &url::Url) -> bool {
+    matches!(quirks, UpstreamKind::OpenCodeZen) && !is_opencode_go_upstream(upstream)
+}
+
 /// The OpenAI-compatible endpoint `/v1{rest}` under the configured base.
 /// Upstreams may be configured as the API root (`https://api.openai.com`) or
 /// already carrying a version: `/v1`, or a vendor's own such as Zhipu's
@@ -978,6 +997,12 @@ mod tests {
         assert_eq!(zen, UpstreamKind::OpenCodeZen);
         let www: url::Url = "https://www.opencode.ai/zen/v1".parse().unwrap();
         assert_eq!(classify_upstream(&www, false), UpstreamKind::OpenCodeZen);
+        let go: url::Url = "https://opencode.ai/inference/go/openai/v1"
+            .parse()
+            .unwrap();
+        assert!(is_opencode_go_upstream(&go));
+        assert!(!is_opencode_go_upstream(&zen_upstream));
+        assert!(!is_opencode_go_upstream(&www));
         assert_eq!(
             zen.responses_url(&zen_upstream),
             "https://opencode.ai/zen/v1/responses"

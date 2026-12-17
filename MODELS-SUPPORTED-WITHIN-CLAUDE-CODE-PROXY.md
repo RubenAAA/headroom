@@ -18,7 +18,8 @@ the proxy; the session, tools, and cache stay intact.
 | `claude-muse-spark-1.3` | Muse Spark 1.3 | OpenCode Zen, free tier (unavailable) | — |
 | `claude-glm-5.3-flash` | GLM-5.3 Flash | OpenCode Zen, free tier (unavailable) | — |
 | `claude-union-alpha` | Union Alpha Free | OpenCode Zen, Anthropic Messages | — |
-| `claude-deepseek-v4.1-flash` | DeepSeek V4.1 Flash | OpenCode Zen, free tier (unavailable) | — |
+| `claude-deepseek-v4.1-flash` | DeepSeek V4.1 Flash 1214 | OpenCode Go subscription | `deepseek`, `deepseek-explore` |
+| `claude-subq-savant-1.4-free` | SubQ Savant 1.4 Free | OpenCode Go subscription | `savant`, `savant-explore` |
 
 Anthropic model IDs supported by Claude Code pass through to Anthropic unchanged;
 that set follows Claude Code and Anthropic's current model catalog, rather than a
@@ -34,9 +35,18 @@ Notes:
   Spark 1.3 answers "Model is unavailable". Since at least 2026-10-30, GLM-5.3
   Flash and DeepSeek V4.1 Flash answer 429 `FreeUsageLimitError` ("Free
   models work in OpenCode"). The `spark`, `spark-explore`, `glm` and
-  `glm-explore` agents were removed on 2026-11-06. The routes stay, so a
+  `glm-explore` agents were removed on 2026-11-06. The free routes stay, so a
   request names its own error. See
   `docs/notes/learnings/zen-free-tier-refuses-proxy.md`.
+- DeepSeek V4.1 Flash 1214 and SubQ Savant 1.4 Free ride the OpenCode Go
+  subscription at `https://opencode.ai/inference/go/openai/v1` with the key
+  from OpenCode's `auth.json` in `OPENCODE_API_KEY`, plus the same
+  `x-opencode-session` headers. DeepSeek uses Chat Completions (1M context,
+  384k output); Savant is Responses-only (beta, 4M context and output, list
+  cost $0). `deepseek-explore` and `savant-explore` are their read-only agents.
+  `/quota` reports the shared Go rolling/weekly/monthly allowance from the
+  usage endpoint, and `quota-guard.sh` refuses `deepseek*`/`savant*` launches
+  while it is rate-limited.
 - Union Alpha uses Zen's Anthropic Messages endpoint with the
   `OPENCODE_API_KEY` environment variable. Its upstream model ID is `union-alpha`.
 - `/models` shows which of these this machine can use right now, read from

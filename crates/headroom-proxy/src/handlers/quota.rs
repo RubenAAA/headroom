@@ -12,6 +12,14 @@
 //! - `codex`: from the spent-quota 429s `routed::usage_limit` remembers and
 //!   from the last `x-codex-*` snapshot (a window at 100% with its reset
 //!   ahead is exhausted too).
+//! - `opencode_go`: OpenCode Go's shared subscription allowance, read from
+//!   `GET https://opencode.ai/inference/go/v1/usage` with the
+//!   `OPENCODE_API_KEY` when a Go route is configured. The rolling 5h,
+//!   weekly and monthly meters each report `status`, `percent` and
+//!   `resetsAt`; a `rate-limited` or 100% meter marks the backend exhausted
+//!   until its reset (the latest reset wins when more than one is spent).
+//!   Cached briefly so the pre-launch hook does not hit the endpoint on
+//!   every check; a Go 429 clears the cache.
 //! - `antigravity`: `agy` talks to Google directly, never through this
 //!   proxy, so its state comes from `<quota dir>/antigravity.json`, which
 //!   the hook writes when an `agy` run prints `AGY_ERROR` with a 429.
@@ -21,10 +29,12 @@
 //! Account data, so gated like `/codex-limits`.
 
 use std::net::SocketAddr;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{ConnectInfo, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
 
 use crate::codex_rate_limits::CodexRateLimitSnapshot;
@@ -33,6 +43,20 @@ use crate::routed::usage_limit::UsageLimit;
 
 /// Backends that read their state from a file in the quota dir.
 const FILE_BACKENDS: &[&str] = &["antigravity"];
+
+const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/inference/go/v1/usage";
+const OPENCODE_GO_USAGE_TIMEOUT: Duration = Duration::from_secs(2);
+const OPENCODE_GO_USAGE_TTL_SECS: i64 = 15;
+const OPENCODE_GO_USER_AGENT: &str = "opencode/2.6.0";
+
+#[derive(Clone)]
+struct OpenCodeGoSnapshot {
+    observed_at: i64,
+    usage: Value,
+}
+
+static OPENCODE_GO_SNAPSHOT: LazyLock<Mutex<Option<OpenCodeGoSnapshot>>> =
+    LazyLock::new(|| Mutex::new(None));
 
 pub async fn handle_quota(
     State(state): State<AppState>,
@@ -58,6 +82,20 @@ pub async fn handle_quota(
             state.codex_rate_limits.snapshot().as_ref(),
         ),
     );
+    let opencode_go = if has_opencode_go_route(&state.config) {
+        opencode_go_snapshot(&state, now).await
+    } else {
+        None
+    };
+    backends.insert(
+        "opencode_go".to_string(),
+        opencode_go_state(
+            now,
+            opencode_go
+                .as_ref()
+                .map(|snapshot| (snapshot.observed_at, &snapshot.usage)),
+        ),
+    );
     let dir = quota_dir();
     for name in FILE_BACKENDS {
         let contents = std::fs::read_to_string(dir.join(format!("{name}.json"))).ok();
@@ -67,6 +105,132 @@ pub async fn handle_quota(
         );
     }
     Json(json!({"now": now, "now_utc": utc(now), "backends": backends}))
+}
+
+fn has_opencode_go_route(config: &crate::config::Config) -> bool {
+    config.model_routes.iter().any(|route| {
+        route
+            .upstream
+            .as_ref()
+            .is_some_and(crate::routed::quirks::is_opencode_go_upstream)
+    })
+}
+
+fn cached_opencode_go_snapshot() -> Option<OpenCodeGoSnapshot> {
+    OPENCODE_GO_SNAPSHOT
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+async fn opencode_go_snapshot(state: &AppState, now: i64) -> Option<OpenCodeGoSnapshot> {
+    let cached = cached_opencode_go_snapshot();
+    if let Some(snapshot) = &cached
+        && now.saturating_sub(snapshot.observed_at) < OPENCODE_GO_USAGE_TTL_SECS
+    {
+        return Some(snapshot.clone());
+    }
+    match fetch_opencode_go_usage(state).await {
+        Some(usage) => {
+            let snapshot = OpenCodeGoSnapshot {
+                observed_at: now,
+                usage,
+            };
+            if let Ok(mut guard) = OPENCODE_GO_SNAPSHOT.lock() {
+                *guard = Some(snapshot.clone());
+            }
+            Some(snapshot)
+        }
+        None => cached,
+    }
+}
+
+async fn fetch_opencode_go_usage(state: &AppState) -> Option<Value> {
+    let key = std::env::var("OPENCODE_API_KEY").ok()?;
+    let key = key.trim().to_string();
+    if key.is_empty() {
+        return None;
+    }
+    let fetch = async {
+        let resp = state
+            .client
+            .get(OPENCODE_GO_USAGE_URL)
+            .bearer_auth(&key)
+            .header("Accept", "application/json")
+            .header("User-Agent", OPENCODE_GO_USER_AGENT)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: Value = resp.json().await.ok()?;
+        body.get("usage").and_then(Value::as_object)?;
+        Some(body)
+    };
+    tokio::time::timeout(OPENCODE_GO_USAGE_TIMEOUT, fetch)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Drop the cached usage snapshot so the next `/quota` reads fresh meters.
+pub(crate) fn invalidate_opencode_go_cache() {
+    if let Ok(mut guard) = OPENCODE_GO_SNAPSHOT.lock() {
+        *guard = None;
+    }
+}
+
+/// A 429 on the OpenCode Go subscription means the cached meters are spent:
+/// drop them so the next turn answers from a fresh read.
+pub(crate) fn note_opencode_go_status(is_go_subscription: bool, status: StatusCode) {
+    if is_go_subscription && status == StatusCode::TOO_MANY_REQUESTS {
+        invalidate_opencode_go_cache();
+    }
+}
+
+fn parse_utc_timestamp(raw: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|time| time.timestamp())
+}
+
+/// OpenCode Go's rolling/weekly/monthly meters as one backend state. Any
+/// meter at `rate-limited` or 100% with a reset ahead is exhausted until its
+/// reset; the latest reset wins when several meters are spent.
+pub(crate) fn opencode_go_state(now: i64, snapshot: Option<(i64, &Value)>) -> Value {
+    let Some((observed_at, body)) = snapshot else {
+        return entry(now, "opencode_go", None, None, "none", Value::Null);
+    };
+    let usage = body.get("usage").cloned().unwrap_or(Value::Null);
+    let mut until: Option<i64> = None;
+    if let Some(meters) = usage.as_object() {
+        for meter in ["rolling", "weekly", "monthly"] {
+            let Some(values) = meters.get(meter) else {
+                continue;
+            };
+            let percent = values.get("percent").and_then(Value::as_f64).unwrap_or(0.0);
+            let limited = values.get("status").and_then(Value::as_str) == Some("rate-limited")
+                || percent >= 100.0;
+            if limited
+                && let Some(reset_at) = values
+                    .get("resetsAt")
+                    .and_then(Value::as_str)
+                    .and_then(parse_utc_timestamp)
+                && reset_at > now
+            {
+                until = Some(until.map_or(reset_at, |current| current.max(reset_at)));
+            }
+        }
+    }
+    entry(
+        now,
+        "opencode_go",
+        until,
+        Some(observed_at),
+        "usage endpoint",
+        json!({"windows": usage}),
+    )
 }
 
 pub(crate) fn quota_dir() -> std::path::PathBuf {
@@ -96,6 +260,7 @@ fn utc(unix: i64) -> String {
 fn label(name: &str) -> &str {
     match name {
         "codex" => "Codex",
+        "opencode_go" => "OpenCode Go",
         "antigravity" => "Antigravity",
         other => other,
     }
@@ -258,6 +423,54 @@ mod tests {
         assert_eq!(out["state"], "exhausted");
         assert_eq!(out["exhausted_until"], NOW + 7200);
         assert_eq!(out["source"], "usage_limit_reached");
+    }
+
+    #[test]
+    fn opencode_go_usage_reports_rate_limited_meters_and_ok_or_unknown() {
+        let iso = |at: i64| {
+            chrono::DateTime::from_timestamp(at, 0)
+                .expect("valid timestamp")
+                .to_rfc3339()
+        };
+        let rolling_reset = NOW + 3_600;
+        let weekly_reset = NOW + 7_200;
+        let body = json!({
+            "usage": {
+                "rolling": {"status": "rate-limited", "percent": 100, "resetsAt": iso(rolling_reset)},
+                "weekly": {"status": "rate-limited", "percent": 100, "resetsAt": iso(weekly_reset)},
+                "monthly": {"status": "ok", "percent": 50, "resetsAt": iso(NOW + 86_400)},
+            }
+        });
+        let out = opencode_go_state(NOW, Some((NOW - 5, &body)));
+        assert_eq!(out["state"], "exhausted");
+        assert_eq!(out["exhausted_until"], weekly_reset);
+        assert_eq!(out["last_seen"], NOW - 5);
+        assert_eq!(out["source"], "usage endpoint");
+        assert!(
+            out["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("OpenCode Go quota exhausted until ")
+        );
+
+        let ok = json!({
+            "usage": {
+                "rolling": {"status": "ok", "percent": 30, "resetsAt": iso(NOW + 3_600)},
+                "weekly": {"status": "ok", "percent": 50, "resetsAt": iso(NOW + 86_400)},
+                "monthly": {"status": "ok", "percent": 50, "resetsAt": iso(NOW + 864_000)},
+            }
+        });
+        assert_eq!(opencode_go_state(NOW, Some((NOW - 5, &ok)))["state"], "ok");
+        let past = json!({
+            "usage": {
+                "weekly": {"status": "rate-limited", "percent": 100, "resetsAt": iso(NOW - 1)},
+            }
+        });
+        assert_eq!(
+            opencode_go_state(NOW, Some((NOW - 5, &past)))["state"],
+            "ok"
+        );
+        assert_eq!(opencode_go_state(NOW, None)["state"], "unknown");
     }
 
     #[test]

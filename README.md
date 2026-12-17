@@ -62,8 +62,8 @@ cclaude          # from now on, always this instead of `claude`
 That builds both binaries, installs them to `~/.local/bin`, writes a flag file
 to your home directory, wires the token statusline into
 `~/.claude/settings.json`, adds one Claude Code subagent per routed model to
-`~/.claude/agents/` (`codex-sol`, `grok-high`, `spark`, and so on), and splices
-the memory-tool instructions from
+`~/.claude/agents/` (`codex-sol`, `grok-high`, `deepseek`, `savant`, and so on),
+and splices the memory-tool instructions from
 [`contrib/claude/CLAUDE.headroom.md`](contrib/claude/CLAUDE.headroom.md) into
 `~/.claude/CLAUDE.md` between marker comments. Existing agent files are left
 alone. It also installs the OpenCode CLI when missing, which the free Muse

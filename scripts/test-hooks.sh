@@ -459,6 +459,19 @@ rm -f "$T/quota.json"
 qg "$(agent codex-sol)"; [[ $RC -eq 0 ]] || fail "an unreachable proxy blocked the launch"
 ok "model overrides, other agents, past resets, ok state and a down proxy all pass"
 
+jq -n --argjson u $((NOW + 7200)) '{backends:{opencode_go:{state:"exhausted",exhausted_until:$u}}}' >"$T/quota.json"
+qg "$(agent deepseek)"
+[[ $RC -eq 2 && $OUT == "OpenCode Go quota exhausted until "*"UTC; use another family or wait."* ]] ||
+  fail "a deepseek launch on a spent quota was not refused (rc=$RC out=$OUT)"
+qg "$(agent savant-explore)"
+[[ $RC -eq 2 && $OUT == "OpenCode Go quota exhausted until "* ]] ||
+  fail "a savant launch on a spent quota was not refused (rc=$RC out=$OUT)"
+qg "$(agent deepseek sonnet)"; [[ $RC -eq 0 ]] || fail "a model-overridden OpenCode Go launch was refused"
+qg "$(agent codex-sol)"; [[ $RC -eq 0 ]] || fail "codex was refused while only OpenCode Go was exhausted"
+jq -n --argjson u $((NOW - 5)) '{backends:{opencode_go:{state:"exhausted",exhausted_until:$u}}}' >"$T/quota.json"
+qg "$(agent savant)"; [[ $RC -eq 0 ]] || fail "a past OpenCode Go reset still refused savant"
+ok "deepseek-* and savant* agents are refused while /quota says OpenCode Go is exhausted"
+
 AGYERR='AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h2m3s.","error_code":429}'
 jq -nc --arg c "cd /x && timeout 600 agy -p hi" --arg o "$AGYERR" \
   '{hook_event_name:"PostToolUseFailure",tool_name:"Bash",tool_input:{command:$c},error:$o}' | bash "$QG"

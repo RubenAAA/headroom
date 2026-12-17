@@ -1,6 +1,7 @@
 #!/bin/bash
-# quota-guard.sh: refuse a Codex subagent or an `agy` run while that backend's
-# quota is known to be spent, and remember when Antigravity says it is.
+# quota-guard.sh: refuse a Codex or OpenCode Go subagent, or an `agy` run,
+# while that backend's quota is known to be spent, and remember when
+# Antigravity says it is.
 #
 # On 2026-12-15 about ten subagent launches went to Codex after its weekly
 # plan quota ran out; each learned it again from a 429 and sat in retries.
@@ -9,10 +10,10 @@
 # it before the launch.
 #
 # Legs:
-#   PreToolUse (Agent|Task)  subagent_type codex-* with no `model` override
-#                            (a model override sends the agent to a Claude
-#                            alias) is blocked (exit 2) while /quota says
-#                            codex is exhausted.
+#   PreToolUse (Agent|Task)  subagent_type codex-*, deepseek*, or savant*
+#                            with no `model` override (a model override sends
+#                            the agent to a Claude alias) is blocked (exit 2)
+#                            while /quota says that backend is exhausted.
 #   PreToolUse (Bash)        a command that starts `agy` is blocked while
 #                            Antigravity is exhausted.
 #   PostToolUse / PostToolUseFailure (Bash)
@@ -176,15 +177,19 @@ fi
 if [ "$EVENT" = PreToolUse ] && { [ "$TOOL" = Agent ] || [ "$TOOL" = Task ]; }; then
   TYPE=$(printf '%s' "$INPUT" | jq -r '.tool_input.subagent_type // empty' 2>/dev/null)
   MODEL=$(printf '%s' "$INPUT" | jq -r '.tool_input.model // empty' 2>/dev/null)
-  case "$TYPE" in codex-* | codex) ;; *) exit 0 ;; esac
+  case "$TYPE" in
+    codex-* | codex) BACKEND=codex; LABEL="Codex" ;;
+    deepseek | deepseek-* | savant | savant-*) BACKEND=opencode_go; LABEL="OpenCode Go" ;;
+    *) exit 0 ;;
+  esac
   [ -z "$MODEL" ] || exit 0
   QUOTA=$(curl -s -m 2 "$QUOTA_URL" 2>/dev/null) || exit 0
-  STATE=$(printf '%s' "$QUOTA" | jq -r '.backends.codex.state // empty' 2>/dev/null)
+  STATE=$(printf '%s' "$QUOTA" | jq -r ".backends.$BACKEND.state // empty" 2>/dev/null)
   [ "$STATE" = exhausted ] || exit 0
-  UNTIL=$(printf '%s' "$QUOTA" | jq -r '.backends.codex.exhausted_until // empty' 2>/dev/null)
+  UNTIL=$(printf '%s' "$QUOTA" | jq -r ".backends.$BACKEND.exhausted_until // empty" 2>/dev/null)
   [[ "$UNTIL" =~ ^[0-9]+$ ]] || exit 0
   [ "$UNTIL" -gt "$(date +%s)" ] || exit 0
-  echo "Codex quota exhausted until $(utc "$UNTIL"); use another family or wait. (quota-guard: from the headroom proxy's /quota; launch $TYPE again after the reset)" >&2
+  echo "$LABEL quota exhausted until $(utc "$UNTIL"); use another family or wait. (quota-guard: from the headroom proxy's /quota; launch $TYPE again after the reset)" >&2
   exit 2
 fi
 exit 0

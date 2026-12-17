@@ -71,6 +71,16 @@ fi
 # shellcheck disable=SC1091
 source "$FLAGS_FILE"
 
+# The OpenCode Go routes read OPENCODE_API_KEY. Take it from the current
+# OpenCode login, not from whatever the calling shell exported: agent shells
+# inherit the value from when Claude Code started, and on 2026-12-17 a restart
+# from one of them carried a key OpenCode had since expired (every Go call 401).
+OPENCODE_AUTH="$HOME/.local/share/opencode/auth.json"
+if [[ -r "$OPENCODE_AUTH" ]] && command -v jq >/dev/null; then
+  OPENCODE_API_KEY="$(jq -r '.opencode.key // empty' "$OPENCODE_AUTH")"
+  export OPENCODE_API_KEY
+fi
+
 # The log carries request metadata and upstream error bodies, so it and its
 # older generations are owner-only (upstream 5cb87bc3).
 (umask 077; : >>"$LOG")
