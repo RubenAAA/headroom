@@ -22,6 +22,7 @@
 #   drift    → ⚠ directly attributed cache bust, shown RECACHE_DRIFT_WINDOW s
 #   expected → ℹ no direct causal evidence; the event is unattributed, shown
 #              RECACHE_EXPECTED_WINDOW s
+#   unexplained with no cache write → ℹ short read, nothing re-written
 # then falls back to the ambient ratio.
 #
 # Ahead of all of that: if upstream is refusing a meaningful share of forwarded
@@ -56,6 +57,13 @@ if [ "${1:-}" = "--self-test" ]; then
     expected='⚠ recache 6s ago: replay applied, cause unexplained (provider missed newest write), ~5K tok wasted'
     if [ "$actual" != "$expected" ]; then
         printf 'not ok - named provider landing\nexpected: %s\nactual:   %s\n' "$expected" "$actual" >&2
+        exit 1
+    fi
+    fixture='{"upstream":{"verdict":"healthy"},"last_event_age_seconds":13,"last_event":{"event_kind":"unexplained","attribution_reason":"unexplained_after_replay","landing":"provider_dropped_older_entry","origin":"unknown","scope":"replayed_prefix","wasted_tokens":48669,"cache_creation_input_tokens":0,"replayed_prefix":true,"replay_chain_id":1,"breakpoints_placed":3,"system_markers_dropped":0}}'
+    actual=$(HEADROOM_STATUSLINE_TEST_HEALTH="$fixture" "${BASH_SOURCE[0]}" --segment)
+    expected='ℹ cache read short 13s ago: no cache re-written, ~48K tok re-sent'
+    if [ "$actual" != "$expected" ]; then
+        printf 'not ok - short read without a cache write\nexpected: %s\nactual:   %s\n' "$expected" "$actual" >&2
         exit 1
     fi
     printf 'ok - branch build and provider miss evidence are rendered\n'
@@ -139,6 +147,17 @@ if [ -n "$age" ]; then
             # parenthetical so nobody reads it as a diagnosis.
             reason=$(printf '%s' "$health" | jq -r '.last_event.attribution_reason // empty')
             landing=$(printf '%s' "$health" | jq -r '.last_event.landing // empty')
+            created=$(printf '%s' "$health" | jq -r '.last_event.cache_creation_input_tokens // 0')
+            # No cache was re-written: the provider served a short read and
+            # did not re-create the rest. Nothing was re-written and the
+            # wasted tokens are only the inferred re-send, so this is quiet
+            # info, briefly - the proxy still logs and counts it.
+            if [ "$created" -eq 0 ] 2>/dev/null; then
+                if [ "$age" -lt "$RECACHE_EXPECTED_WINDOW" ]; then
+                    printf '%s\n' "${prefix:+$prefix | }ℹ cache read short ${age}s ago: no cache re-written, ~${wasted} tok re-sent"
+                fi
+                exit 0
+            fi
             case "$reason" in
                 ''|'unexplained_after_replay')
                     if [ -n "$landing" ]; then
