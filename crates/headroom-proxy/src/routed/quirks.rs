@@ -312,12 +312,6 @@ pub(crate) fn refresh_zen_request_id(headers: &mut HeaderMap) -> bool {
 /// — local rows never count, only cloud-synced ids do.
 const ZEN_SESSION_SYNC_GRACE_MS: i64 = 5 * 60 * 1000;
 
-/// How long a resolved real session id is reused before the DB is
-/// re-read: new sessions appear as the operator works, and a pinned id
-/// would outlive a deleted session. Fail-open either way — resolution
-/// falls back to the legacy minted id, never to an error.
-const ZEN_SESSION_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
-
 /// Explicit override for the Zen session header, read per resolution (not
 /// cached) so an operator can rotate it without restarting the proxy.
 const ZEN_SESSION_ENV: &str = "HEADROOM_ZEN_SESSION";
@@ -331,11 +325,17 @@ const ZEN_PROJECT_ENV: &str = "HEADROOM_ZEN_PROJECT";
 /// Zen's free-tier gate checks the id against its server-side session
 /// registry, so this must be the id of a real OpenCode session, not a
 /// minted one. Sources, in order: the `HEADROOM_ZEN_SESSION` override,
-/// the most recently used real session from the local OpenCode database
-/// (cached briefly), a session minted in the background when nothing
-/// usable exists yet, and — until that lands — the legacy minted
-/// `ses_<64hex>` derived from the request id (gated upstream, kept only
-/// so the header is always present).
+/// a session already pinned for this process, the most recently used real
+/// session from the local OpenCode database, a session minted in the
+/// background when nothing usable exists yet, and — until that lands — the
+/// legacy minted `ses_<64hex>` derived from the request id (gated upstream,
+/// kept only so the header is always present).
+///
+/// The pin is deliberate. Zen keys its prompt cache on this header
+/// (measured 2026-12-17: a fixed id reads the full prefix back every turn,
+/// rotating ids never hit), so following the most-recently-used row on a
+/// timer would move every live conversation to another backend and re-bill
+/// its whole prefix. Only a refusal drops it ([`note_zen_session_refused`]).
 pub(crate) fn resolve_zen_session(request_id: &str) -> String {
     if let Ok(pinned) = std::env::var(ZEN_SESSION_ENV) {
         let pinned = pinned.trim().to_string();
@@ -392,28 +392,40 @@ fn mint_zen_session(request_id: &str) -> String {
     format!("ses_{hex}")
 }
 
-static ZEN_SESSION_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<(Option<String>, std::time::Instant)>,
-> = std::sync::OnceLock::new();
+static ZEN_SESSION_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
 
+/// The session pinned for this process, if one was resolved.
+///
+/// No expiry on purpose: the pin is what keeps Zen's prompt cache warm,
+/// and it is dropped only by [`note_zen_session_refused`] (or the test
+/// helper). A pinned id outliving its row costs one refusal, then the pin
+/// rotates, so the timer this replaces bought nothing but cache churn.
 fn cached_zen_session() -> Option<String> {
-    let lock = ZEN_SESSION_CACHE.get_or_init(|| {
-        std::sync::Mutex::new((None, std::time::Instant::now() - ZEN_SESSION_CACHE_TTL))
-    });
+    let lock = ZEN_SESSION_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     let guard = lock.lock().ok()?;
-    let (session, at) = (&guard.0, guard.1);
-    match session {
-        Some(s) if at.elapsed() < ZEN_SESSION_CACHE_TTL => Some(s.clone()),
-        _ => None,
-    }
+    guard.clone()
 }
 
 fn store_cached_zen_session(session: String) {
-    let lock = ZEN_SESSION_CACHE.get_or_init(|| {
-        std::sync::Mutex::new((None, std::time::Instant::now() - ZEN_SESSION_CACHE_TTL))
-    });
+    let lock = ZEN_SESSION_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
-        *guard = (Some(session), std::time::Instant::now());
+        *guard = Some(session);
+    }
+}
+
+/// Drop the pinned session after Zen refused it (`FreeTierError`), so the
+/// next resolution re-reads the database. Without this a pin on a session
+/// Zen no longer accepts would refuse every request until restart.
+pub(crate) fn note_zen_session_refused() {
+    let lock = ZEN_SESSION_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let dropped = lock.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(session) = dropped {
+        tracing::info!(
+            event = "zen_session_pin_dropped",
+            session_prefix = %session.chars().take(12).collect::<String>(),
+            "Zen refused the pinned session; re-resolving from the database"
+        );
     }
 }
 
@@ -518,7 +530,7 @@ fn clear_zen_session_cache() {
     if let Some(lock) = ZEN_SESSION_CACHE.get()
         && let Ok(mut guard) = lock.lock()
     {
-        *guard = (None, std::time::Instant::now() - ZEN_SESSION_CACHE_TTL);
+        *guard = None;
     }
 }
 
@@ -1294,6 +1306,7 @@ mod tests {
     }
 
     /// Cache roundtrip without touching resolution: store, read, clear.
+    /// The pin has no expiry, so it reads back until something drops it.
     #[test]
     fn zen_session_cache_roundtrip() {
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
@@ -1304,8 +1317,57 @@ mod tests {
             cached_zen_session().as_deref(),
             Some("ses_cache00000000000000000000001")
         );
-        clear_zen_session_cache();
+        note_zen_session_refused();
         assert_eq!(cached_zen_session(), None);
+    }
+
+    /// A pinned session outlives MRU churn: another session becoming the
+    /// most recently used row must not move this process to a new id,
+    /// because Zen keys its prompt cache on the header. Only a refusal
+    /// (or the pin being cleared) lets resolution pick the new MRU row.
+    #[test]
+    fn zen_session_pin_survives_mru_churn_until_refused() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_env = with_env(ZEN_SESSION_ENV, None);
+        let now = now_ms();
+        let dir = temp_session_db(&[
+            ("ses_first00000000000000000000001", now - 1000, now, None),
+            (
+                "ses_second0000000000000000000002",
+                now - 1000,
+                now - 500,
+                None,
+            ),
+        ]);
+        let db = dir.path().join("opencode.db");
+        let prev_db = with_env("HEADROOM_OPENCODE_DB", Some(db.to_str().unwrap()));
+        clear_zen_session_cache();
+        assert_eq!(
+            resolve_zen_session("req-1"),
+            "ses_first00000000000000000000001"
+        );
+        // The other session becomes the MRU row; the pin must hold.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE session SET time_updated = ?1 WHERE id = 'ses_second0000000000000000000002'",
+                [now + 10_000],
+            )
+            .unwrap();
+        assert_eq!(
+            resolve_zen_session("req-2"),
+            "ses_first00000000000000000000001",
+            "pin must survive MRU churn"
+        );
+        // A refusal drops it; the next resolution follows the MRU row.
+        note_zen_session_refused();
+        assert_eq!(
+            resolve_zen_session("req-3"),
+            "ses_second0000000000000000000002"
+        );
+        restore_env("HEADROOM_OPENCODE_DB", prev_db);
+        restore_env(ZEN_SESSION_ENV, prev_env);
+        clear_zen_session_cache();
     }
 
     /// The mint workdir is the most recently used project dir that still

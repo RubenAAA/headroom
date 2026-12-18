@@ -116,6 +116,10 @@ pub(crate) async fn handle_routed_error_response(
     if let Some(ctx) = outcome.as_ref()
         && crate::routed::zen_gate_probe::is_free_tier_refusal(upstream_status, &body_text)
     {
+        // The pinned session is what Zen keys its cache on; it may also be
+        // the thing the gate just refused. Drop it so the next request
+        // resolves a fresh one instead of hammering the same id.
+        crate::routed::quirks::note_zen_session_refused();
         crate::routed::zen_gate_probe::trigger(&ctx.model, ctx.egress_slot);
     }
     if upstream_status == StatusCode::PAYLOAD_TOO_LARGE {
