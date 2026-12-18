@@ -417,6 +417,21 @@ impl CtxMemoryBackend {
             .index_content(&memory.id, &memory.content, &opts)?;
         Ok(())
     }
+
+    /// Write a complete record as given and index it.
+    ///
+    /// For copying memories between stores (`headroom ctx memory-apply`):
+    /// unlike a save, the id, timestamps and entities stay as they are, so the
+    /// same memory keeps one identity on every machine.
+    pub fn put_record(&self, memory: &Memory) -> Result<(), BackendError> {
+        self.store(memory)?;
+        self.index(memory)
+    }
+
+    /// Delete a record and its index entry. False when the id was absent.
+    pub fn remove_record(&self, memory_id: &str) -> Result<bool, BackendError> {
+        self.delete_memory_sync(memory_id)
+    }
 }
 
 impl CtxMemoryBackend {

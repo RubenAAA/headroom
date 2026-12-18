@@ -312,6 +312,18 @@ enum CtxCommand {
     },
     /// Show offload/search statistics.
     Stats,
+    /// Apply memory records to a memory store directly (no proxy needed).
+    ///
+    /// Reads JSON lines: `{"put": <record>}` writes the record as given and
+    /// indexes it, `{"delete": "<id>"}` removes one. Used to merge the stores
+    /// of two machines; safe while a proxy has the same store open.
+    MemoryApply {
+        /// Memory store directory, e.g. ~/.headroom/ctx/memory.
+        #[arg(long)]
+        store: std::path::PathBuf,
+        /// File of JSON lines. Use "-" for stdin.
+        path: String,
+    },
 }
 
 fn main() {
@@ -340,6 +352,7 @@ fn main() {
                 ttl,
             } => cmd_fetch(&cli.proxy_url, &url, source.as_deref(), force, ttl),
             CtxCommand::Stats => cmd_stats(&cli.proxy_url),
+            CtxCommand::MemoryApply { store, path } => cmd_memory_apply(&store, &path),
         },
         Command::AgentSavings {
             profile,
@@ -572,6 +585,46 @@ fn cmd_index(
     }
     let result: serde_json::Value = resp.json()?;
     println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
+fn cmd_memory_apply(store: &std::path::Path, path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use headroom_proxy::memory::ctx_backend::CtxMemoryBackend;
+    use headroom_proxy::memory::models::Memory;
+
+    let input = if path == "-" {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else {
+        std::fs::read_to_string(path)?
+    };
+    let backend = CtxMemoryBackend::open(store).map_err(|e| e as Box<dyn std::error::Error>)?;
+    let (mut put, mut deleted) = (0usize, 0usize);
+    for (n, line) in input
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+    {
+        let op: serde_json::Value = serde_json::from_str(line)?;
+        if let Some(record) = op.get("put") {
+            let memory: Memory = serde_json::from_value(record.clone())?;
+            backend
+                .put_record(&memory)
+                .map_err(|e| e as Box<dyn std::error::Error>)?;
+            put += 1;
+        } else if let Some(id) = op.get("delete").and_then(|v| v.as_str()) {
+            if backend
+                .remove_record(id)
+                .map_err(|e| e as Box<dyn std::error::Error>)?
+            {
+                deleted += 1;
+            }
+        } else {
+            return Err(format!("line {}: expected a \"put\" or \"delete\" key", n + 1).into());
+        }
+    }
+    println!("{}", serde_json::json!({"put": put, "deleted": deleted}));
     Ok(())
 }
 
