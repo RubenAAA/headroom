@@ -42,6 +42,9 @@ mod integration_chat_prefix_replay;
 #[path = "suites/cache/integration_prefix_adoption.rs"]
 mod integration_prefix_adoption;
 
+#[path = "suites/cache/integration_replay_memory_release.rs"]
+mod integration_replay_memory_release;
+
 #[path = "suites/cache/integration_shared_scaffolding_prefix.rs"]
 mod integration_shared_scaffolding_prefix;
 

@@ -7,6 +7,10 @@ retests), with status in the file.
 Measurement-led files (`recache-*`, `savings-*`, `proxy-*`) scope every
 number to its window; do not quote across windows.
 
+- [`replay-store-held-idle-sessions.md`](replay-store-held-idle-sessions.md):
+  idle prefix-replay trackers and never-completed parked turns stayed
+  resident until LRU pressure; 1.3 GB + 3.7 GB swap after a day. Now
+  released on a timer, with a per-thread mimalloc purge.
 - [`zen-free-tier-refuses-proxy.md`](zen-free-tier-refuses-proxy.md):
   Zen answered every routed request for a week with `FreeUsageLimitError`;
   the unbounded 429 hold parked 881 turns and none recovered. Router and

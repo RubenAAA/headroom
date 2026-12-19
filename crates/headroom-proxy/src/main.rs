@@ -69,6 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .on_thread_park(collect_if_purge_requested)
         .build()?
         .block_on(run(args))
 }
@@ -123,6 +124,7 @@ async fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error + Send + Syn
     let _cc_reconciler = start_cc_reconciler(&config, &state);
 
     spawn_resource_heartbeat();
+    spawn_memory_release(&config, &state);
     spawn_cursor_reaper(&config, &state);
     spawn_savings_handoff_absorber(&state);
 
@@ -725,6 +727,102 @@ fn spawn_savings_handoff_absorber(state: &AppState) {
 /// growth a shape after the fact.
 ///
 /// Reads `/proc/self/status`, so it is a no-op on platforms without it.
+/// Frees replay-store memory no session can still use, every
+/// `--memory-release-interval`, then hands free pages back to the OS. See
+/// `cache_stabilization::prefix_replay::release` for what goes and why
+/// nothing a session can still ask for does.
+fn spawn_memory_release(config: &Config, state: &AppState) {
+    let interval = config.memory_release_interval;
+    if interval.is_zero() {
+        return;
+    }
+    let store = state.replay_store.clone();
+    let byte_cap = config.replay_memory_cap_bytes;
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let sweep = store.clone();
+            let started = std::time::Instant::now();
+            let Ok(outcome) = tokio::task::spawn_blocking(move || {
+                let outcome = sweep.release_idle(byte_cap);
+                if outcome.released_anything() {
+                    // This thread dropped the trees, so its heap is first.
+                    purge_allocator();
+                }
+                outcome
+            })
+            .await
+            else {
+                continue;
+            };
+            if !outcome.released_anything() && outcome.stale_files_removed == 0 {
+                continue;
+            }
+            if outcome.released_anything() {
+                request_purge_on_workers().await;
+            }
+            tracing::info!(
+                event = "memory_released",
+                idle_trackers_hollowed = outcome.idle_trackers_hollowed,
+                trackers_spilled = outcome.trackers_spilled,
+                stale_pending_dropped = outcome.stale_pending_dropped,
+                stale_files_removed = outcome.stale_files_removed,
+                approx_mb_released = outcome.approx_bytes_released / (1024 * 1024),
+                sweep_ms = started.elapsed().as_millis() as u64,
+                "freed replay-store memory no session can still use"
+            );
+        }
+    });
+}
+
+/// Bumped after a sweep frees memory; each runtime worker purges its own heap
+/// the next time it parks and sees a value it has not acted on.
+///
+/// mimalloc keeps a heap per thread, and a block freed on another thread goes
+/// back to the heap of the thread that allocated it. The trees the sweep frees
+/// were built by whichever workers served those turns, so a purge on the sweep
+/// thread alone misses their pages. Measured on 300 sessions: 823 MB fell to
+/// 620 MB with the sweep-thread purge, and to 586 MB once workers purged too.
+static PURGE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static PURGED_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `on_thread_park` hook: one atomic load per park, a purge once per sweep.
+fn collect_if_purge_requested() {
+    let epoch = PURGE_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    if PURGED_AT.with(|seen| seen.replace(epoch)) != epoch {
+        purge_allocator();
+    }
+}
+
+/// Ask every worker to purge, and wake idle ones so they park again and do.
+/// A busy proxy needs no nudge, since its workers park all the time; an idle
+/// one would otherwise keep the pages until traffic returns.
+async fn request_purge_on_workers() {
+    PURGE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let workers = tokio::runtime::Handle::current().metrics().num_workers();
+    let nudges: Vec<_> = (0..workers * 2)
+        .map(|_| tokio::spawn(tokio::task::yield_now()))
+        .collect();
+    for nudge in nudges {
+        let _ = nudge.await;
+    }
+}
+
+/// Ask mimalloc to return every free page to the OS now, rather than after
+/// its purge delay, so the sweep shows up in RSS at once.
+#[allow(unsafe_code)]
+fn purge_allocator() {
+    // SAFETY: `mi_collect` takes no pointers and only touches mimalloc's own
+    // state; it is safe to call from any thread at any time.
+    unsafe { libmimalloc_sys::mi_collect(true) };
+}
+
 fn spawn_resource_heartbeat() {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));

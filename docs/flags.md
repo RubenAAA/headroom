@@ -542,6 +542,28 @@ Options:
           [env: HEADROOM_PROXY_REPLAY_STORE_DIR=]
           [default: ""]
 
+      --replay-session-ttl <REPLAY_SESSION_TTL>
+          How long a session's replay prefix stays usable after its last turn.
+          
+          Default `1h`, the provider cache tier the proxy asks for: past it the provider has dropped the prefix, so replaying it buys nothing. The memory release below frees trackers idle this long.
+          
+          [env: HEADROOM_PROXY_REPLAY_SESSION_TTL=]
+          [default: 1h]
+
+      --memory-release-interval <MEMORY_RELEASE_INTERVAL>
+          How often the proxy frees replay-store memory no session can still use, then asks the allocator to return free pages to the OS. `0s` turns the sweep off, which is how every build before it behaved.
+          
+          Idle trackers stayed resident until LRU pressure at 1000 sessions: 1.3 GB resident plus 3.7 GB swapped after a day on 2026-12-19.
+          
+          [env: HEADROOM_PROXY_MEMORY_RELEASE_INTERVAL=]
+          [default: 60s]
+
+      --replay-memory-cap-mb <REPLAY_MEMORY_CAP_MB>
+          Estimated heap, in MiB, that live replay trackers may hold before the sweep drops the least recently used ones that have a current copy under `--replay-store-dir`. They load back from disk on their next turn. `0` means no cap. Without a store dir nothing is dropped
+          
+          [env: HEADROOM_PROXY_REPLAY_MEMORY_CAP_MB=]
+          [default: 1024]
+
       --hold-working-directory <HOLD_WORKING_DIRECTORY>
           Hold the working-directory line in the `system` preamble to the value each conversation opened with, and state the live one at the message tail.
           
