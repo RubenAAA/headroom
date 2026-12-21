@@ -72,6 +72,11 @@ fn marker_retrieve_more() -> &'static Regex {
 /// Returns a JSON Value in the appropriate format for the given provider.
 pub fn create_ccr_tool_definition(provider: &str) -> Value {
     let description = "Retrieve original uncompressed content that was compressed to save tokens. \
+                       A marker such as `[N lines compressed to M. Retrieve more: hash=...]` or \
+                       `<<ccr:HASH>>` means content was removed and is not shown: if your answer \
+                       could depend on it, call this before answering instead of guessing. \
+                       It returns output that was already produced (it does not re-run a command \
+                       or read a file) and is cheap. \
                        Use this when you need more data than what's shown in compressed tool results. \
                        Provide `hash` copied exactly from a <<ccr:...>> compression marker \
                        (24 lowercase hex characters, e.g. <<ccr:7f6e11a407235b972da63df8>>) — never invent \
