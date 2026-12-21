@@ -192,7 +192,8 @@ async fn models_status_reports_access_and_connection() {
              "label": "spark", "context_window": 1048576, "max_output_tokens": 131072},
             {"model": "claude-union-alpha", "upstream_model": "union-alpha",
              "needs": format!("API key in {UNSET_KEY}"), "free": false, "connected": false,
-             "fix": format!("export {UNSET_KEY} and restart-headroom.sh")},
+             "fix": format!("export {UNSET_KEY} and restart-headroom.sh"),
+             "label": "union", "context_window": 262144, "max_output_tokens": 131072},
         ])
     );
 

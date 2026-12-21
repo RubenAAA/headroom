@@ -76,7 +76,9 @@ pub async fn handle_models(State(state): State<AppState>) -> impl IntoResponse {
         // client that configures limits (headroom wrap opencode) can use them.
         if let Some(meta) = crate::handlers::model_catalog::route_meta(route) {
             item["context_window"] = json!(meta.context_window);
-            item["max_output_tokens"] = json!(meta.max_output);
+            if let Some(max_output) = meta.max_output {
+                item["max_output_tokens"] = json!(max_output);
+            }
         }
         data.push(item);
     }

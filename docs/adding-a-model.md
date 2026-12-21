@@ -57,7 +57,7 @@ restart the proxy with `restart-headroom.sh`.
     ModelMeta {
         label: "<short statusline label>",
         context_window: <tokens>,
-        max_output: <tokens>,
+        max_output: Some(<tokens>),
     },
 ),
 ```
@@ -69,7 +69,10 @@ restart the proxy with `restart-headroom.sh`.
 - Source the numbers. The provider's docs, or models.dev (the catalog
   OpenCode uses). Never guess: a wrong window shows a wrong fraction
   forever. If you do not know it, leave the entry out; the statusline still
-  shows the used-token count.
+  shows the used-token count. `max_output` is `Option`: `None` when the
+  provider documents no output cap (the clients then keep their defaults).
+- Mind the serving provider's cap: Cursor serves Grok 4.6 at 256k while
+  xAI's own API says 500k. The route's real upstream decides.
 - First match wins. Put a specific pattern before its family.
 
 This one entry feeds all of:

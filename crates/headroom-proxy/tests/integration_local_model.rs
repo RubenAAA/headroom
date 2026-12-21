@@ -215,7 +215,8 @@ async fn gateway_model_discovery_lists_discoverable_routes() {
     assert!(!ids.contains(&"codex-*".to_string()));
 
     // A registered upstream carries its limits; an unregistered one is
-    // listed without them rather than with a guessed window.
+    // listed without them rather than with a guessed window. A registered
+    // model whose provider documents no output cap carries only the context.
     let data = body["data"].as_array().unwrap();
     let savant = data
         .iter()
@@ -227,7 +228,13 @@ async fn gateway_model_discovery_lists_discoverable_routes() {
         .iter()
         .find(|v| v["id"] == "anthropic-routed")
         .expect("grok listed");
-    assert!(grok.get("context_window").is_none());
+    assert_eq!(grok["context_window"], 262_144);
+    assert!(grok.get("max_output_tokens").is_none());
+    let unknown = data
+        .iter()
+        .find(|v| v["id"] == "claude-codex-5.5")
+        .expect("codex listed");
+    assert!(unknown.get("context_window").is_none());
 
     proxy.shutdown().await;
 }

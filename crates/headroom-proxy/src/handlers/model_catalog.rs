@@ -69,8 +69,10 @@ pub struct ModelMeta {
     pub label: &'static str,
     /// Context window in tokens, as the provider documents it.
     pub context_window: u32,
-    /// Maximum output tokens, for clients that configure a limit.
-    pub max_output: u32,
+    /// Maximum output tokens, for clients that configure a limit. `None`
+    /// when the provider documents no figure: a guessed cap would be worse
+    /// than the client's own default.
+    pub max_output: Option<u32>,
 }
 
 /// Upstream model id substring → metadata. First match wins, so keep the
@@ -86,7 +88,7 @@ const MODEL_META: &[(&str, ModelMeta)] = &[
         ModelMeta {
             label: "spark",
             context_window: 1_048_576,
-            max_output: 131_072,
+            max_output: Some(131_072),
         },
     ),
     // models.dev, opencode-go entry: 4M in/out, list cost $0.
@@ -95,7 +97,7 @@ const MODEL_META: &[(&str, ModelMeta)] = &[
         ModelMeta {
             label: "savant",
             context_window: 4_194_304,
-            max_output: 4_194_304,
+            max_output: Some(4_194_304),
         },
     ),
     // OpenCode Go: 1M in / 384k out.
@@ -104,7 +106,7 @@ const MODEL_META: &[(&str, ModelMeta)] = &[
         ModelMeta {
             label: "deepseek",
             context_window: 1_000_000,
-            max_output: 384_000,
+            max_output: Some(384_000),
         },
     ),
     // Zen free tier: 200k in / 32k out.
@@ -113,7 +115,7 @@ const MODEL_META: &[(&str, ModelMeta)] = &[
         ModelMeta {
             label: "glm",
             context_window: 200_000,
-            max_output: 32_000,
+            max_output: Some(32_000),
         },
     ),
     // Fireworks AI serverless. Context window from `GET /inference/v1/models`
@@ -124,7 +126,7 @@ const MODEL_META: &[(&str, ModelMeta)] = &[
         ModelMeta {
             label: "fw-glm",
             context_window: 1_048_576,
-            max_output: 128_000,
+            max_output: Some(128_000),
         },
     ),
     (
@@ -132,7 +134,26 @@ const MODEL_META: &[(&str, ModelMeta)] = &[
         ModelMeta {
             label: "fw-deepseek",
             context_window: 1_048_576,
-            max_output: 393_216,
+            max_output: Some(393_216),
+        },
+    ),
+    // Cursor caps Grok 4.6 at 256k (xAI's own API serves 500k); Cursor
+    // documents no output limit, so none is claimed.
+    (
+        "cursor-grok-4.6",
+        ModelMeta {
+            label: "grok",
+            context_window: 262_144,
+            max_output: None,
+        },
+    ),
+    // Union Alpha on Zen: 262,144 in / 131,072 out.
+    (
+        "union-alpha",
+        ModelMeta {
+            label: "union",
+            context_window: 262_144,
+            max_output: Some(131_072),
         },
     ),
     // models.dev's OpenAI entries for the GPT-5.6 and GPT-6 lines.
@@ -141,7 +162,7 @@ const MODEL_META: &[(&str, ModelMeta)] = &[
         ModelMeta {
             label: "codex",
             context_window: 1_050_000,
-            max_output: 128_000,
+            max_output: Some(128_000),
         },
     ),
     (
@@ -149,7 +170,7 @@ const MODEL_META: &[(&str, ModelMeta)] = &[
         ModelMeta {
             label: "codex",
             context_window: 1_050_000,
-            max_output: 128_000,
+            max_output: Some(128_000),
         },
     ),
 ];
@@ -287,7 +308,9 @@ async fn catalog(config: &Config) -> Vec<Value> {
         if let Some(meta) = route_meta(route) {
             row["label"] = json!(meta.label);
             row["context_window"] = json!(meta.context_window);
-            row["max_output_tokens"] = json!(meta.max_output);
+            if let Some(max_output) = meta.max_output {
+                row["max_output_tokens"] = json!(max_output);
+            }
         }
         rows.push(row);
     }
