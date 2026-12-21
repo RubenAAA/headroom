@@ -1,10 +1,12 @@
 # contrib
 
-Everything here runs on your machine, not inside the proxy. Only
-[`install.sh`](../install.sh) reads this directory: it copies these files into
+Everything here runs on your machine, not inside the proxy.
+[`install.sh`](../install.sh) installs it: it copies these files into
 `~/.local/bin`, `~/.claude`, or `$HOME`, or symlinks them with `--link` so
-editing the checkout edits the live setup. Nothing here is compiled, and
-nothing here is on the request path.
+editing the checkout edits the live setup. Installed scripts also read files
+here at runtime (the statusline chain, the ticket worker), so a moved checkout
+breaks them. Nothing here is compiled, and nothing here is on the request
+path.
 
 ## Starting and running the proxy
 
@@ -16,12 +18,12 @@ nothing here is on the request path.
 | `update-headroom.sh` | `~/.local/bin/` | Pulls the checkout, reinstalls in the last install's mode, restarts the proxy. Run after `git pull`, or instead of it. |
 | `concurrency-report.sh` | `~/.local/bin/` | Verdict on the 2026-09-15 concurrency fixes from the proxy log: sidecar 404 fallbacks, Zen slot timeouts, proxy-side stalls, and whether `--cache-stampede-gate` held any follower that then read cache. Run after a day of use; it says when to drop the gate flag. |
 | `headroom-flags.sh` | `~/.headroom-flags.sh` | The flag array both starters read. An existing file is never overwritten, so tuning survives a re-install. |
-| `headroom-zen-pool.env.example` | not installed | Shape of `~/.headroom-zen-pool.env`, the Zen egress pool both starters source. Generate the real file with `egress-relay env`; see [Egress relay pool](#egress-relay-pool). |
+| `headroom-zen-pool.env.example` | not installed | Shape of `~/.headroom-zen-pool.env`, the Zen egress pool `claude-launcher` and `restart-headroom.sh` source. Generate the real file with `egress-relay env`; see [Egress relay pool](#egress-relay-pool). |
 | `zen-rotate-watch.sh` | `~/.local/bin/` | Watches Zen/Spark rate limits; rotates a device-wide VPN in legacy mode or configured egresses individually in pool mode. Not started by the installer. |
 | `egress-relay` | `~/.local/bin/` | Rust helper binary for the optional local SOCKS5 relay pool: eight verified Nord lanes (ten when all preferred exits pass) plus one Proton lane over `wireproxy` when Proton WireGuard configs are set up. Rotates a lane to an unused endpoint when a spare is available. Called `nord-socks-egress` before the Proton lane; `install.sh` leaves that name as a symlink. |
 | `wireproxy` | `~/.local/bin/` | Third-party, pinned to 1.1.3 and checksum-verified by `install.sh`: userspace WireGuard served as a loopback SOCKS5 port. The relay starts it for the Proton lane; nothing else uses it. |
 | `headroom-rss-sample` | `~/.local/bin/` | Samples the proxy's RSS once a minute into `~/headroom-rss.log`, so a leak over a long session is visible. |
-| `spark-budget.sh` | `~/.local/bin/` | Pre-fan-out lane budget check for Spark sessions: prints the live `lane_count`, or with a count argument exits 1 when the plan is over budget. Eight when the relay is unreachable. |
+| `spark-budget.sh` | `~/.local/bin/` | Pre-fan-out lane budget check for Spark sessions: prints the live `lane_count`, or with a count argument exits 1 when the plan is over budget. One when the relay is unreachable (every request then leaves from this machine's one address). |
 | `reconcile_books.py` | not installed | Checks the proxy's token books against a number it did not compute (the Anthropic usage API, or a console export). Run by hand. |
 
 The review and ticket offload workers can be configured to send session data
@@ -402,9 +404,9 @@ and does not chain it again. Settings retain their other fields, including
 padding and refresh interval. Existing files changed by the installer are
 copied to a sibling `.bak` before the change.
 
-The Headroom status line itself is a chain of helpers. The usage dump is
-installed beside `statusline-with-cache.sh` because it calls it by path; the
-other helpers live in the checkout's `contrib/` directory. Every
+The Headroom status line itself is a chain of helpers. The usage dump is also
+installed to `~/.claude` so it works as a standalone statusline; the wrapper
+always resolves to this checkout and runs its helpers from `contrib/`. Every
 segment prints nothing when the proxy is down, so Headroom's line then reads
 exactly like the usage dump on its own.
 
@@ -485,6 +487,10 @@ two separate quota pools, so the two agents pick one pool each
 (`gemini-4-neon-high` and `claude-opus-5-5-high`). They run agy with
 `--dangerously-skip-permissions` in the session's working directory, matching a
 Claude Code session in auto mode.
+
+`claude/commands/models.md` is the `/models` slash command: it reads the
+proxy's `/models-status` and presents each routed model with its real upstream,
+context window, what it needs and whether this machine has it.
 
 `claude/CLAUDE.headroom.md` is the memory-tool section the installer splices
 into your `CLAUDE.md` between markers, so a re-install updates it in place

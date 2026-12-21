@@ -9,7 +9,9 @@
 //! Process-global, deliberately: a failing grammar is a property of the
 //! process's tree-sitter build, not of the caller. Opt out per-deployment
 //! with `HEADROOM_CODE_SYNTAX_BREAKER=0` (also `false`/`off`), read live on
-//! every call like the other kill-switches in this crate.
+//! every call like the other kill-switches in this crate. A single compressor
+//! can also stay out of it with `CodeAwareCompressor::without_syntax_breaker`
+//! (the parity harness does, instead of mutating the environment).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};

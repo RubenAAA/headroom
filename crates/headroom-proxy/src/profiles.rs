@@ -4,7 +4,8 @@
 //! `~/.claude`). Running several accounts means several dirs, and before this
 //! module each one carried its own copy of settings, hooks, skills and chat
 //! history, which drifted apart and could not be set up again elsewhere. The
-//! profile file (`~/.config/headroom/profiles.toml`, see
+//! profile file (`$XDG_CONFIG_HOME/headroom/profiles.toml`, `~/.config` by
+//! default, `HEADROOM_PROFILES` overrides; see
 //! `contrib/claude/profiles.example.toml`) names the dirs once:
 //!
 //! - `hub` is the profile whose dir holds the real setup; every other profile
