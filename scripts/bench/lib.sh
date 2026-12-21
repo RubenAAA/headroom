@@ -75,6 +75,11 @@ model_alias() {
     opus)       echo "claude-opus-5" ;;
     spark)      echo "claude-muse-spark-1.3" ;;
     union)      echo "claude-union-alpha" ;;
+    savant)     echo "claude-subq-savant-1.4-free" ;;
+    deepseek)   echo "claude-deepseek-v4.1-flash" ;;
+    glm)        echo "claude-glm-5.3-flash" ;;
+    fw-glm)     echo "claude-fw-glm-5p3" ;;
+    fw-deepseek) echo "claude-fw-deepseek-v4p1-flash" ;;
     codex-sol)  echo "claude-codex-5.6-sol" ;;
     codex-luna) echo "claude-codex-5.6-luna" ;;
     codex-6-astra) echo "claude-codex-6-astra" ;;
@@ -94,6 +99,11 @@ model_upstream() {
     opus)       echo "claude-opus-5" ;;
     spark)      echo "muse-spark-1.3-contributor-free" ;;
     union)      echo "union-alpha" ;;
+    savant)     echo "subq-savant-1.4-free" ;;
+    deepseek)   echo "deepseek-v4.1-flash" ;;
+    glm)        echo "glm-5.3-flash-free" ;;
+    fw-glm)     echo "accounts/fireworks/models/glm-5p3" ;;
+    fw-deepseek) echo "accounts/fireworks/models/deepseek-v4p1-flash-1214" ;;
     codex-6-*)    echo "gpt-6" ;;
     codex-*)    echo "gpt-5.6" ;;
     # The effort suffix is part of the served name, so it has to be here too:
