@@ -40,6 +40,17 @@ pub const POOL: &str = "pool";
 pub const USAGE_TTL_SECS: i64 = 300;
 /// How long to leave an account alone after a 429 with no `Retry-After`.
 const USAGE_BACKOFF_SECS: i64 = 600;
+/// How long to leave an account alone after any other failed read (network,
+/// DNS, 5xx): the next launch should not pay the timeout again immediately.
+const USAGE_ERROR_BACKOFF_SECS: i64 = 60;
+/// One usage read's own timeout.
+const USAGE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Wall-clock budget for one refresh pass. A blackholed network hits the
+/// per-request timeout for every profile in turn, and the launcher waits for
+/// this command; profiles not reached keep their last reading for next time.
+const REFRESH_BUDGET: Duration = Duration::from_secs(4);
+/// Do not start a read with less time than this left in the budget.
+const MIN_READ_SLICE: Duration = Duration::from_millis(500);
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const AGY_MODELS_URL: &str =
     "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
@@ -551,10 +562,10 @@ enum Fetched {
     },
 }
 
-fn fetch_usage(token: &str, now: i64) -> Fetched {
+fn fetch_usage(token: &str, now: i64, timeout: Duration) -> Fetched {
     let url = std::env::var("HEADROOM_PROFILE_USAGE_URL").unwrap_or_else(|_| USAGE_URL.into());
     let client = match crate::ssl_context::blocking_client_builder()
-        .timeout(Duration::from_secs(8))
+        .timeout(timeout)
         .build()
     {
         Ok(client) => client,
@@ -608,10 +619,10 @@ fn fetch_usage(token: &str, now: i64) -> Fetched {
     }
 }
 
-fn fetch_antigravity_usage(token: &str, now: i64) -> Fetched {
+fn fetch_antigravity_usage(token: &str, now: i64, timeout: Duration) -> Fetched {
     let url = std::env::var("HEADROOM_AGY_MODELS_URL").unwrap_or_else(|_| AGY_MODELS_URL.into());
     let client = match crate::ssl_context::blocking_client_builder()
-        .timeout(Duration::from_secs(8))
+        .timeout(timeout)
         .build()
     {
         Ok(client) => client,
@@ -666,25 +677,52 @@ fn fetch_antigravity_usage(token: &str, now: i64) -> Fetched {
     }
 }
 
-/// Read every profile and Antigravity pool whose reading is older than `ttl`
-/// and not paused. Returns whether anything changed. A source with no usable
-/// token keeps its last reading and says why.
-pub fn refresh_usage(profiles: &Profiles, cache: &mut UsageCache, ttl: i64, now: i64) -> bool {
+/// Whether one cached reading still answers for this pass: fresh, or backing
+/// off after a failed read. `force` (an explicit `--refresh`) reads anyway:
+/// the user asked now, and the backoff may be why they asked.
+fn reading_answers(entry: &Usage, ttl: i64, now: i64, force: bool) -> bool {
+    if force {
+        return false;
+    }
+    if entry.retry_after.is_some_and(|until| until > now) {
+        return true;
+    }
+    entry.observed_at > 0 && now - entry.observed_at < ttl && entry.error.is_none()
+}
+
+/// Timeout for one read, or `None` when the pass's budget is spent.
+fn read_slice(deadline: std::time::Instant) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    (left >= MIN_READ_SLICE).then(|| left.min(USAGE_TIMEOUT))
+}
+
+/// Read every profile and Antigravity pool whose reading is stale, failed, or
+/// past its backoff, within one pass budget. Returns whether anything
+/// changed. A source with no usable token keeps its last reading and says
+/// why.
+pub fn refresh_usage(
+    profiles: &Profiles,
+    cache: &mut UsageCache,
+    ttl: i64,
+    now: i64,
+    force: bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + REFRESH_BUDGET;
     let mut changed = false;
     for name in profiles.profiles.keys() {
         let entry = cache.profiles.entry(name.clone()).or_default();
-        if entry.retry_after.is_some_and(|t| t > now) {
+        if reading_answers(entry, ttl, now, force) {
             continue;
         }
-        if entry.observed_at > 0 && now - entry.observed_at < ttl && entry.error.is_none() {
-            continue;
-        }
+        let Some(slice) = read_slice(deadline) else {
+            break;
+        };
         changed = true;
         let Some(token) = stored_token(&profiles.dir(name), now) else {
             entry.error = Some("no live token: start a session on it to refresh".into());
             continue;
         };
-        match fetch_usage(&token, now) {
+        match fetch_usage(&token, now, slice) {
             Fetched::Ok(limits) => {
                 *entry = Usage {
                     observed_at: now,
@@ -695,17 +733,21 @@ pub fn refresh_usage(profiles: &Profiles, cache: &mut UsageCache, ttl: i64, now:
             }
             Fetched::Failed { error, retry_after } => {
                 entry.error = Some(error);
-                entry.retry_after = retry_after;
+                entry.retry_after = retry_after.or(Some(now + USAGE_ERROR_BACKOFF_SECS));
             }
         }
     }
 
-    if cache.antigravity.as_ref().is_some_and(|entry| {
-        entry.retry_after.is_some_and(|time| time > now)
-            || (entry.observed_at > 0 && now - entry.observed_at < ttl && entry.error.is_none())
-    }) {
+    if cache
+        .antigravity
+        .as_ref()
+        .is_some_and(|entry| reading_answers(entry, ttl, now, force))
+    {
         return changed;
     }
+    let Some(slice) = read_slice(deadline) else {
+        return changed;
+    };
     let token = match antigravity_token(now) {
         Ok(None) => return changed,
         Ok(Some(token)) => token,
@@ -717,7 +759,7 @@ pub fn refresh_usage(profiles: &Profiles, cache: &mut UsageCache, ttl: i64, now:
     };
     changed = true;
     let entry = cache.antigravity.get_or_insert_default();
-    match fetch_antigravity_usage(&token, now) {
+    match fetch_antigravity_usage(&token, now, slice) {
         Fetched::Ok(limits) => {
             *entry = Usage {
                 observed_at: now,
@@ -728,7 +770,7 @@ pub fn refresh_usage(profiles: &Profiles, cache: &mut UsageCache, ttl: i64, now:
         }
         Fetched::Failed { error, retry_after } => {
             entry.error = Some(error);
-            entry.retry_after = retry_after;
+            entry.retry_after = retry_after.or(Some(now + USAGE_ERROR_BACKOFF_SECS));
         }
     }
     changed
@@ -1227,6 +1269,35 @@ mod tests {
                     scoped: false,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn a_failed_read_backs_off_until_forced() {
+        let now = 1_000;
+        let fresh = Usage {
+            observed_at: now - 10,
+            ..Default::default()
+        };
+        assert!(reading_answers(&fresh, 300, now, false));
+        assert!(
+            !reading_answers(&fresh, 300, now, true),
+            "an explicit refresh reads anyway"
+        );
+        let failed = Usage {
+            observed_at: now - 10,
+            error: Some("request failed".into()),
+            retry_after: Some(now + 50),
+            ..Default::default()
+        };
+        assert!(reading_answers(&failed, 300, now, false), "backoff holds");
+        assert!(
+            !reading_answers(&failed, 300, now + 60, false),
+            "an expired backoff retries"
+        );
+        assert!(
+            !reading_answers(&failed, 300, now, true),
+            "a forced read ignores the backoff"
         );
     }
 

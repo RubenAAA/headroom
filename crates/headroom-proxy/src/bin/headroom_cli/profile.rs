@@ -92,9 +92,9 @@ pub fn run(command: ProfileCommand) -> Result<()> {
     }
 }
 
-fn refreshed_cache(p: &Profiles, ttl: i64) -> UsageCache {
+fn refreshed_cache(p: &Profiles, ttl: i64, force: bool) -> UsageCache {
     let mut cache = UsageCache::load();
-    if profiles::refresh_usage(p, &mut cache, ttl, now_unix())
+    if profiles::refresh_usage(p, &mut cache, ttl, now_unix(), force)
         && let Err(e) = cache.save()
     {
         eprintln!("headroom: could not save usage readings: {e}");
@@ -104,7 +104,7 @@ fn refreshed_cache(p: &Profiles, ttl: i64) -> UsageCache {
 
 fn status(refresh: bool, json: bool) -> Result<()> {
     let p = load()?;
-    let cache = refreshed_cache(&p, if refresh { 0 } else { USAGE_TTL_SECS });
+    let cache = refreshed_cache(&p, if refresh { 0 } else { USAGE_TTL_SECS }, refresh);
     let now = now_unix();
     if json {
         let rows: Vec<_> = p
@@ -274,8 +274,9 @@ fn resolve(launcher: &str, cwd: Option<PathBuf>) -> Result<()> {
     };
     // The launcher waits on this: one quick read when the readings are stale,
     // never a wait on a profile that is backing off.
-    let (resolved, cache) =
-        profiles::resolve(&p, launcher, &cwd, || refreshed_cache(&p, USAGE_TTL_SECS))?;
+    let (resolved, cache) = profiles::resolve(&p, launcher, &cwd, || {
+        refreshed_cache(&p, USAGE_TTL_SECS, false)
+    })?;
     if let Some(cache) = cache
         && let Err(e) = cache.save()
     {
