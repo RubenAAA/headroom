@@ -178,6 +178,16 @@ async fn gateway_model_discovery_lists_discoverable_routes() {
                 auth_env: None,
                 chat: false,
             },
+            ProviderRoute {
+                model_prefix: "claude-subq-savant-1.4-free".to_string(),
+                prefix_match: false,
+                upstream: Some(Url::parse("https://opencode.ai/inference/go/openai/v1").unwrap()),
+                translate: false,
+                cursor_agent: None,
+                target_model: Some("subq-savant-1.4-free".to_string()),
+                auth_env: Some("OPENCODE_API_KEY".to_string()),
+                chat: false,
+            },
         ];
     })
     .await;
@@ -203,6 +213,21 @@ async fn gateway_model_discovery_lists_discoverable_routes() {
     assert!(ids.contains(&"claude-codex-5.5".to_string()));
     assert!(ids.contains(&"anthropic-routed".to_string()));
     assert!(!ids.contains(&"codex-*".to_string()));
+
+    // A registered upstream carries its limits; an unregistered one is
+    // listed without them rather than with a guessed window.
+    let data = body["data"].as_array().unwrap();
+    let savant = data
+        .iter()
+        .find(|v| v["id"] == "claude-subq-savant-1.4-free")
+        .expect("savant listed");
+    assert_eq!(savant["context_window"], 4_194_304);
+    assert_eq!(savant["max_output_tokens"], 4_194_304);
+    let grok = data
+        .iter()
+        .find(|v| v["id"] == "anthropic-routed")
+        .expect("grok listed");
+    assert!(grok.get("context_window").is_none());
 
     proxy.shutdown().await;
 }

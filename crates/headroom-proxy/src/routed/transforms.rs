@@ -197,7 +197,7 @@ pub(crate) struct CtxTransformReport {
 /// separate per-model lineage), so scoring them against the Anthropic
 /// footprint reads as a bust on nearly every turn and drags the fleet hit
 /// rate down for no reason. They still park, so the conversation-concurrency
-/// cap can count them. Spark has its own `/spark-context` segment instead.
+/// cap can count them. Routed models have their own `/model-context` segment instead.
 /// Extracted from `apply_ctx_request_transforms` without behavior change.
 fn park_conversation_identity(
     state: &AppState,

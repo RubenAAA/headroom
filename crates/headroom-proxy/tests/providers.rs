@@ -47,5 +47,5 @@ mod integration_responses_web_search_history;
 #[path = "suites/providers/integration_count_tokens.rs"]
 mod integration_count_tokens;
 
-#[path = "suites/providers/integration_spark_context.rs"]
-mod integration_spark_context;
+#[path = "suites/providers/integration_model_context.rs"]
+mod integration_model_context;

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Chains the usage-dump statusline with the headroom re-cache watchdog
-# segment (CTX-7), the Codex quota segment, the Spark context segment, and the
-# cache-performance line.
+# segment (CTX-7), the Codex quota segment, the routed-model context segment,
+# and the cache-performance line.
 # Every segment prints nothing when headroom isn't running, so the statusline
 # then reads byte-identical to the usage dump alone.
 #
@@ -25,15 +25,16 @@ cache=$("$here/statusline-cache-health.sh" --segment)
 model=$(printf '%s' "$input" | jq -r '.model.id // .model.display_name // empty' 2>/dev/null)
 codex=$("$here/statusline-codex-limits.sh" --segment "$model")
 
-# Spark context. Claude Code sends no usable `context_window` for a routed
-# spark model, so the `ctx:` segment above never fires there; this reads the
-# last spark turn the proxy saw for this session's own id, so parallel sessions
-# and subagents do not show each other's size. Skipped when the base line
-# already carries a `ctx:` reading (Claude's own counting wins when present).
-spark=""
+# Routed-model context. Claude Code sends no usable `context_window` for a
+# routed model, so the `ctx:` segment above never fires there; this reads the
+# last turn the proxy saw for this session's own id and model, so parallel
+# sessions, subagents and a model you switched away from do not show their
+# size. Skipped when the base line already carries a `ctx:` reading (Claude's
+# own counting wins when present).
+model_ctx=""
 if [[ "$base" != *ctx:* ]]; then
   session=$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null)
-  spark=$("$here/statusline-spark-context.sh" --segment "$model" "$session")
+  model_ctx=$("$here/statusline-model-context.sh" --segment "$model" "$session")
 fi
 perf=$("$here/statusline-cache-perf.sh")
 # Keep forecast assumptions out of the narrow statusline; the values convey
@@ -120,7 +121,7 @@ fold_line() {
 }
 
 line="$base"
-[ -n "$spark" ] && line="$line | $spark"
+[ -n "$model_ctx" ] && line="$line | $model_ctx"
 # Healthy cache percentage belongs on the performance line; keep alert text on
 # the main line so recache warnings still take priority.
 if [[ "$cache" != cache\ ✓\ * ]]; then

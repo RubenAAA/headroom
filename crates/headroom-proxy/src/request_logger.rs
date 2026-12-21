@@ -174,7 +174,7 @@ impl RequestLogger {
 
     /// Return the newest entry satisfying `pred`, scanning back from the most
     /// recent. Single lock hold, clones at most one entry. Used by lightweight
-    /// statusline endpoints (e.g. `/spark-context`) that need the last turn
+    /// statusline endpoints (e.g. `/model-context`) that need the last turn
     /// for one model family without paying for the full `/stats` payload.
     pub fn latest_matching(
         &self,

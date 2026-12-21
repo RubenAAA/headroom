@@ -188,7 +188,8 @@ async fn models_status_reports_access_and_connection() {
         body["models"],
         json!([
             {"model": "claude-muse-spark-1.3", "upstream_model": "muse-spark-1.3",
-             "needs": "free, no login", "free": true, "connected": true, "fix": null},
+             "needs": "free, no login", "free": true, "connected": true, "fix": null,
+             "label": "spark", "context_window": 1048576, "max_output_tokens": 131072},
             {"model": "claude-union-alpha", "upstream_model": "union-alpha",
              "needs": format!("API key in {UNSET_KEY}"), "free": false, "connected": false,
              "fix": format!("export {UNSET_KEY} and restart-headroom.sh")},

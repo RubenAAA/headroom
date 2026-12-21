@@ -68,15 +68,20 @@ if [ "$ctx_used" -eq 0 ]; then
   case "$ctx_total" in '' | null | *[!0-9]*) ctx_total=0 ;; esac
   [ "$ctx_total" -gt 0 ] 2>/dev/null && ctx_used=$ctx_total
 fi
-# Routed spark models report no (or zero-sized) context_window, so the ctx
-# segment vanishes. Fall back to the known 1MiB window (1,048,576 tokens per
-# Meta's model docs, shared by every muse-spark variant) when usage is present
-# but the size is missing.
+# Routed models report no (or zero-sized) context_window, so the ctx segment
+# vanishes. The proxy knows each routed model's window (its model registry)
+# and serves the session's newest routed turn at /model-context; ask it when
+# usage is present but the size is missing. Proxy down or an unregistered
+# model: no segment, same as before.
 if [ "$ctx_size" -eq 0 ] && [ "$ctx_used" -gt 0 ] 2>/dev/null; then
-  model_id=$(echo "$input" | jq -r '.model.id // .model.display_name // empty')
-  if printf '%s' "$model_id" | grep -qi spark; then
-    ctx_size=1048576
-  fi
+  ctx_url="${HEADROOM_MODEL_CONTEXT_URL:-http://127.0.0.1:8787/model-context}"
+  ctx_session=$(printf '%s' "$input" | jq -r '.session_id // empty')
+  ctx_model=$(printf '%s' "$input" | jq -r '.model.id // .model.display_name // empty')
+  ctx_size=$(curl -s --max-time 1 -G \
+    --data-urlencode "session=$ctx_session" \
+    --data-urlencode "model=$ctx_model" \
+    "$ctx_url" 2>/dev/null | jq -r '.context_window // 0' 2>/dev/null)
+  case "$ctx_size" in '' | null | *[!0-9]*) ctx_size=0 ;; esac
 fi
 
 cwd=$(echo "$input" | jq -r '.workspace.project_dir // .cwd // empty')
@@ -96,11 +101,12 @@ model_short=${model_id#claude-}
 # Provider color for the model name, as truecolor RGB (256-color palette
 # entries render inconsistently across terminals): Meta blue #0082FB for
 # spark/muse, Anthropic orange #D97757 for opus/sonnet/haiku, bright white
-# for OpenAI-routed (gpt/codex/o-series), X light blue #1D9BF0 for grok.
-# Anything else stays default.
+# for OpenAI-routed (gpt/codex/o-series), X light blue #1D9BF0 for grok,
+# teal #2DD4BF for SubQ. Anything else stays default.
 model_color=""
 case "$model_short" in
   *spark*|*muse*) model_color="0;130;251" ;;
+  *savant*|*subq*) model_color="45;212;191" ;;
   *opus*|*sonnet*|*haiku*) model_color="217;119;87" ;;
   *gpt*|*codex*|*o1*|*o3*|*o4*) model_color="255;255;255" ;;
   *grok*) model_color="29;155;240" ;;

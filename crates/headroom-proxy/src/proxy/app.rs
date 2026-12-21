@@ -412,11 +412,16 @@ pub fn build_app(state: AppState) -> Router {
         // subagent launch. See handlers::quota.
         .route("/quota", get(crate::handlers::quota::handle_quota))
         // Same split-out rationale as /codex-limits: the statusline polls
-        // this on every prompt for routed Spark models, whose own
-        // `context_window` never arrives from Claude Code.
+        // this on every prompt for routed models, whose own
+        // `context_window` never arrives from Claude Code. `/spark-context`
+        // is the old name, kept for installed statusline scripts.
+        .route(
+            "/model-context",
+            get(crate::handlers::stats::handle_model_context),
+        )
         .route(
             "/spark-context",
-            get(crate::handlers::stats::handle_spark_context),
+            get(crate::handlers::stats::handle_model_context),
         )
         .route(
             "/stats/reset",

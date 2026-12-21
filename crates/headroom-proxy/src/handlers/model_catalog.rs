@@ -1,13 +1,19 @@
 //! The routed models a client can pick, what each needs before it answers,
-//! and whether this machine has it.
+//! whether this machine has it, and the per-model metadata the statusline
+//! renders.
 //!
-//! Two readers. `GET /models-status` serves the list to the `/models`
+//! Three readers. `GET /models-status` serves the list to the `/models`
 //! command. The typo guard on `/v1/messages` serves it to a client that
 //! asked for a name one or two edits from a routed alias
 //! (`calude-muse-spark-1.3`): forwarded, Anthropic answers 404, and Claude
 //! Code shows that as "model not found" with no hint of the names that do
 //! exist. The guard answers 400 instead, whose message Claude Code prints
-//! as written, in `/model` and on a turn alike.
+//! as written, in `/model` and on a turn alike. `GET /model-context` uses
+//! [`meta_for`] to label the statusline's context segment.
+//!
+//! [`MODEL_META`] is the one home for per-model quality-of-life metadata.
+//! Adding a model means adding an entry there, not editing the statusline
+//! scripts: they are generic and read everything over HTTP.
 
 use crate::config::{Config, ProviderRoute};
 use crate::proxy::AppState;
@@ -47,6 +53,106 @@ enum Access {
 fn discoverable(route: &ProviderRoute) -> bool {
     !route.prefix_match
         && (route.model_prefix.starts_with("claude") || route.model_prefix.starts_with("anthropic"))
+}
+
+/// Per-model metadata beyond "does it answer", for every surface that has to
+/// render a routed model: the statusline context segment and the limits
+/// `/models-status` and `/v1/models` report.
+///
+/// Keyed by a substring of the *upstream* model id. The request log and the
+/// routes record the upstream name (`subq-savant-1.4-free`), never the
+/// `claude-*` alias (`claude-subq-savant-1.4-free`), so matching there keeps
+/// one entry valid for every alias and variant of the same model.
+#[derive(Clone, Copy, Debug)]
+pub struct ModelMeta {
+    /// Short name for the statusline segment (`savant ctx:223.8k/4194.3k`).
+    pub label: &'static str,
+    /// Context window in tokens, as the provider documents it.
+    pub context_window: u32,
+    /// Maximum output tokens, for clients that configure a limit.
+    pub max_output: u32,
+}
+
+/// Upstream model id substring → metadata. First match wins, so keep the
+/// patterns distinctive and put a more specific one before its family.
+///
+/// Numbers come from the provider's docs or from models.dev (the catalog
+/// OpenCode uses); never guess one. A model with no entry still gets a
+/// context segment with the used-token count, just no window or label.
+const MODEL_META: &[(&str, ModelMeta)] = &[
+    // Meta's model docs: every muse-spark variant shares 1M in / 128k out.
+    (
+        "muse-spark",
+        ModelMeta {
+            label: "spark",
+            context_window: 1_048_576,
+            max_output: 131_072,
+        },
+    ),
+    // models.dev, opencode-go entry: 4M in/out, list cost $0.
+    (
+        "subq-savant",
+        ModelMeta {
+            label: "savant",
+            context_window: 4_194_304,
+            max_output: 4_194_304,
+        },
+    ),
+    // OpenCode Go: 1M in / 384k out.
+    (
+        "deepseek-v4.1",
+        ModelMeta {
+            label: "deepseek",
+            context_window: 1_000_000,
+            max_output: 384_000,
+        },
+    ),
+    // Zen free tier: 200k in / 32k out.
+    (
+        "glm-5.3",
+        ModelMeta {
+            label: "glm",
+            context_window: 200_000,
+            max_output: 32_000,
+        },
+    ),
+    // models.dev's OpenAI entries for the GPT-5.6 and GPT-6 lines.
+    (
+        "gpt-5.6",
+        ModelMeta {
+            label: "codex",
+            context_window: 1_050_000,
+            max_output: 128_000,
+        },
+    ),
+    (
+        "gpt-6",
+        ModelMeta {
+            label: "codex",
+            context_window: 1_050_000,
+            max_output: 128_000,
+        },
+    ),
+];
+
+/// Metadata for `model` (an upstream id, or anything containing one).
+pub fn meta_for(model: &str) -> Option<&'static ModelMeta> {
+    let model = model.to_ascii_lowercase();
+    MODEL_META
+        .iter()
+        .find(|(pattern, _)| model.contains(pattern))
+        .map(|(_, meta)| meta)
+}
+
+/// Metadata for the upstream behind `route`, resolved the same way the
+/// request will be: cursor model, then target, then the alias itself.
+pub fn route_meta(route: &ProviderRoute) -> Option<&'static ModelMeta> {
+    let upstream = route
+        .cursor_agent
+        .as_deref()
+        .or(route.target_model.as_deref())
+        .unwrap_or(route.model_prefix.as_str());
+    meta_for(upstream)
 }
 
 fn access(config: &Config, route: &ProviderRoute) -> Access {
@@ -151,14 +257,20 @@ async fn catalog(config: &Config) -> Vec<Value> {
             .as_ref()
             .or(route.target_model.as_ref())
             .unwrap_or(&route.model_prefix);
-        rows.push(json!({
+        let mut row = json!({
             "model": route.model_prefix,
             "upstream_model": real,
             "needs": needs(&access),
             "free": matches!(access, Access::Free | Access::ZenFree),
             "connected": connected,
             "fix": if connected == Some(false) { fix(&access) } else { None },
-        }));
+        });
+        if let Some(meta) = route_meta(route) {
+            row["label"] = json!(meta.label);
+            row["context_window"] = json!(meta.context_window);
+            row["max_output_tokens"] = json!(meta.max_output);
+        }
+        rows.push(row);
     }
     rows
 }

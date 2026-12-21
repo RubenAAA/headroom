@@ -335,16 +335,28 @@ fn fetch_advertised_models(proxy: &str) -> BTreeMap<String, Value> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|item| item.get("id").and_then(Value::as_str))
-        .filter(|id| !id.is_empty())
-        .map(|id| {
-            (
+        .filter_map(|item| {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())?;
+            // The proxy adds these from its model registry; older proxies
+            // send only id/display_name, so keep the conservative defaults.
+            let context = item
+                .get("context_window")
+                .and_then(Value::as_u64)
+                .unwrap_or(200_000);
+            let output = item
+                .get("max_output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(16_384);
+            Some((
                 id.to_string(),
                 json!({
                     "name": id,
-                    "limit": { "context": 200_000, "output": 16_384 },
+                    "limit": { "context": context, "output": output },
                 }),
-            )
+            ))
         })
         .collect()
 }

@@ -14,6 +14,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
+use crate::config::Config;
 use crate::proxy::AppState;
 
 // ── /stats ──
@@ -213,38 +214,87 @@ pub async fn handle_codex_limits(
     }
 }
 
-// ── /spark-context ──
+// ── /model-context ──
 
-/// Muse Spark context window, in tokens. Per Meta's model docs every
-/// `muse-spark` variant (1.1–1.3, standard and contributor tiers) shares a
-/// 1,048,576-token window.
-pub const SPARK_CONTEXT_WINDOW: u32 = 1_048_576;
+/// The upstream model id a client alias routes to, for matching request-log
+/// entries (which record the upstream, never the `claude-*` alias).
+///
+/// Same resolution the request uses: cursor model, then target, then the
+/// alias itself. A target may be a template (`cursor-grok-4.6-{effort}`);
+/// [`target_matches`] handles that.
+fn upstream_for(config: &Config, alias: &str) -> Option<String> {
+    if config.local_model.as_deref() == Some(alias) {
+        return Some(alias.to_string());
+    }
+    config
+        .model_routes
+        .iter()
+        .find(|r| r.matches(alias))
+        .map(|r| {
+            r.cursor_agent
+                .clone()
+                .or_else(|| r.target_model.clone())
+                .unwrap_or_else(|| r.model_prefix.clone())
+        })
+}
 
-/// Latest Spark turn's context usage, for the statusline.
+/// Whether a logged upstream model id satisfies a route target: exact for a
+/// plain id, prefix for a `{effort}`-style template.
+fn target_matches(entry_model: &str, target: &str) -> bool {
+    match target.split_once('{') {
+        Some((prefix, _)) => entry_model.starts_with(prefix),
+        None => entry_model == target,
+    }
+}
+
+/// Latest routed turn's context usage, for the statusline.
 ///
-/// Claude Code sends no usable `context_window` for routed Spark models — the
-/// same gap that motivates `/codex-limits` for quota — so the proxy serves
-/// what it saw instead. Each Anthropic turn resends the full transcript, so
-/// the last turn's `input_tokens_original` (what the client sent,
-/// pre-compression) is the session's live context usage, rendered by the
-/// statusline script as `spark ctx:used/window`.
+/// Claude Code sends no usable `context_window` for routed models — the same
+/// gap that motivates `/codex-limits` for quota — so the proxy serves what it
+/// saw instead. Each Anthropic turn resends the full transcript, so the last
+/// turn's `input_tokens_original` (what the client sent, pre-compression) is
+/// the session's live context usage, rendered by the statusline script as
+/// `savant ctx:used/window`.
 ///
-/// Pure observer over the bounded request log; empty until a Spark turn lands.
-/// With `?session=<id>` it reports only that Claude Code session's newest
-/// turn (the `session_id` tag, from the `X-Claude-Code-Session-Id` header),
-/// skipping subagent turns (`agent_id` tag), and never falls back to another
-/// session's. Without it, it reports the most recent turn globally, which
-/// interleaves parallel sessions and subagents, so the script ages the
-/// snapshot out via `age_seconds`.
-pub async fn handle_spark_context(
+/// Pure observer over the bounded request log; empty until a routed turn
+/// lands. With `?session=<id>` it reports only that Claude Code session's
+/// newest turn (the `session_id` tag, from the `X-Claude-Code-Session-Id`
+/// header), skipping subagent turns (`agent_id` tag), and never falls back to
+/// another session's. With `?model=<alias>` it reports only turns of the
+/// upstream behind that alias, so a `/model` switch never shows the previous
+/// model's reading; an alias this proxy does not route reports nothing.
+/// Without them, it reports the most recent routed turn
+/// globally, which interleaves parallel sessions and subagents, so the script
+/// ages the snapshot out via `age_seconds`.
+///
+/// The window and label come from the routed model registry in
+/// [`crate::handlers::model_catalog`], which is the one place per-model
+/// metadata lives. `/spark-context` is the old name for this endpoint, kept
+/// for installed statusline scripts.
+pub async fn handle_model_context(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Json<serde_json::Value> {
     let session = params.get("session").filter(|s| !s.is_empty());
+    // Outer None: no model asked for. Inner None: an alias this proxy does
+    // not route, which must never fall back to another model's reading.
+    let model_filter = params
+        .get("model")
+        .filter(|m| !m.is_empty())
+        .map(|m| upstream_for(&state.config, m));
     let hit = state.request_logger.latest_matching(|e| {
         e.error.is_none()
             && e.input_tokens_original > 0
-            && e.model.to_lowercase().contains("spark")
+            && match &model_filter {
+                // No model asked for (old scripts): any routed turn will do.
+                // The Anthropic passthrough books "anthropic"; every routed
+                // attempt books its wire format instead.
+                None => e.provider != "anthropic",
+                Some(Some(target)) => target_matches(&e.model, target),
+                // An alias this proxy does not route: never another model's
+                // reading.
+                Some(None) => false,
+            }
             && session.is_none_or(|s| {
                 e.tags.get("session_id") == Some(s) && !e.tags.contains_key("agent_id")
             })
@@ -261,12 +311,14 @@ pub async fn handle_spark_context(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(observed_at);
+    let meta = crate::handlers::model_catalog::meta_for(&entry.model);
     Json(serde_json::json!({
         "observed_at": observed_at,
         "age_seconds": now.saturating_sub(observed_at),
         "model": entry.model,
+        "label": meta.map(|m| m.label),
         "input_tokens": entry.input_tokens_original,
-        "context_window": SPARK_CONTEXT_WINDOW,
+        "context_window": meta.map(|m| m.context_window),
     }))
 }
 

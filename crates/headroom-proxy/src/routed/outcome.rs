@@ -137,7 +137,7 @@ pub(crate) struct RoutedOutcomeContext {
     pub(crate) client: Option<String>,
     pub(crate) project: Option<String>,
     /// Claude Code session that sent the turn (`X-Claude-Code-Session-Id`). Booked as
-    /// the `session_id` tag so `/spark-context?session=` can tell sessions apart.
+    /// the `session_id` tag so `/model-context?session=` can tell sessions apart.
     pub(crate) session_id: Option<String>,
     /// Set only on a subagent turn (`X-Claude-Code-Agent-Id`); a subagent shares its
     /// parent's session id but has its own, smaller context.
@@ -624,7 +624,7 @@ mod tests {
         );
     }
 
-    /// The statusline asks `/spark-context?session=<id>`, which matches the
+    /// The statusline asks `/model-context?session=<id>`, which matches the
     /// `session_id` tag on the logged turn. That tag comes from Claude Code's
     /// `X-Claude-Code-Session-Id` header; without it two parallel Spark
     /// sessions overwrite each other's reading.

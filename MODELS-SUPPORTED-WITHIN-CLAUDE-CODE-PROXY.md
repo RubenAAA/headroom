@@ -60,3 +60,7 @@ Notes:
   agent definitions in `contrib/claude/agents/` (installed to
   `~/.claude/agents/`). If this table and the flag file disagree, the flag
   file wins.
+
+To add a model, follow `docs/adding-a-model.md`: route, one registry entry
+(context window, output limit, statusline label), agents, pricing, quota,
+docs, then the verification commands.
