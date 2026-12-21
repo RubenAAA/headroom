@@ -1215,6 +1215,16 @@ impl CodeAwareCompressor {
             return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
 
+        // Python rejects `cat -n`-style line-numbered text (a Read tool
+        // result) at `ast.parse`; tree-sitter recovers from it and would let
+        // a rewrite through, so detect it and treat it as invalid input.
+        if detected_lang == CodeLanguage::Python && is_line_numbered(code) {
+            return CodeCompressionResult {
+                syntax_valid: false,
+                ..passthrough_result(code, original_tokens, detected_lang, confidence)
+            };
+        }
+
         // Parse + compress (tree-sitter always available here).
         let Some((compressed, structure, symbol_scores)) =
             self.compress_with_ast(code, detected_lang, context, false)
@@ -1263,6 +1273,16 @@ impl CodeAwareCompressor {
             syntax_valid = self.verify_syntax(&compressed, detected_lang);
         }
 
+        // A fragment (an offset Read, a file cut mid-function) was invalid
+        // before compression: it goes back unchanged, flagged invalid, and is
+        // not blamed on the compressor (upstream #4975).
+        if !syntax_valid && !input_valid {
+            return CodeCompressionResult {
+                syntax_valid: false,
+                ..passthrough_result(code, original_tokens, detected_lang, confidence)
+            };
+        }
+
         // The verdict feeds the breaker only for parseable input: punishing
         // the grammar for fragments it never could parse masks real
         // compressor bugs behind input noise. Skips are counted per language
@@ -1275,6 +1295,11 @@ impl CodeAwareCompressor {
 
         // Still broken → never serve invalid code.
         if !syntax_valid {
+            return passthrough_result(code, original_tokens, detected_lang, confidence);
+        }
+
+        // Never grow the input: a rewrite ships only when strictly shorter.
+        if compressed != code && compressed.chars().count() >= code.chars().count() {
             return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
 
@@ -1374,6 +1399,57 @@ fn verify_syntax_of(code: &str, language: CodeLanguage) -> bool {
         Some(tree) => !has_syntax_issues(tree.root_node()),
         None => false,
     }
+}
+
+/// True when `code` is `cat -n`-style line-numbered text (`  12\tline` or
+/// `12→line`), as a Read tool result is: the first non-blank line and at
+/// least half of all non-blank lines carry a line-number prefix.
+fn is_line_numbered(code: &str) -> bool {
+    fn numbered(line: &str) -> bool {
+        let rest = line.trim_start_matches([' ', '\t']);
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        digits > 0 && (rest[digits..].starts_with('\t') || rest[digits..].starts_with('→'))
+    }
+    let mut lines = code.lines().filter(|l| !l.trim().is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if !numbered(first) {
+        return false;
+    }
+    let (mut total, mut hits) = (1usize, 1usize);
+    for line in lines {
+        total += 1;
+        hits += usize::from(numbered(line));
+    }
+    hits * 2 >= total
+}
+
+/// The serialized result the Rust port must produce for a result recorded
+/// from the Python reference. The port never ships a rewrite that is not
+/// strictly shorter than its input; where the reference grows the input
+/// (e.g. a C++ namespace re-emitted next to its extracted members), the
+/// expected result is the passthrough. Used by the parity comparators.
+pub fn expected_parity_output(recorded: &serde_json::Value) -> serde_json::Value {
+    let (Some(original), Some(compressed)) = (
+        recorded["original"].as_str(),
+        recorded["compressed"].as_str(),
+    ) else {
+        return recorded.clone();
+    };
+    if compressed == original || compressed.chars().count() < original.chars().count() {
+        return recorded.clone();
+    }
+    let mut passthrough = recorded.clone();
+    passthrough["compressed"] = serde_json::json!(original);
+    passthrough["compressed_tokens"] = recorded["original_tokens"].clone();
+    passthrough["compression_ratio"] = serde_json::json!(1.0);
+    passthrough["preserved_imports"] = serde_json::json!(0);
+    passthrough["preserved_signatures"] = serde_json::json!(0);
+    passthrough["compressed_bodies"] = serde_json::json!(0);
+    passthrough["symbol_scores"] = serde_json::json!({});
+    passthrough["syntax_valid"] = serde_json::json!(true);
+    passthrough
 }
 
 /// Build a passthrough result (compressed == original). Used for every

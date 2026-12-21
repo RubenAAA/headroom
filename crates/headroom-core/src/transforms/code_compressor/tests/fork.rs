@@ -1020,3 +1020,51 @@ fn exported_and_abstract_ts_classes_compress_methods() {
         r.compressed
     );
 }
+
+// ─── Upstream #5098: numbered reads and no-growth guard ───────────────
+
+fn eager_compressor() -> CodeAwareCompressor {
+    CodeAwareCompressor::new(CodeCompressorConfig::default())
+}
+
+fn long_python_source() -> String {
+    (0..8)
+        .map(|i| {
+            let body: String = (0..10)
+                .map(|j| format!("    value_{j} = compute_{i}_{j}(input)\n"))
+                .collect();
+            format!("def handler{i}(input):\n{body}    return value_9\n\n")
+        })
+        .collect()
+}
+
+#[test]
+fn line_numbered_python_is_returned_unchanged() {
+    // A Read tool result (`cat -n` style) is not Python source.
+    let source = long_python_source();
+    let code: String = source
+        .lines()
+        .enumerate()
+        .map(|(i, l)| format!("{}\t{l}\n", i + 1))
+        .collect();
+    let r = eager_compressor().compress_with(&code, Some("python"), "");
+    assert_eq!(r.compressed, code);
+    // Declined as invalid input, not merely by the size guard.
+    assert!(!r.syntax_valid);
+}
+
+#[test]
+fn a_rewrite_that_is_not_shorter_is_not_shipped() {
+    // Two-statement bodies: the omission marker is longer than the line
+    // it replaces, so the valid rewrite is longer than the input.
+    let code: String = (0..6)
+        .map(|i| format!("def f{i}():\n    a()\n    b()\n"))
+        .collect();
+    let rewrite = eager_compressor()
+        .compress_with_ast(&code, CodeLanguage::Python, "", false)
+        .expect("parses")
+        .0;
+    assert!(rewrite.chars().count() >= code.chars().count());
+    let r = eager_compressor().compress_with(&code, Some("python"), "");
+    assert_eq!(r.compressed, code);
+}

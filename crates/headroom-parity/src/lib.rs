@@ -49,6 +49,12 @@ pub trait TransformComparator {
     fn project(&self, value: serde_json::Value) -> serde_json::Value {
         value
     }
+
+    /// The output the Rust port must produce for a recorded Python output.
+    /// Identity unless the port deliberately departs from the reference.
+    fn expected_output(&self, recorded: &serde_json::Value) -> serde_json::Value {
+        recorded.clone()
+    }
 }
 
 /// Compare a single fixture against a comparator and return an outcome.
@@ -77,7 +83,7 @@ pub fn compare_fixture(
         serde_json::from_str(&serde_json::to_string(&actual)?)
             .context("re-parsing comparator output through serde_json (f64 normalization)")?,
     );
-    let expected = comparator.project(fixture.output.clone());
+    let expected = comparator.project(comparator.expected_output(&fixture.output));
     if actual_normalized == expected {
         Ok(ComparisonOutcome::Match)
     } else {
@@ -941,6 +947,14 @@ impl TransformComparator for CodeCompressorComparator {
                 .unwrap_or(defaults.ccr_ttl),
         };
 
+        // The process-wide syntax breaker would make results depend on
+        // fixture order; the recorder runs with it off too.
+        // SAFETY: the parity runner is single-threaded, and no other thread
+        // reads the environment while this comparator runs.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var("HEADROOM_CODE_SYNTAX_BREAKER", "0");
+        }
         let compressor = CodeAwareCompressor::new(cfg);
         let result = compressor.compress(content);
 
@@ -987,6 +1001,12 @@ impl TransformComparator for CodeCompressorComparator {
         let fixed = detached.replacen("}\nenum Color {", "}\n#[derive(Debug)]\nenum Color {", 1);
         value["compressed"] = serde_json::Value::String(fixed);
         value
+    }
+
+    /// The port never ships a rewrite that is not strictly shorter than its
+    /// input; a recorded Python output that grew is expected as passthrough.
+    fn expected_output(&self, recorded: &serde_json::Value) -> serde_json::Value {
+        headroom_core::transforms::code_compressor::expected_parity_output(recorded)
     }
 }
 
