@@ -263,17 +263,9 @@ pub(crate) fn record_claude_account(
         // No credential: nothing that tells two subscriptions apart.
         return;
     };
-    let mut hasher = Sha256::new();
-    hasher.update(credential.as_bytes());
-    let digest = hasher.finalize();
-    let account: String = digest
-        .iter()
-        .take(6)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
     if let Ok(mut accounts) = CLAUDE_ACCOUNTS.lock() {
         accounts.insert(
-            format!("claude-{account}"),
+            claude_account_id(credential),
             ClaudeAccount {
                 observed_at: now,
                 snapshot: snapshot.clone(),
@@ -282,13 +274,58 @@ pub(crate) fn record_claude_account(
     }
 }
 
+/// The id `/quota` shows for a credential: a digest, never the credential.
+fn claude_account_id(credential: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(credential.as_bytes());
+    let digest = hasher.finalize();
+    let account: String = digest
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("claude-{account}")
+}
+
+/// Profile names for the tokens the profile dirs hold now
+/// (`headroom_proxy::profiles`). The digest changes each time a token
+/// rotates, so a hand-set label goes stale within hours; the profile a token
+/// sits in does not.
+fn profile_labels() -> BTreeMap<String, String> {
+    let Ok(Some(profiles)) = crate::profiles::Profiles::load(&crate::profiles::config_path())
+    else {
+        return BTreeMap::new();
+    };
+    let mut labels = BTreeMap::new();
+    for name in profiles.profiles.keys() {
+        let path = profiles.dir(name).join(".credentials.json");
+        let token = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|creds| {
+                creds
+                    .pointer("/claudeAiOauth/accessToken")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        // The proxy digests the whole `Authorization` value it was sent.
+        if let Some(token) = token {
+            labels.insert(claude_account_id(&format!("Bearer {token}")), name.clone());
+        }
+    }
+    labels
+}
+
 /// One row per Claude account seen since the proxy started.
 pub(crate) fn claude_state(now: i64) -> Value {
     let accounts = CLAUDE_ACCOUNTS
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
-    claude_state_from(now, &accounts, &claude_labels())
+    // A label set by hand wins over the profile name.
+    let mut labels = profile_labels();
+    labels.extend(claude_labels());
+    claude_state_from(now, &accounts, &labels)
 }
 
 fn claude_state_from(

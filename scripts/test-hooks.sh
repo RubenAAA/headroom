@@ -463,14 +463,13 @@ jq -n --argjson u $((NOW + 7200)) '{backends:{opencode_go:{state:"exhausted",exh
 qg "$(agent deepseek)"
 [[ $RC -eq 2 && $OUT == "OpenCode Go quota exhausted until "*"UTC; use another family or wait."* ]] ||
   fail "a deepseek launch on a spent quota was not refused (rc=$RC out=$OUT)"
-qg "$(agent savant-explore)"
-[[ $RC -eq 2 && $OUT == "OpenCode Go quota exhausted until "* ]] ||
-  fail "a savant launch on a spent quota was not refused (rc=$RC out=$OUT)"
+qg "$(agent savant-explore)"; [[ $RC -eq 0 ]] || fail "savant draws on no Go allowance, yet a spent Go quota refused it (rc=$RC out=$OUT)"
+qg "$(agent savant)"; [[ $RC -eq 0 ]] || fail "a spent Go quota refused savant"
 qg "$(agent deepseek sonnet)"; [[ $RC -eq 0 ]] || fail "a model-overridden OpenCode Go launch was refused"
 qg "$(agent codex-sol)"; [[ $RC -eq 0 ]] || fail "codex was refused while only OpenCode Go was exhausted"
 jq -n --argjson u $((NOW - 5)) '{backends:{opencode_go:{state:"exhausted",exhausted_until:$u}}}' >"$T/quota.json"
-qg "$(agent savant)"; [[ $RC -eq 0 ]] || fail "a past OpenCode Go reset still refused savant"
-ok "deepseek-* and savant* agents are refused while /quota says OpenCode Go is exhausted"
+qg "$(agent deepseek)"; [[ $RC -eq 0 ]] || fail "a past OpenCode Go reset still refused deepseek"
+ok "deepseek-* agents are refused while /quota says OpenCode Go is exhausted; savant* never are"
 
 AGYERR='AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h2m3s.","error_code":429}'
 jq -nc --arg c "cd /x && timeout 600 agy -p hi" --arg o "$AGYERR" \
@@ -506,4 +505,29 @@ bash "$QG" --record-agy "$T/agy.out"
 [[ $(jq -r .exhausted_until "$T/quota/antigravity.json") == $((NOW - 100 + 172800)) ]] ||
   fail "--record-agy did not count from the file's mtime"
 ok "--record-agy parses a redirected agy output from its mtime"
+
+# Pools are metered apart: a Gemini 429 must not refuse a Claude run, and the
+# other way round. Record one from a pinned Gemini model, then check both.
+jq -nc --arg c "agy --model gemini-4-neon-high --dangerously-skip-permissions -p hi" --arg o "$AGYERR" \
+  '{hook_event_name:"PostToolUseFailure",tool_name:"Bash",tool_input:{command:$c},error:$o}' | bash "$QG"
+GU=$(jq -r '.pools.gemini.exhausted_until // empty' "$T/quota/antigravity.json")
+[[ "$GU" =~ ^[0-9]+$ ]] || fail "a Gemini 429 did not land in pools.gemini (got '$GU')"
+qg "$(bashpre "agy --model gemini-4-neon-high -p hi")"
+[[ $RC -eq 2 && $OUT == "Antigravity Gemini quota exhausted until "* ]] ||
+  fail "a Gemini run was not refused by a Gemini reset (rc=$RC out=$OUT)"
+qg "$(bashpre "agy --model claude-opus-5-5-high -p hi")"
+[[ $RC -eq 0 ]] || fail "a Claude-pool run was refused by a Gemini-pool reset (rc=$RC out=$OUT)"
+qg "$(bashpre "agy --model=gemini-4-neon-low -p hi")"
+[[ $RC -eq 2 ]] || fail "a --model=Gemini run was not refused (rc=$RC)"
+ok "an agy 429 refuses its own model pool only; the other pool still runs"
+# No --model: the pool of agy's own default model decides.
+echo '{"model":"Claude Opus 5.5 (Medium)"}' >"$T/agy-settings.json"
+export AGY_SETTINGS="$T/agy-settings.json"
+qg "$(bashpre "agy --version")"
+[[ $RC -eq 0 ]] || fail "a Gemini reset refused agy on its default Claude model (rc=$RC out=$OUT)"
+echo '{"model":"Gemini 4 Neon (High)"}' >"$T/agy-settings.json"
+qg "$(bashpre "agy -p hi")"
+[[ $RC -eq 2 ]] || fail "a Gemini reset let agy run on its default Gemini model (rc=$RC)"
+unset AGY_SETTINGS
+ok "an agy run with no --model is judged by agy's default model"
 unset HEADROOM_QUOTA_DIR HEADROOM_QUOTA_URL

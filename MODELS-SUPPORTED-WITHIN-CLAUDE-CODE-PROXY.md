@@ -45,8 +45,8 @@ Notes:
   384k output); Savant is Responses-only (beta, 4M context and output, list
   cost $0). `deepseek-explore` and `savant-explore` are their read-only agents.
   `/quota` reports the shared Go rolling/weekly/monthly allowance from the
-  usage endpoint, and `quota-guard.sh` refuses `deepseek*`/`savant*` launches
-  while it is rate-limited.
+  usage endpoint, and `quota-guard.sh` refuses `deepseek*` launches while it
+  is rate-limited. Savant draws on no Go allowance and keeps working then.
 - Union Alpha uses Zen's Anthropic Messages endpoint with the
   `OPENCODE_API_KEY` environment variable. Its upstream model ID is `union-alpha`.
 - `/models` shows which of these this machine can use right now, read from
