@@ -305,10 +305,25 @@ PROACTIVE_DEFER_SECS=300
 # Rotation-attempt bound: recycle reshuffled countries until egress moves or
 # this elapses (a fully dead VPN path must fail loudly, not spin forever).
 ROTATE_DEADLINE_SECS=600
-# Recent spark sessions are notice candidates (see below).
+# Recent sessions on a routed model are notice candidates (see below).
 WAKE_WINDOW_SECS=900
-# Model string as recorded in transcript assistant messages.
-SPARK_MODEL="claude-muse-spark"
+# Model strings as recorded in transcript assistant messages: every route the
+# proxy advertises right now, plus the retired Spark prefix so old transcripts
+# keep matching. Read from the proxy, so a new route needs no edit here; with
+# the proxy down only Spark matches, which is the old behaviour.
+notice_models() {
+  curl --noproxy '*' -s --max-time 2 "$PROXY_URL/v1/models" 2>/dev/null |
+    python3 -c 'import json, sys
+try:
+    data = json.load(sys.stdin).get("data", [])
+except Exception:
+    data = []
+for item in data:
+    model = item.get("id")
+    if model:
+        print(model)' 2>/dev/null || true
+  echo "claude-muse-spark"
+}
 # Transcript poll: how often to look, and how fresh a transcript must be to
 # count. The marker stays in the file forever, so only recently-written files
 # can fire — a stale error never retriggers on its own.
@@ -332,14 +347,16 @@ log() { printf '%s  %s\n' "$(date '+%F %T')" "$*" >>"$WATCHLOG"; }
 
 egress() { curl -s --max-time 10 https://api.ipify.org 2>/dev/null || echo unknown; }
 
-# Recently-active spark sessions, by transcript scan. Same selection the old
-# billed `claude --resume` wake used — but waking loads each session's FULL
-# context as a billed turn (six figures of tokens per session), so notices
-# replaced it: a tiny file per session, relayed free on the next prompt.
+# Recently-active routed-model sessions, by transcript scan. Same selection
+# the old billed `claude --resume` wake used — but waking loads each session's
+# FULL context as a billed turn (six figures of tokens per session), so
+# notices replaced it: a tiny file per session, relayed free on the next
+# prompt.
 notice_sessions() {
-  python3 - "$WAKE_WINDOW_SECS" "$SPARK_MODEL" <<'PY' 2>/dev/null
-import glob, json, os, sys, time
-window, model = int(sys.argv[1]), sys.argv[2]
+  python3 - "$WAKE_WINDOW_SECS" "$(notice_models)" <<'PY' 2>/dev/null
+import glob, os, sys, time
+window, models_arg = int(sys.argv[1]), sys.argv[2]
+models = [model for model in models_arg.splitlines() if model]
 now = time.time()
 base = os.path.expanduser('~/.claude/projects')
 for path in glob.glob(os.path.join(base, '*', '*.jsonl')):
@@ -354,13 +371,13 @@ for path in glob.glob(os.path.join(base, '*', '*.jsonl')):
             tail = f.readlines()[-40:]
     except OSError:
         continue
-    if any('"model"' in line and model in line for line in tail):
+    if any('"model"' in line and any(model in line for model in models) for line in tail):
         print(os.path.basename(path)[:-len('.jsonl')])
 PY
 }
 
 # Record a rotation where sessions will find it: one small JSON file per
-# recently-active spark session. $1 = reason
+# recently-active routed session. $1 = reason
 # (rate-limit|egress-degraded|proactive|manual), $2/$3 = egress
 # before/after, $4 = optional message override (default assumes the exit
 # actually moved). Never billed, never loads a context.
@@ -405,7 +422,7 @@ write_rotation_failure_notice() {
   mkdir -p "$NOTICE_DIR" 2>/dev/null || return 0
   echo "$now" >"$stamp"
   write_notices "rotation-failed" "$egress_id" "$egress_id" \
-    "Exit rotation FAILED for $egress_id ($detail): no spare exit is verifying, so rate limits may persist on this lane. Hold unfinished Spark tasks within the lane budget (spark-budget) and retry the last failed request instead of widening the fan-out."
+    "Exit rotation FAILED for $egress_id ($detail): no spare exit is verifying, so rate limits may persist on this lane. Hold unfinished routed tasks within the lane budget (spark-budget) and retry the last failed request instead of widening the fan-out."
 }
 
 # Next proactive rotation: now + interval ± jitter. In device-wide mode, a
@@ -881,18 +898,24 @@ transport_fire_due() {
 }
 
 # Transcript files recently appended with the session-visible rate-limit
-# message. Prints matching paths; empty when quiet. Scoped to spark sessions
-# so an unrelated provider error never rotates the exit.
+# message. Prints matching paths; empty when quiet. Scoped to routed-model
+# sessions so an unrelated provider error never rotates the exit.
 poll_transcripts() {
-  local now cutoff f mtime
+  local now cutoff f mtime models tail40 model hit
   now=$(date +%s)
   cutoff=$((now - HIT_WINDOW_SECS))
+  models=$(notice_models)
   for f in "$HOME"/.claude/projects/*/*.jsonl; do
     [ -f "$f" ] || continue
     mtime=$(stat -c %Y "$f" 2>/dev/null || echo 0)
     [ "$mtime" -gt "$cutoff" ] || continue
     tail -n 15 "$f" 2>/dev/null | grep -q "$HIT_MARKER" || continue
-    tail -n 40 "$f" 2>/dev/null | grep -q "$SPARK_MODEL" || continue
+    tail40=$(tail -n 40 "$f" 2>/dev/null)
+    hit=0
+    for model in $models; do
+      case "$tail40" in *"$model"*) hit=1; break ;; esac
+    done
+    [ "$hit" = 1 ] || continue
     printf '%s\n' "$f"
   done
 }
