@@ -150,6 +150,7 @@ fn score_line_orders_levels_and_boosts() {
         level,
         is_stack_trace,
         is_summary,
+        low_confidence_error: false,
         score: 0.0,
     };
     let info = score_log_line(&line(LogLevel::Info, false, false));
@@ -924,6 +925,7 @@ fn score_line_caps_at_one_point_zero() {
         level: LogLevel::Error,
         is_stack_trace: true,
         is_summary: true,
+        low_confidence_error: false,
         score: 0.0,
     };
     // Documented cap (Bug #4 in the audit); preserves Python behavior.
