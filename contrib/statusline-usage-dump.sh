@@ -102,14 +102,18 @@ model_short=${model_id#claude-}
 # entries render inconsistently across terminals): Meta blue #0082FB for
 # spark/muse, Anthropic orange #D97757 for opus/sonnet/haiku, bright white
 # for OpenAI-routed (gpt/codex/o-series), X light blue #1D9BF0 for grok,
-# teal #2DD4BF for SubQ. Anything else stays default.
+# teal #2DD4BF for SubQ, DeepSeek violet-blue #4D6BFE, GLM green #10B981,
+# violet #A855F7 for Union. Anything else stays default.
 model_color=""
 case "$model_short" in
   *spark*|*muse*) model_color="0;130;251" ;;
   *savant*|*subq*) model_color="45;212;191" ;;
-  *opus*|*sonnet*|*haiku*) model_color="217;119;87" ;;
+  *opus*|*sonnet*|*haiku*|*fable*|*mythos*) model_color="217;119;87" ;;
   *gpt*|*codex*|*o1*|*o3*|*o4*) model_color="255;255;255" ;;
   *grok*) model_color="29;155;240" ;;
+  *deepseek*) model_color="77;107;254" ;;
+  *glm*) model_color="16;185;129" ;;
+  *union*) model_color="168;85;247" ;;
 esac
 
 parts=()
