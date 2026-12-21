@@ -20,7 +20,7 @@ the proxy; the session, tools, and cache stay intact.
 | `claude-grok-4.6-xhigh` | Grok 4.6 Extra High | Cursor subscription | `grok-xhigh` |
 | `claude-muse-spark-1.3` | Muse Spark 1.3 | OpenCode free tier (unavailable) | — |
 | `claude-glm-5.3-flash` | GLM-5.3 Flash | OpenCode free tier (unavailable) | — |
-| `claude-union-alpha` | Union Alpha Free | OpenCode free tier, Anthropic Messages | — |
+| `claude-union-alpha` | Union Alpha Free | OpenCode free tier, Anthropic Messages (unavailable) | — |
 | `claude-deepseek-v4.1-flash` | DeepSeek V4.1 Flash 1214 | OpenCode Go subscription | `deepseek`, `deepseek-explore` |
 | `claude-subq-savant-1.4-free` | SubQ Savant 1.4 Free | OpenCode Go subscription, also the free tier (Go relaxes its rate limits) | `savant`, `savant-explore` |
 | `claude-fw-glm-5p3` | GLM-5.3 | Fireworks AI (subscription; free trial week) | — |
@@ -37,13 +37,13 @@ Notes:
 - Grok aliases ride the Cursor subscription; there is also a
   `claude-grok-4.6` template alias taking an effort suffix.
 - The free tier serves none of these models through the proxy by itself
-  (Savant is the exception: the Go subscription serves it). Muse
-  Spark 1.3 answers "Model is unavailable". Since at least 2026-10-30, GLM-5.3
-  Flash and DeepSeek V4.1 Flash answer 429 `FreeUsageLimitError` ("Free
-  models work in OpenCode"). The `spark`, `spark-explore`, `glm` and
-  `glm-explore` agents were removed on 2026-11-06. The free routes stay, so a
-  request names its own error. See
-  `docs/notes/learnings/zen-free-tier-refuses-proxy.md`.
+  (Savant is the exception: the Go subscription serves it). As of 2026-12-21
+  every free-tier model probed through the proxy answers "Model is
+  unavailable" (Muse Spark 1.3, GLM-5.3 Flash, Union Alpha, space-bunny-free);
+  earlier they answered 429 `FreeUsageLimitError` ("Free models work in
+  OpenCode"). The `spark`, `spark-explore`, `glm` and `glm-explore` agents
+  were removed on 2026-11-06. The free routes stay, so a request names its
+  own error. See `docs/notes/learnings/zen-free-tier-refuses-proxy.md`.
 - DeepSeek V4.1 Flash 1214 and SubQ Savant 1.4 Free ride the OpenCode Go
   subscription at `https://opencode.ai/inference/go/openai/v1` with the key
   from OpenCode's `auth.json` in `OPENCODE_API_KEY`, plus the same
