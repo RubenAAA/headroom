@@ -97,6 +97,7 @@ export HEADROOM_RETRY_ZEN_HOLD=false
 # the launcher sources this file under `set -e`: on a machine without a
 # Fireworks account, an unguarded source would abort every launch.
 if [ -r "$HOME/.config/headroom/fireworks.env" ]; then
+  # shellcheck source=/dev/null
   source "$HOME/.config/headroom/fireworks.env"
 fi
 
