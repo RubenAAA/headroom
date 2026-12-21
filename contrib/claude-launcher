@@ -53,17 +53,50 @@ QWEN_MODEL="qwen3.6-uncensored"
 # for flags named twice. cclaude carries only --context: the README and the
 # installer tell people to type bare `cclaude`, and before it did, that bare
 # call bypassed the proxy with no error. `--no-context` opts out.
+#
+# With a profile file (~/.config/headroom/profiles.toml, see
+# contrib/claude/profiles.example.toml) `headroom profile resolve` answers
+# instead: any launcher named there works, and the auto launcher picks its
+# account by folder binding, then by the quota pool. Without the file, or if
+# resolve fails, the built-in table below stands.
 DEFAULT_FLAGS=()
-case "$(basename "$0")" in
-    claude-personal) CONFIG_DIR="$HOME/.claude-personal"
-                     DEFAULT_FLAGS=(--context --dangerously-skip-permissions) ;;
-    claude-work)     CONFIG_DIR="$HOME/.claude-work"
-                     DEFAULT_FLAGS=(--context --dangerously-skip-permissions) ;;
-    cclaude)         CONFIG_DIR=""      # default ~/.claude account
-                     DEFAULT_FLAGS=(--context) ;;
-    *) echo "claude-launcher: invoke via a profile symlink (claude-personal|claude-work|cclaude)" >&2
-       exit 1 ;;
-esac
+CONFIG_DIR=""
+launcher_name="$(basename "$0")"
+resolved=0
+profile_file="${HEADROOM_PROFILES:-${XDG_CONFIG_HOME:-$HOME/.config}/headroom/profiles.toml}"
+if [ -f "$profile_file" ] && command -v headroom >/dev/null 2>&1; then
+    if answer=$(headroom profile resolve --launcher "$launcher_name" --cwd "$PWD" 2>/dev/null); then
+        profile_reason=""
+        resolved_profile=""
+        while IFS='=' read -r key value; do
+            case "$key" in
+                profile)    resolved_profile="$value" ;;
+                config_dir) CONFIG_DIR="$value" ;;
+                flags)      read -r -a DEFAULT_FLAGS <<< "$value" ;;
+                reason)     profile_reason="$value" ;;
+            esac
+        done <<< "$answer"
+        resolved=1
+        case "$profile_reason" in
+            "pinned launcher") ;;
+            *) echo "headroom: profile $resolved_profile ($profile_reason)" >&2 ;;
+        esac
+    else
+        echo "headroom: 'headroom profile resolve' failed; using the built-in profile table" >&2
+    fi
+fi
+if [ "$resolved" -eq 0 ]; then
+    case "$launcher_name" in
+        claude-personal) CONFIG_DIR="$HOME/.claude-personal"
+                         DEFAULT_FLAGS=(--context --dangerously-skip-permissions) ;;
+        claude-work)     CONFIG_DIR="$HOME/.claude-work"
+                         DEFAULT_FLAGS=(--context --dangerously-skip-permissions) ;;
+        cclaude)         CONFIG_DIR=""      # default ~/.claude account
+                         DEFAULT_FLAGS=(--context) ;;
+        *) echo "claude-launcher: invoke via a profile symlink (claude-personal|claude-work|cclaude)" >&2
+           exit 1 ;;
+    esac
+fi
 
 # ── which long flags belong to the proxy (asked of the binary itself) ─────
 # 1 = takes a value, 0 = boolean. --help/--version are claude's, not ours.
@@ -409,6 +442,9 @@ cargo_housekeeping || true
 # ── assemble env and exec claude ──────────────────────────────────────────
 env_vars=()
 [ -n "$CONFIG_DIR" ] && env_vars+=("CLAUDE_CONFIG_DIR=$CONFIG_DIR")
+# A resolved default profile means ~/.claude, whatever the calling shell
+# exported (a cclaude started inside a claude-work session inherits its dir).
+[ "$resolved" -eq 1 ] && [ -z "$CONFIG_DIR" ] && env_vars+=("-u" "CLAUDE_CONFIG_DIR")
 [ "$use_context" -eq 1 ] && env_vars+=("ANTHROPIC_BASE_URL=$PROXY_URL")
 [ -n "$shared_target" ] && env_vars+=("CARGO_TARGET_DIR=$shared_target")
 # Since 2.1.304 the CLI defers Monitor, TaskStop, SendMessage, LSP and

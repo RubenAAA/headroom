@@ -51,3 +51,13 @@ https://github.com/tailwindlabs/tailwindcss
 Alpine.js 3.13.3 — MIT License
 Copyright (c) 2019-2025 Caleb Porzio and contributors
 https://github.com/alpinejs/alpine
+
+claude-swap (ideas and protocol, no code copied)
+------------------------------------------------
+Copyright (c) realiti4 and contributors
+Licensed under the MIT License
+https://github.com/realiti4/claude-swap
+
+`headroom profile` (crates/headroom-proxy/src/profiles.rs) follows its
+folder-to-account mapping, quota-pool switching rules, shared-link profile
+layout and Claude Code credential-lock protocol.

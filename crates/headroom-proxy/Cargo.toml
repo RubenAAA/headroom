@@ -183,6 +183,10 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = [
   "rustls-tls-native-roots",
 ] }
 tokio-util = { version = "0.7" }
+# Reads the account profile file (`profiles.rs`); `toml_edit` rewrites its
+# `[map]` without losing the comments in it.
+toml = "1.1"
+toml_edit = "0.25"
 tower = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = [

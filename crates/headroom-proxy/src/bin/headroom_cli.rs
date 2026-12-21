@@ -34,6 +34,8 @@ mod copilot_auth;
 mod network_diff;
 #[path = "headroom_cli/opencode.rs"]
 mod opencode;
+#[path = "headroom_cli/profile.rs"]
+mod profile;
 #[path = "headroom_cli/tools.rs"]
 mod tools;
 
@@ -163,6 +165,12 @@ enum Command {
     Unwrap {
         #[command(subcommand)]
         command: UnwrapCommand,
+    },
+    /// Claude Code account profiles: shared setup, folder bindings, the
+    /// quota pool and the usage dashboard.
+    Profile {
+        #[command(subcommand)]
+        command: profile::ProfileCommand,
     },
     /// Manage the names shown for Claude accounts in the proxy's /quota.
     Quota {
@@ -442,6 +450,7 @@ fn main() {
                 Err(e) => Err(std::io::Error::other(e).into()),
             },
         },
+        Command::Profile { command } => profile::run(command),
         Command::Quota { command } => match command {
             QuotaCommand::Label {
                 account,

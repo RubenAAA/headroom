@@ -350,6 +350,47 @@ watcher is already running when switching to a Zen pool, stop it and start the
 watcher again through `cclaude`; otherwise it can continue rotating the shared
 default route.
 
+## Account profiles (`claude/profiles.example.toml`)
+
+One Claude Code config dir per login, one shared setup. Copy the example to
+`~/.config/headroom/profiles.toml` (or set `HEADROOM_PROFILES`) and edit it;
+the installer does not, because the dirs it names differ per machine.
+
+```bash
+headroom profile setup --dry-run   # what would be created or linked
+headroom profile setup             # dirs, shared links, a launcher per profile
+headroom profile status            # usage per account, pool pick, folder bindings
+headroom profile map work ~/code/client
+```
+
+- **Shared setup.** Every profile but the `hub` links the `shared` entries
+  (settings, CLAUDE.md, agents, skills, commands, hooks, chat history) to the
+  hub's dir. Logins never are. `setup` never replaces a real file or folder;
+  it lists them so you can merge them into the hub first. `--relink` repoints
+  symlinks that lead elsewhere.
+- **Launchers.** `claude-launcher` asks `headroom profile resolve` which dir
+  and default flags to use, so any launcher named in the file works. Without
+  the file it keeps its built-in `cclaude` / `claude-personal` /
+  `claude-work` table.
+- **Folders and the pool.** The `auto_launcher` (`cclaude`) uses the nearest
+  `[map]` binding; elsewhere it starts on the pool member with the most quota
+  left and stays there until one of its windows reaches `threshold`. Only at
+  launch: a running session never changes account, so it keeps its cache.
+- **Usage** is read from `/api/oauth/usage` with each profile's stored token,
+  never refreshed, at most every five minutes
+  (`~/.local/state/headroom/profiles-usage.json`). The proxy's `/quota` names
+  Claude accounts by the profile holding their token. `status` also shows
+  Antigravity's Claude and Gemini pools, read with agy's stored login; when
+  every pool member is past `threshold` and Antigravity's Claude pool is not,
+  the launcher says to send subagent work to `agy-claude`.
+- **Switch** (`headroom profile switch A B`) exchanges two profiles' logins
+  under running sessions, holding Claude Code's own credential locks. Off
+  unless `[switch] global = true`: each session re-writes its whole cached
+  prompt on its next turn.
+
+Folder mapping, the pool rules, the link layout and the lock protocol follow
+[claude-swap](https://github.com/realiti4/claude-swap) (MIT); see `NOTICE`.
+
 ## Status line
 
 `settings.json` points at `statusline-compose.sh`. Claude Code runs one command

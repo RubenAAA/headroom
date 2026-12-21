@@ -53,6 +53,7 @@ pub mod orphan_tool_result;
 pub mod output_shaper;
 pub mod path_lookup;
 pub mod probe_recorder;
+pub mod profiles;
 pub mod project_context;
 pub mod proxy;
 pub mod proxy_auth;

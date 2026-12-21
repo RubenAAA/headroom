@@ -1,0 +1,62 @@
+# Claude Code account profiles: one config dir per login, one shared setup.
+#
+# Copy to ~/.config/headroom/profiles.toml (or point HEADROOM_PROFILES at it),
+# edit, then run `headroom profile setup --dry-run` and `headroom profile setup`.
+# `headroom profile status` is the usage dashboard. Without this file the
+# launcher keeps its built-in cclaude / claude-personal / claude-work table.
+
+# The profile whose dir holds the real setup. Every other profile links the
+# `shared` entries below to it.
+hub = "default"
+
+# Linked from the hub into each other profile. Logins (.credentials.json,
+# .claude.json) never are: a login refreshed from two dirs signs one out.
+# `projects` and `history.jsonl` share chat history, so `--resume` lists
+# every account's sessions.
+shared = [
+  "settings.json",
+  "CLAUDE.md",
+  "keybindings.json",
+  "agents",
+  "skills",
+  "commands",
+  "hooks",
+  "projects",
+  "history.jsonl",
+]
+
+# The launcher that picks its account: by [map] first, then by the pool.
+# Every other launcher always uses its own profile.
+auto_launcher = "cclaude"
+
+[profiles.default]
+dir = "~/.claude"
+launcher = "cclaude"
+flags = ["--context"]
+
+[profiles.personal]
+dir = "~/.claude-personal"
+launcher = "claude-personal"
+flags = ["--context", "--dangerously-skip-permissions"]
+
+[profiles.work]
+dir = "~/.claude-work"
+launcher = "claude-work"
+flags = ["--context", "--dangerously-skip-permissions"]
+
+# Folder -> profile (or "pool"). The nearest mapped parent wins.
+# Edit with `headroom profile map <profile> [dir]` / `headroom profile unmap`.
+[map]
+
+# Outside mapped folders the auto launcher starts on the member with the most
+# quota left, and stays on it until one of its windows reaches `threshold`
+# percent. Only at launch: a running session never changes account.
+[pool]
+members = ["default", "personal", "work"]
+threshold = 90
+
+# `headroom profile switch A B` exchanges two profiles' logins under their
+# running sessions. Each continues as the other account, re-writing its
+# whole cached prompt on the next turn. Off unless set here.
+[switch]
+global = false

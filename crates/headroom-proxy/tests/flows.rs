@@ -56,3 +56,6 @@ mod integration_compression_headers;
 
 #[path = "suites/flows/browser_origin_gate.rs"]
 mod browser_origin_gate;
+
+#[path = "suites/flows/profiles_cli.rs"]
+mod profiles_cli;
