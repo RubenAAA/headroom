@@ -40,6 +40,8 @@ Work through this in order. Every step names its file.
 - Leave a comment above the line: why this upstream, what is free or paid,
   and any tradeoff (training on prompts, retry windows). The next reader has
   no context.
+- If you `source` a machine-local env file, add `# shellcheck source=/dev/null`
+  above it: the pre-push drift check runs shellcheck and fails on SC1091.
 
 On a machine that already has `~/.headroom-flags.sh`, `install.sh` leaves
 the file alone. Add the same line there by hand (or copy the block), then
@@ -77,7 +79,7 @@ This one entry feeds all of:
 - `GET /models-status`, which gains `label`, `context_window` and
   `max_output_tokens` for the `/models` command.
 - `GET /v1/models`, which carries `context_window` and `max_output_tokens`
-  so `headroom opencode` writes real limits into OpenCode's config.
+  so `headroom wrap opencode` writes real limits into OpenCode's config.
 
 ### 3. Agents (when the model should be delegable)
 
@@ -143,6 +145,8 @@ The subagent shows up as `<name>` when delegating.
 | Agents | `contrib/claude/agents/` |
 | Pricing | `crates/headroom-core/src/pricing.rs` |
 | Quota | `crates/headroom-proxy/src/handlers/quota.rs`, `contrib/claude/hooks/quota-guard.sh` |
+| Bench short name (optional) | `scripts/bench/lib.sh` |
+| Default model of a worker (only if this becomes one) | `contrib/offload-workers/model_call.py` and its README |
 | User-facing docs | `MODELS-SUPPORTED-WITHIN-CLAUDE-CODE-PROXY.md` |
 
 ## Example: SubQ Savant 1.4 Free

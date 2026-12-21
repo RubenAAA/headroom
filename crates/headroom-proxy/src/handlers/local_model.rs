@@ -73,7 +73,7 @@ pub async fn handle_models(State(state): State<AppState>) -> impl IntoResponse {
             "display_name": display_name,
         });
         // Extra fields are ignored by Claude Code's discovery reader; a
-        // client that configures limits (headroom opencode) can use them.
+        // client that configures limits (headroom wrap opencode) can use them.
         if let Some(meta) = crate::handlers::model_catalog::route_meta(route) {
             item["context_window"] = json!(meta.context_window);
             item["max_output_tokens"] = json!(meta.max_output);
