@@ -129,7 +129,8 @@ allowance must be excluded from the guard.
 restart-headroom.sh
 curl -s localhost:8787/v1/models | jq '.data[].id'          # alias listed
 curl -s localhost:8787/models-status | jq '.models[] | select(.model=="claude-<name>")'
-claude --model claude-<name> -p "Reply with exactly: ok"    # real answer
+ANTHROPIC_BASE_URL=http://127.0.0.1:8787 \
+  claude --model claude-<name> -p "Reply with exactly: ok"  # real answer
 curl -s -G localhost:8787/model-context --data-urlencode "model=claude-<name>" | jq
 ```
 

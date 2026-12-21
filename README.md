@@ -59,15 +59,16 @@ cd headroom
 cclaude          # from now on, always this instead of `claude`
 ```
 
-That builds both binaries, installs them to `~/.local/bin`, writes a flag file
-to your home directory, wires the token statusline into
-`~/.claude/settings.json`, adds one Claude Code subagent per routed model to
-`~/.claude/agents/` (`codex-sol`, `grok-high`, `deepseek`, `savant`, and so on),
+That builds the proxy, the `headroom` CLI and the `egress-relay` helper,
+installs them to `~/.local/bin`, writes a flag file to your home directory,
+wires the token statusline into `~/.claude/settings.json`, adds Claude Code
+subagents for the delegable model families to `~/.claude/agents/`
+(`codex-sol`, `grok-high`, `deepseek`, `savant`, and so on),
 and splices the memory-tool instructions from
 [`contrib/claude/CLAUDE.headroom.md`](contrib/claude/CLAUDE.headroom.md) into
 `~/.claude/CLAUDE.md` between marker comments. Existing agent files are left
-alone. It also installs the OpenCode CLI when missing, which the free Muse
-Spark route needs. The statusline helpers live in `contrib/`, so keep the checkout where it
+alone. It also installs the OpenCode CLI when missing, which the free
+OpenCode Zen routes need. The statusline helpers live in `contrib/`, so keep the checkout where it
 is.
 
 To edit the checkout, use `./install.sh --link`, which is how the maintainer
@@ -149,9 +150,10 @@ that survives restarts.
 
 ## Configuration
 
-Flags come from the command line or the environment, never a config file. Every
-flag has a `HEADROOM_PROXY_*` variable, so `--cache-tail-breakpoints 2` and
-`HEADROOM_PROXY_CACHE_TAIL_BREAKPOINTS=2` do the same thing. Full list in
+Flags come from the command line or the environment, never a config file. Most
+flags have an environment variable (`HEADROOM_PROXY_*` or `HEADROOM_*`), so
+`--cache-tail-breakpoints 2` and `HEADROOM_PROXY_CACHE_TAIL_BREAKPOINTS=2` do the
+same thing. Each flag's variable, when it has one, is listed in
 [`docs/flags.md`](docs/flags.md), or run `headroom-proxy --help`.
 
 The launcher and the restart script source `~/.headroom-flags.sh`, a bash array
@@ -234,7 +236,7 @@ so upstream diffs stay readable when porting.
 cannot break CI without firing locally.
 
 ```bash
-cargo build --release -p headroom-proxy   # both binaries
+cargo build --release -p headroom-proxy   # all three binaries
 make test                                 # cargo test --workspace
 make ci-precheck                          # fmt, clippy, tests, the whole gate
 ```
@@ -265,8 +267,8 @@ Linux and WSL2 are the primary targets, and `install.sh` supports macOS but sees
 less use there. No releases yet, so build from a checkout and expect flags to
 move.
 
-The default `ml` feature loads ONNX Runtime for file type detection and
-embeddings, and needs AVX2 on x86. `install.sh` looks for it at `ORT_DYLIB_PATH`
+The optional `ml` feature (`--features ml`) loads ONNX Runtime for file type
+detection and embeddings, and needs AVX2 on x86. `install.sh` looks for it at `ORT_DYLIB_PATH`
 and then as a python3 `onnxruntime` import, and prints a hint if neither works.
 Without it the proxy still starts and those transforms turn off with a warning.
 
