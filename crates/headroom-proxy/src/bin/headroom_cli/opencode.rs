@@ -314,7 +314,9 @@ pub fn wrap_opencode(
 /// empty map.
 fn fetch_advertised_models(proxy: &str) -> BTreeMap<String, Value> {
     let url = format!("{proxy}/v1/models");
-    let client = match reqwest::blocking::Client::builder()
+    // The configured constructors carry the corporate-CA settings; a bare
+    // reqwest builder would ignore SSL_CERT_FILE and friends.
+    let client = match headroom_proxy::ssl_context::blocking_client_builder()
         .timeout(std::time::Duration::from_secs(1))
         .no_proxy()
         .build()
