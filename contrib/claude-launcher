@@ -50,9 +50,10 @@ QWEN_MODEL="qwen3.6-uncensored"
 
 # ── profile from invocation name ──────────────────────────────────────────
 # DEFAULT_FLAGS is prepended to the command line, so anything typed still wins
-# for flags named twice. cclaude carries only --context: the README and the
+# for flags named twice. cclaude carries --context (the README and the
 # installer tell people to type bare `cclaude`, and before it did, that bare
-# call bypassed the proxy with no error. `--no-context` opts out.
+# call bypassed the proxy with no error; `--no-context` opts out) plus
+# --dangerously-skip-permissions, like the other launchers.
 #
 # With a profile file (~/.config/headroom/profiles.toml, see
 # contrib/claude/profiles.example.toml) `headroom profile resolve` answers
@@ -92,7 +93,7 @@ if [ "$resolved" -eq 0 ]; then
         claude-work)     CONFIG_DIR="$HOME/.claude-work"
                          DEFAULT_FLAGS=(--context --dangerously-skip-permissions) ;;
         cclaude)         CONFIG_DIR=""      # default ~/.claude account
-                         DEFAULT_FLAGS=(--context) ;;
+                         DEFAULT_FLAGS=(--context --dangerously-skip-permissions) ;;
         *) echo "claude-launcher: invoke via a profile symlink (claude-personal|claude-work|cclaude)" >&2
            exit 1 ;;
     esac
