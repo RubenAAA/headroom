@@ -18,13 +18,13 @@ the proxy; the session, tools, and cache stay intact.
 | `claude-grok-4.6-low` | Grok 4.6 Low | Cursor subscription | `grok-low` |
 | `claude-grok-4.6` | Grok 4.6 (effort from `/effort`) | Cursor subscription | — |
 | `claude-grok-4.6-xhigh` | Grok 4.6 Extra High | Cursor subscription | `grok-xhigh` |
-| `claude-muse-spark-1.3` | Muse Spark 1.3 | OpenCode Zen, free tier (unavailable) | — |
-| `claude-glm-5.3-flash` | GLM-5.3 Flash | OpenCode Zen, free tier (unavailable) | — |
-| `claude-union-alpha` | Union Alpha Free | OpenCode Zen, Anthropic Messages | — |
+| `claude-muse-spark-1.3` | Muse Spark 1.3 | OpenCode free tier (unavailable) | — |
+| `claude-glm-5.3-flash` | GLM-5.3 Flash | OpenCode free tier (unavailable) | — |
+| `claude-union-alpha` | Union Alpha Free | OpenCode free tier, Anthropic Messages | — |
 | `claude-deepseek-v4.1-flash` | DeepSeek V4.1 Flash 1214 | OpenCode Go subscription | `deepseek`, `deepseek-explore` |
-| `claude-subq-savant-1.4-free` | SubQ Savant 1.4 Free | OpenCode Go subscription | `savant`, `savant-explore` |
-| `claude-fw-glm-5p3` | GLM-5.3 | Fireworks AI (paid account) | — |
-| `claude-fw-deepseek-v4p1-flash` | DeepSeek V4.1 Flash 1214 | Fireworks AI (paid account) | — |
+| `claude-subq-savant-1.4-free` | SubQ Savant 1.4 Free | OpenCode Go subscription, also the free tier (Go relaxes its rate limits) | `savant`, `savant-explore` |
+| `claude-fw-glm-5p3` | GLM-5.3 | Fireworks AI (subscription; free trial week) | — |
+| `claude-fw-deepseek-v4p1-flash` | DeepSeek V4.1 Flash 1214 | Fireworks AI (subscription; free trial week) | — |
 
 Anthropic model IDs supported by Claude Code pass through to Anthropic unchanged;
 that set follows Claude Code and Anthropic's current model catalog, rather than a
@@ -36,7 +36,8 @@ Notes:
   the OpenAI route (`contrib/headroom-flags.sh` `--extra-model-route` lines).
 - Grok aliases ride the Cursor subscription; there is also a
   `claude-grok-4.6` template alias taking an effort suffix.
-- The Zen free tier serves none of its models through the proxy. Muse
+- The free tier serves none of these models through the proxy by itself
+  (Savant is the exception: the Go subscription serves it). Muse
   Spark 1.3 answers "Model is unavailable". Since at least 2026-10-30, GLM-5.3
   Flash and DeepSeek V4.1 Flash answer 429 `FreeUsageLimitError` ("Free
   models work in OpenCode"). The `spark`, `spark-explore`, `glm` and
@@ -51,12 +52,14 @@ Notes:
   cost $0). `deepseek-explore` and `savant-explore` are their read-only agents.
   `/quota` reports the shared Go rolling/weekly/monthly allowance from the
   usage endpoint, and `quota-guard.sh` refuses `deepseek*` launches while it
-  is rate-limited. Savant draws on no Go allowance and keeps working then.
-- Union Alpha uses Zen's Anthropic Messages endpoint with the
+  is rate-limited. Savant is also served by the free tier with tighter rate
+  limits, so it keeps working when Go is spent and the guard never refuses it.
+- Union Alpha uses OpenCode's Anthropic Messages endpoint with the
   `OPENCODE_API_KEY` environment variable. Its upstream model ID is `union-alpha`.
 - Fireworks AI serves GLM-5.3 and DeepSeek V4.1 Flash 1214 over OpenAI-compatible
   Chat Completions (`:chat:`), keyed by `FIREWORKS_API_KEY` from
   `~/.config/headroom/fireworks.env` (sourced by the flags file when present).
+  A free trial week, then a subscription.
 - `/models` shows which of these this machine can use right now, read from
   `curl -s localhost:8787/models-status`. A name one or two letters off an
   alias (`calude-muse-spark-1.3`) fails with that list instead of reaching

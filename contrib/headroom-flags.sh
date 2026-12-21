@@ -650,11 +650,13 @@ HEADROOM_FLAGS=(
 
   # SubQ Savant 1.4 Free (beta): 4M context/output, Responses API only
   # (`recommended_api: responses`), hence the target form for /v1/responses.
-  # Free on the Go subscription (list cost $0); still authenticated and
+  # Free on the Go subscription (list cost $0), and also served by the free
+  # tier with tighter rate limits, so it keeps working when Go is spent;
+  # still authenticated and
   # session-header gated like DeepSeek.
   --extra-model-route claude-subq-savant-1.4-free=https://opencode.ai/inference/go/openai/v1:openai:subq-savant-1.4-free:auth=OPENCODE_API_KEY
 
-  # GLM-5.3 Flash, free on Zen, for the `glm` and `glm-explore` agents and
+  # GLM-5.3 Flash, free on OpenCode's free tier, for the `glm` and `glm-explore` agents and
   # the no-tools rule above, since Zen retired muse-spark-1.3-contributor-free
   # (410 "deprecated", 2026-10-18). Chat Completions only, like DeepSeek.
   # 200k context, 32k output. OpenCode 1.18.34 posts to /inference/openai/v1;
@@ -662,7 +664,8 @@ HEADROOM_FLAGS=(
   # from every exit on 2026-10-18 while the new path served them all.
   --extra-model-route claude-glm-5.3-flash=https://opencode.ai/inference/openai/v1:chat:glm-5.3-flash-free:auth=none
 
-  # Fireworks AI (nexus account). OpenAI-compatible chat completions, so the
+  # Fireworks AI (nexus account: a free trial week, then a subscription).
+  # OpenAI-compatible chat completions, so the
   # `:chat:` shape with the base ending in /v1: the proxy appends
   # /chat/completions. Fireworks does not serve the Responses API, so `:openai:`
   # would 404. The key comes from FIREWORKS_API_KEY, exported by
@@ -682,7 +685,7 @@ HEADROOM_FLAGS=(
   # entry; nothing selects it anymore.
 
   # Spinner summaries (the per-agent description in the statusline agent list)
-  # come from space-bunny-free on Zen's Chat Completions endpoint: free,
+  # come from space-bunny-free on OpenCode's free inference endpoint: free,
   # ~1-2 s, and its provider keeps no data and does not train on it. The
   # route is named for the upstream model (no target model, so the chat shape).
   # longcat-2.5-preview-free was refused by Zen's free-tier gate when tried in

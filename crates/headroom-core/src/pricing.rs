@@ -264,7 +264,7 @@ static TABLE: &[(&str, ModelPricing)] = &[
     ("muse-spark", per_1m(0.0, 0.0, Some(0.0), Some(0.0))),
     // DeepSeek V4.1 Flash 1214 on the OpenCode Go subscription: list price
     // $0.15 / $0.60, cache read $0.003, no cache-write price published.
-    // The alias moved off the unavailable Zen free tier to Go; keep the free
+    // The alias moved off the unavailable free tier to Go; keep the free
     // upstream id at zero for any old traces that still name it.
     (
         "claude-deepseek-v4.1-flash",
@@ -290,7 +290,7 @@ static TABLE: &[(&str, ModelPricing)] = &[
         per_1m(0.0, 0.0, Some(0.0), Some(0.0)),
     ),
     ("glm-5.3-flash-free", per_1m(0.0, 0.0, Some(0.0), Some(0.0))),
-    // ---- Fireworks AI serverless (paid account) ----
+    // ---- Fireworks AI serverless (subscription; free trial week) ----
     // Vendored LiteLLM catalog, fireworks_ai/* entries (USD per 1M): GLM-5.3
     // $1.40/$4.40, cache read $0.26; DeepSeek-V4.1 Flash $0.22/$0.66, cache
     // read $0.007. No cache-write price published. Both spellings: the alias

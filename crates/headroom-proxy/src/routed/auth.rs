@@ -348,7 +348,7 @@ mod tests {
 
     /// `:auth=none` declares a public anonymous upstream: no Authorization
     /// even when a Codex auth file is configured, and none of the Codex
-    /// identity headers either. This is what the OpenCode Zen free tier
+    /// identity headers either. This is what the OpenCode free tier
     /// route uses.
     #[test]
     fn none_sends_no_credential_despite_a_codex_auth_file() {

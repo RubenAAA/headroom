@@ -38,9 +38,9 @@ const CURSOR_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 enum Access {
     /// Anonymous upstream: nothing to sign up for.
     Free,
-    /// OpenCode Zen's free tier: no account, but it serves only requests
+    /// OpenCode's free tier: no account, but it serves only requests
     /// carrying a real OpenCode session, which takes the OpenCode CLI.
-    ZenFree,
+    OpenCodeFree,
     /// A bearer token in the named environment variable of the proxy.
     ApiKey(String),
     /// The ChatGPT login in `--codex-auth-file`.
@@ -111,7 +111,7 @@ const MODEL_META: &[(&str, ModelMeta)] = &[
             max_output: Some(384_000),
         },
     ),
-    // Zen free tier: 200k in / 32k out.
+    // OpenCode free tier: 200k in / 32k out.
     (
         "glm-5.3",
         ModelMeta {
@@ -217,7 +217,7 @@ fn access(config: &Config, route: &ProviderRoute) -> Access {
                     == crate::routed::quirks::UpstreamKind::OpenCodeZen
             }) =>
         {
-            Access::ZenFree
+            Access::OpenCodeFree
         }
         Some("none") => Access::Free,
         Some(var) => Access::ApiKey(var.to_string()),
@@ -238,7 +238,7 @@ fn access(config: &Config, route: &ProviderRoute) -> Access {
 async fn connected(access: &Access, cursor: &mut Option<Option<bool>>) -> Option<bool> {
     match access {
         Access::Free => Some(true),
-        Access::ZenFree => Some(crate::routed::quirks::zen_session_source_available()),
+        Access::OpenCodeFree => Some(crate::routed::quirks::zen_session_source_available()),
         Access::ApiKey(var) => Some(std::env::var(var).is_ok_and(|v| !v.trim().is_empty())),
         Access::ChatGpt(file) => Some(crate::codex::read_codex_access_token(file).is_some()),
         Access::Cursor(binary) => match *cursor {
@@ -274,7 +274,7 @@ async fn cursor_logged_in(binary: &str) -> Option<bool> {
 fn needs(access: &Access) -> String {
     match access {
         Access::Free => "free, no login".to_string(),
-        Access::ZenFree => "free, no login; needs the OpenCode CLI".to_string(),
+        Access::OpenCodeFree => "free, no login; needs the OpenCode CLI".to_string(),
         Access::ApiKey(var) => format!("API key in {var}"),
         Access::ChatGpt(_) => "ChatGPT subscription (Codex login)".to_string(),
         Access::Cursor(_) => "Cursor subscription".to_string(),
@@ -288,7 +288,7 @@ fn fix(access: &Access) -> Option<String> {
         Access::ApiKey(var) => Some(format!("export {var} and restart-headroom.sh")),
         Access::ChatGpt(file) => Some(format!("run `codex login` (proxy reads {file})")),
         Access::Cursor(binary) => Some(format!("run `{binary} login`")),
-        Access::ZenFree => Some(
+        Access::OpenCodeFree => Some(
             "install the OpenCode CLI (rerun install.sh, or https://opencode.ai/install)"
                 .to_string(),
         ),
@@ -312,7 +312,7 @@ async fn catalog(config: &Config) -> Vec<Value> {
             "model": route.model_prefix,
             "upstream_model": real,
             "needs": needs(&access),
-            "free": matches!(access, Access::Free | Access::ZenFree),
+            "free": matches!(access, Access::Free | Access::OpenCodeFree),
             "connected": connected,
             "fix": if connected == Some(false) { fix(&access) } else { None },
         });
