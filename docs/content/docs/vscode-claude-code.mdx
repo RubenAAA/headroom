@@ -34,27 +34,26 @@ cclaude --context
 
 > The old Python wrapper (`headroom wrap vscode-claude`) lives in the read-only `upstream-python/` mirror. `cclaude --context` starts or reuses the Rust proxy and sets `ANTHROPIC_BASE_URL` for you.
 
-Headroom starts its proxy and adds two entries under `env` in the Claude Code
-user settings file:
+`cclaude --context` does not edit VS Code settings. Add the entries under
+`env` in the Claude Code user settings file yourself:
 
 ```json
 {
   "env": {
-    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8787/p/your-project",
-    "ENABLE_TOOL_SEARCH": "true"
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8787",
+    "ENABLE_TOOL_SEARCH": "false"
   }
 }
 ```
 
 `ANTHROPIC_BASE_URL` changes the endpoint, not the selected model.
-`ENABLE_TOOL_SEARCH` keeps Claude Code's on-demand tool loading enabled when it
-uses a custom endpoint. Existing settings and prior values for both variables are
-preserved for restoration. Headroom does not store or replace your Anthropic
-credentials.
+`ENABLE_TOOL_SEARCH=false` matches what the launcher sets: since Claude Code
+2.1.304 its own tool search rewrites the cached prefix, and the proxy defers
+tool schemas cache-safely instead. Headroom does not store or replace your
+Anthropic credentials.
 
-3. After the first configuration, run **Developer: Reload Window** from the VS
-Code Command Palette.
-4. Keep the wrapper terminal running and use the Claude Code panel normally.
+3. Run **Developer: Reload Window** from the VS Code Command Palette.
+4. Keep the proxy running and use the Claude Code panel normally.
 
 ## Verify that it is working
 
@@ -80,44 +79,40 @@ respected when set. To target another profile explicitly:
 cclaude --context
 ```
 
-Use `--no-configure` to print the settings without editing a file.
-
-The proxy URL includes the current directory as the project attribution name.
-Run the wrapper from the intended project directory. If you select another port,
-for example `--port 8788`, Headroom writes that same port to the settings file.
+The Rust launcher adds no project prefix to the URL. The proxy does accept a
+`/p/<project>` path prefix for project attribution if you want it; put it in
+`ANTHROPIC_BASE_URL` yourself. For another port, set
+`HEADROOM_PROXY_LISTEN=127.0.0.1:8788` before launching and use that URL in the
+settings.
 
 ## Stop and undo
 
-Press `Ctrl+C` to stop the proxy. The endpoint remains configured so requests
-fail closed rather than silently bypassing Headroom while it is stopped. Restart
-it with `cclaude --context` before using Claude Code again.
+Press `Ctrl+C` to stop the proxy. The endpoint stays configured, so requests
+fail closed rather than silently bypassing Headroom while it is stopped.
+Restart it with `cclaude --context` before using Claude Code again.
 
-Restore the values that existed before Headroom configured the extension:
+To undo, remove the two `env` entries you added from the Claude Code user
+settings file (`~/.claude/settings.json` on macOS/Linux).
 
-Remove the `env` entries the wrapper added from the Claude Code user settings file (`~/.claude/settings.json` on macOS/Linux).
-
-Headroom records only the two values it owns in a sidecar next to the Claude
-settings file. It refuses malformed settings or conflicting edits rather than
-overwriting them. Unrelated Claude settings are preserved.
-
-(The old Python unwrapper, `headroom unwrap vscode-claude`, lives in the read-only `upstream-python/` mirror.)
+(The old Python wrapper and unwrapper, `headroom wrap vscode-claude` and
+`headroom unwrap vscode-claude`, live in the read-only `upstream-python/`
+mirror.)
 
 ## Remote development
 
 For Dev Containers, SSH, or WSL, `127.0.0.1` must refer to the environment where
 the Claude Code process runs. Run Headroom there or forward the selected port,
-and pass that environment's Claude settings file with `--settings-file` when
-automatic discovery does not match it.
+and edit that environment's Claude settings file directly (the Rust launcher has
+no `--settings-file`).
 
 ## Troubleshooting
 
-- Check `http://127.0.0.1:8787/health` while the wrapper is running.
-- Run `headroom wrap vscode-claude --port 8788` if port 8787 is occupied.
+- Check `http://127.0.0.1:8787/health` while the proxy is running.
+- If port 8787 is occupied, set `HEADROOM_PROXY_LISTEN=127.0.0.1:8788` and use
+  that URL in the settings.
 - Reload the VS Code window after changing Claude Code settings.
-- Keep the wrapper process running for the entire Claude Code session. A stopped
-  proxy intentionally does not fall back to a direct Anthropic connection.
-- If configuration reports a conflict, inspect `~/.claude/settings.json`; Headroom
-  will not replace a managed value that changed after setup.
+- Keep the proxy running for the entire Claude Code session. A stopped proxy
+  intentionally does not fall back to a direct Anthropic connection.
 - If you use `CLAUDE_CONFIG_DIR`, launch Headroom from an environment where it is
   set to the same value used by Claude Code.
 - This integration is for the Claude Code extension, not the Claude desktop app.

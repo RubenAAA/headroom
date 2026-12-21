@@ -112,7 +112,7 @@ A few code paths deliberately use **project-local** `.headroom/` paths resolved 
 - `headroom/memory/mcp_server.py` — project-scoped memory DB default
 - `headroom/cli/wrap.py` — project-scoped memory and hook artifacts
 
-These **do not obey** `HEADROOM_WORKSPACE_DIR`. This is intentional: it preserves the "project memory lives in the project directory" invariant. Users who want a single centrally located memory store can pass `--memory-db-path <path>` explicitly or set the path via the plugin API.
+These **do not obey** `HEADROOM_WORKSPACE_DIR`. This is intentional: it preserves the "project memory lives in the project directory" invariant. Users who want a single centrally located memory store can pass `--memory-project-root <path>` on the Rust proxy (the Python mirror uses `--memory-db-path <path>`) or set the path via the plugin API.
 
 ## Legacy per-resource env vars
 
@@ -121,9 +121,13 @@ Every legacy env var continues to work with its original semantics (raw string i
 Full list:
 
 - `HEADROOM_SAVINGS_PATH`
+- `HEADROOM_SAVINGS_EVENTS_PATH`
 - `HEADROOM_TOIN_PATH`
 - `HEADROOM_SUBSCRIPTION_STATE_PATH`
-- `HEADROOM_MODEL_LIMITS` (content override — JSON string or file path)
+- `HEADROOM_COPILOT_AUTH_FILE`
+
+`HEADROOM_MODEL_LIMITS` (content override — JSON string or file path) is read
+by the Python mirror only; the Rust proxy uses its embedded model table.
 
 ## See also
 

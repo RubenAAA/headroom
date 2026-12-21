@@ -18,8 +18,8 @@ lsof -i :8787
 # Try a different listen address
 headroom-proxy --listen 127.0.0.1:8788 --upstream https://api.anthropic.com
 
-# Run with debug logging
-headroom proxy --log-file ~/.headroom/logs/proxy.jsonl --log-messages
+# Run with debug logging (the Rust proxy logs to stderr / its log file)
+headroom-proxy --log-level debug
 ```
 
 ### Proxy is killed, or the whole machine locks up

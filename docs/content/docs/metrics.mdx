@@ -84,9 +84,6 @@ headroom_requests_total 1234
 # HELP headroom_tokens_saved_total Total tokens saved
 headroom_tokens_saved_total 5678900
 
-# HELP headroom_persistent_savings_tokens_saved_total Durable lifetime input tokens saved by proxy compression
-headroom_persistent_savings_tokens_saved_total 5678900
-
 # HELP headroom_latency_ms_sum Sum of request latency in milliseconds
 headroom_latency_ms_sum 152300
 # HELP headroom_latency_ms_count Count of latency samples
@@ -96,8 +93,8 @@ headroom_latency_ms_count 1234
 headroom_provider_cache_hit_requests_total{provider="anthropic"} 456
 ```
 
-<Callout type="warn" title="No percentile buckets on /metrics">
-There are no Prometheus histogram buckets for compression ratio or latency — build percentiles or averages from `_sum` / `_count` pairs (`headroom_latency_ms_sum`, `headroom_latency_ms_count`, and so on), or use the `headroom perf` CLI for real p95/p99.
+<Callout type="warn" title="Which series have buckets">
+Latency is a real Prometheus histogram: `headroom_latency_ms_bucket` is exported with explicit buckets, so `histogram_quantile` works. Compression ratio has no buckets — build its percentiles or averages from `_sum` / `_count` pairs, or use the `headroom perf` CLI for p95/p99.
 </Callout>
 
 ### OpenTelemetry (OTLP) Export
@@ -165,11 +162,15 @@ curl http://localhost:8787/health
 
 ```json
 {
-  "status": "healthy",
-  "version": "0.37.0",
-  "uptime_seconds": 3600
+  "ok": true,
+  "service": "headroom-proxy",
+  "ready": true,
+  "checks": {"kompress": {"ready": false, "status": "disabled", "soft": true}},
+  "config": {"mode": "token", "upstream": "https://api.anthropic.com/"}
 }
 ```
+
+It always answers 200; read `ready` (and the per-check `soft` flags) rather than the status code.
 
 ## CLI metrics
 

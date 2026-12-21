@@ -23,8 +23,8 @@ For this guide, assume the local server is listening on `http://127.0.0.1:8000`.
 Start Headroom as a transparent proxy with optimization disabled:
 
 ```bash
-headroom-proxy --listen 127.0.0.1:8787 --upstream http://127.0.0.1:8000 \
-  --no-optimize
+# No --compression: the default is passthrough.
+headroom-proxy --listen 127.0.0.1:8787 --upstream http://127.0.0.1:8000
 ```
 
 Point your agent or app at Headroom, not directly at the local server:
@@ -39,11 +39,10 @@ Run a realistic task. Coding-agent refactors are good benchmark candidates becau
 Open the dashboard while the run is active:
 
 ```bash
-headroom dashboard --port 8787 --no-open
-# or open http://127.0.0.1:8787/dashboard
+# open http://127.0.0.1:8787/dashboard
 ```
 
-Record the baseline session totals. With `--no-optimize`, before and after token counts should match because Headroom is only forwarding traffic.
+Record the baseline session totals. With compression off, before and after token counts should match because Headroom is only forwarding traffic.
 
 ## 2. Reset the task
 
@@ -71,14 +70,12 @@ The savings percentage is the prompt-token reduction sent upstream to the local 
 
 ## Optional: traffic learning
 
-After you have a baseline, you can test learning-enabled runs:
-
-```bash
-headroom-proxy --listen 127.0.0.1:8787 --upstream http://127.0.0.1:8000 \
-  --learn
-```
-
-`--learn` implies memory and lets Headroom learn recurring traffic patterns from proxy sessions. Treat this as a separate benchmark condition: compare passthrough, optimized, and optimized-with-learning runs independently.
+After you have a baseline, you can test learning-enabled runs. `--learn` is a
+Python-mirror flag, not a `headroom-proxy` one: on the Rust proxy this section
+applies only through the mirror. It implies memory and lets Headroom learn
+recurring traffic patterns from proxy sessions. Treat this as a separate
+benchmark condition: compare passthrough, optimized, and
+optimized-with-learning runs independently.
 
 ## What to report
 

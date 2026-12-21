@@ -39,19 +39,12 @@ No `ANTHROPIC_API_KEY` is needed — Vertex mode uses your Google login.
 cclaude --context
 ```
 
-That's it. Because `CLAUDE_CODE_USE_VERTEX=1` is set, `cclaude --context`
-automatically:
-
-1. starts the Headroom proxy,
-2. points Claude Code's Vertex endpoint at it (`ANTHROPIC_VERTEX_BASE_URL`),
-3. leaves your project, region, and Google login untouched.
-
-You'll see a line like:
-
-```
-Vertex mode: ANTHROPIC_VERTEX_BASE_URL=http://127.0.0.1:8787
-  → compress, then forward to Vertex with your GCP ADC token
-```
+`cclaude --context` starts the proxy if it is not running and sets
+`ANTHROPIC_BASE_URL=http://127.0.0.1:8787` for Claude Code. It does **not**
+detect `CLAUDE_CODE_USE_VERTEX`, and it does not set
+`ANTHROPIC_VERTEX_BASE_URL`: point that at the proxy yourself, and start the
+proxy with the Vertex settings it needs (`--vertex-region`,
+`--enable-vertex-native`, …; `headroom-proxy --help` lists them).
 
 Use Claude Code exactly as you normally would.
 
@@ -97,11 +90,12 @@ translator instead: Claude Code speaks plain Anthropic to Headroom, and Headroom
 calls Vertex on your behalf.
 
 ```bash
-export HEADROOM_BACKEND=litellm-vertex_ai     # note the _ai suffix
-export HEADROOM_REGION=us-east5
+# HEADROOM_BACKEND / HEADROOM_REGION are Python-wrapper settings; the Rust
+# proxy takes the region as --vertex-region (see headroom-proxy --help).
 export VERTEXAI_PROJECT=<your-gcp-project>
 export GOOGLE_APPLICATION_CREDENTIALS=/path/sa.json   # or gcloud ADC
 export ANTHROPIC_API_KEY=placeholder          # Claude Code needs *a* key to start
+headroom-proxy --vertex-region us-east5 ...   # the Vertex flags from --help
 cclaude --context  # with CLAUDE_CODE_USE_VERTEX=1, CLOUD_ML_REGION set
 ```
 
@@ -118,5 +112,7 @@ and has the smallest moving parts. Use this alternative only if you can't set
   native Anthropic-compatible wire path. The Vertex translation path remains
   fail-open but may use Claude Code's billable client-side classifier fallback
   until a provider-native safeguard fixture is verified.
-- Want to point at a private Vertex gateway instead of Google's host? Start the
-  proxy with `--vertex-api-url https://your-gateway` and Headroom will forward there.
+- Want to point at a private Vertex gateway instead of Google's host? The Rust
+  proxy has no `--vertex-api-url`; its Vertex flags are `--vertex-region`,
+  `--vertex-adc-scope`, `--enable-vertex-native` and
+  `--vertex-allow-non-google-upstream` (`headroom-proxy --help`).

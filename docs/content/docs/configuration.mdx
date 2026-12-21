@@ -23,7 +23,7 @@ If Codex history disappeared after using an older wrapper, see [Recover Codex St
 
 ## Configuring the proxy
 
-Everything is a `headroom-proxy` flag (run `headroom-proxy --help` for the authoritative list of 144 flags; the generated reference is `docs/flags.md`). Every flag also has a `HEADROOM_PROXY_*` environment variable, and the measured set lives in `~/.headroom-flags.sh` (see [Proxy](/docs/proxy)).
+Everything is a `headroom-proxy` flag (run `headroom-proxy --help` for the authoritative list; the generated reference is `docs/flags.md`). Most flags have an environment variable (`HEADROOM_PROXY_*` or `HEADROOM_*`), and the measured set lives in `~/.headroom-flags.sh` (see [Proxy](/docs/proxy)).
 
 ```bash
 headroom-proxy --listen 127.0.0.1:8787 --upstream https://api.anthropic.com
@@ -54,27 +54,27 @@ headroom-proxy  # passthrough is flag-driven; see headroom-proxy --help
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `HEADROOM_HOST` | Proxy bind host | `127.0.0.1` |
-| `HEADROOM_PORT` | Proxy bind port | `8787` |
+| `HEADROOM_HOST` | **Python proxy only** (the Rust proxy binds from `--listen` / `HEADROOM_PROXY_LISTEN`). Proxy bind host | `127.0.0.1` |
+| `HEADROOM_PORT` | **Python proxy only** (the Rust proxy binds from `--listen` / `HEADROOM_PROXY_LISTEN`). Proxy bind port | `8787` |
 | `HEADROOM_MODE` | Proxy optimization mode: `token` or `cache` | `cache` |
 | `HEADROOM_TOOL_SEARCH` | Defer non-core tool schemas behind a tool-search tool on first-party Anthropic routes (`0` opts out; read per request, no restart needed) | `1` |
 | `HEADROOM_TOOL_SEARCH_CORE_TOOLS` | Override which tools stay resident under tool-search deferral: unset keeps the built-in core set, empty defers everything non-typed, otherwise a comma-separated list (`toolsearch` always stays resident). Experiment gate for the core-schema deferral trial; read per request, no restart needed | -- |
 | `HEADROOM_COLD_RECOMPACT` | Recompact the whole prefix (lossless folds, Spark reasoning-summary strip) instead of byte-replaying it when the lane has been idle past the request's real cache TTL. Default off (`1`/`true`/`yes` opts in); warm lanes are byte-identical either way | -- |
 | `HEADROOM_PROVIDER_NAME` | Rust proxy: display name for the OpenAI-compatible upstream in `/stats` (e.g. `OpenRouter`). Overrides hostname detection from the configured upstream URL; routing and pricing are unaffected. flag: `--provider-name` | -- |
 | `HEADROOM_PROXY_TRUSTED_DASHBOARD_CLIENT_CIDRS` | CIDRs authorized for sensitive `/stats` metadata (per-request rows, project names) and remote dashboards. Loopback callers always pass; empty (default) authorizes loopback only. Malformed entries fail startup loudly. Separate from the gateway list; also requires same-origin provenance when browsers send it | -- |
-| `HEADROOM_WORKERS` | Uvicorn worker count | `1` |
-| `HEADROOM_LIMIT_CONCURRENCY` | Maximum concurrent connections before 503 | `1000` |
-| `HEADROOM_MAX_CONNECTIONS` | Maximum upstream HTTP connections | `500` |
-| `HEADROOM_MAX_KEEPALIVE` | Maximum upstream keep-alive connections | `100` |
-| `HEADROOM_KEEPALIVE_EXPIRY` | Seconds an idle upstream keep-alive connection is kept open | `90` |
+| `HEADROOM_WORKERS` | **Python proxy only.** Uvicorn worker count | `1` |
+| `HEADROOM_LIMIT_CONCURRENCY` | **Python proxy only.** Maximum concurrent connections before 503 | `1000` |
+| `HEADROOM_MAX_CONNECTIONS` | **Python proxy only.** Maximum upstream HTTP connections | `500` |
+| `HEADROOM_MAX_KEEPALIVE` | **Python proxy only.** Maximum upstream keep-alive connections | `100` |
+| `HEADROOM_KEEPALIVE_EXPIRY` | **Python proxy only.** Seconds an idle upstream keep-alive connection is kept open | `90` |
 | `HEADROOM_HTTP_PROXY` | HTTP proxy URL for upstream provider requests only; HTTPS provider APIs use CONNECT | -- |
 | `HEADROOM_ZEN_HTTP_PROXY_POOL` | Newline-separated HTTP/SOCKS5 proxy URLs for sticky per-stream egress selection on OpenCode Zen/Muse Spark calls only; Claude and Codex do not use this pool | -- |
 | `HEADROOM_ZEN_EGRESS_ROTATE_COMMAND` | Executable used by the Zen watcher; receives `<opaque-egress-id> <rate-limit\|proactive\|manual>`, with a single egress for 429s and every configured egress on scheduled rotations | -- |
 | `HEADROOM_ZEN_EGRESS_ROTATE_TIMEOUT` | Maximum runtime in seconds for each per-egress rotation callback | `600` |
-| `HEADROOM_BUDGET` | Daily budget limit in USD | -- |
-| `HEADROOM_TELEMETRY` | Set to `on` for **local-only** usage stats (powers your own `/stats` and dashboard; nothing is sent externally) | `off` |
+| `HEADROOM_BUDGET` | **Python proxy only** (Rust: `HEADROOM_BUDGET_LIMIT_USD` / `--budget-limit-usd`, `HEADROOM_BUDGET_PERIOD`). Daily budget limit in USD | -- |
+| `HEADROOM_TELEMETRY` | **Python proxy only.** Set to `on` for **local-only** usage stats (powers your own `/stats` and dashboard; nothing is sent externally) | `off` |
 | `HEADROOM_STATELESS` | Set to `true` to disable filesystem writes | `false` |
-| `HEADROOM_MODEL_LIMITS` | Custom model config (JSON string or file path) | -- |
+| `HEADROOM_MODEL_LIMITS` | **Python proxy only** (the Rust proxy uses its embedded model table). Custom model config (JSON string or file path) | -- |
 | `HEADROOM_LOSSLESS_COMPACTION` | Set to `0` to disable the byte-reversible lossless folds (grep heading, log run-collapse, diff/config folds) while leaving the rest of the compression pipeline active. Read per call (not cached at startup). The Rust proxy takes it from process env only — `/admin/runtime-env` hot-sync does not reach it, so re-export before launch (or restart) to change it. | `1` |
 | `HEADROOM_PROXY_URL` | Base URL of the Headroom proxy (used by the `headroom` CLI) | `http://127.0.0.1:8787` |
 | `HEADROOM_API_KEY` | Optional API key for authenticated Headroom endpoints | -- |
@@ -83,18 +83,18 @@ headroom-proxy  # passthrough is flag-driven; see headroom-proxy --help
 | `HEADROOM_SAVINGS_PATH` | Override persistent savings file location. Always wins when set. | derived from `${HEADROOM_WORKSPACE_DIR}` |
 | `HEADROOM_TOIN_PATH` | Override TOIN telemetry file location. Always wins when set. | derived from `${HEADROOM_WORKSPACE_DIR}` |
 | `HEADROOM_SUBSCRIPTION_STATE_PATH` | Override subscription tracker state file. Always wins when set. | derived from `${HEADROOM_WORKSPACE_DIR}` |
-| `HEADROOM_PERIODIC_TOIN_STATS` | Controls periodic TOIN stats logging in long-lived proxy workers. Set to `0`, `false`, `off`, or `no` to disable the 5-minute stats loop without disabling TOIN learning or request-time feedback. | `true` |
-| `HEADROOM_MEMORY_INJECTION_MODE` | Memory-context routing mode: `live_zone_tail` (default), `disabled`, or `tool` (auto-injection off; the agent calls memory tools explicitly). The legacy `system_prompt` mode was retired by PR-A2; supplying it raises. | `live_zone_tail` |
+| `HEADROOM_PERIODIC_TOIN_STATS` | **Python proxy only.** Controls periodic TOIN stats logging in long-lived proxy workers. Set to `0`, `false`, `off`, or `no` to disable the 5-minute stats loop without disabling TOIN learning or request-time feedback. | `true` |
+| `HEADROOM_MEMORY_INJECTION_MODE` | **Python proxy only** (the Rust proxy configures memory with `--memory*` flags). Memory-context routing mode: `live_zone_tail` (default), `disabled`, or `tool` (auto-injection off; the agent calls memory tools explicitly). The legacy `system_prompt` mode was retired by PR-A2; supplying it raises. | `live_zone_tail` |
 | `HEADROOM_PROXY_PYTHON_FORWARDER_MODE` | Python forwarder serialization mode. `byte_faithful` (default) forwards original request bytes verbatim when no transform mutated the body and re-serializes canonically only when needed — keeps Anthropic prompt-cache hit-rate intact. `legacy_json_kwarg` is an explicit operator opt-in for emergency rollback to the historical `httpx ... json=body` behavior. NOT a fallback — only flip on explicit operator decision. | `byte_faithful` |
 | `HEADROOM_STRIP_INTERNAL_HEADERS` | Python proxy: whether to strip internal `x-headroom-*` request headers (e.g. `x-headroom-bypass`, `x-headroom-mode`, `x-headroom-user-id`, `x-headroom-stack`, `x-headroom-base-url`) before every upstream forwarder call (PR-A5, fixes P5-49). `enabled` (default) stops fingerprinting / leakage. `disabled` is an explicit operator opt-in for diagnostic shadow tracing — NOT a fallback. Inbound reads of these headers (bypass gating, memory user-id resolution) are unaffected because they read `request.headers` directly. | `enabled` |
 | `HEADROOM_PROXY_STRIP_INTERNAL_HEADERS` | Rust proxy: same policy as `HEADROOM_STRIP_INTERNAL_HEADERS` but for the Rust transparent proxy. Stripping happens inside `build_forward_request_headers` so both HTTP and WebSocket upstream calls are gated by one flag. `enabled` default; `disabled` operator opt-in for diagnostic shadow tracing. Response-side `X-Headroom-*` injection (e.g. `x-headroom-tokens-saved`) is unrelated and stays. | `enabled` |
-| `HEADROOM_EMBEDDER_RUNTIME` | Set to `pytorch_mps` to run the memory embedder via the torch sentence-transformers backend on the Apple GPU (MPS). Only engages when Apple MPS is actually available; otherwise it logs a warning and uses the existing default embedder selection path. `pytorch_mps` is the only accepted value. Requires the `[pytorch-mps]` extra. See [Memory](/docs/memory#embedding-runtime--gpu-offload-apple-silicon). | default embedder selection |
-| `HEADROOM_KOMPRESS_BACKEND` | Selects the Kompress (ModernBERT) inference backend, separate from `HEADROOM_EMBEDDER_RUNTIME` above. `auto` tries ONNX CPU then falls back to PyTorch; `onnx`/`onnx_cpu` and `onnx_coreml` force ONNX Runtime (CPU or CoreML); `pytorch` and `pytorch_mps` force PyTorch (`pytorch_mps` targets Apple's GPU, with `mps`/`torch_mps` accepted as aliases). | `auto` |
+| `HEADROOM_EMBEDDER_RUNTIME` | **Python proxy only.** Set to `pytorch_mps` to run the memory embedder via the torch sentence-transformers backend on the Apple GPU (MPS). Only engages when Apple MPS is actually available; otherwise it logs a warning and uses the existing default embedder selection path. `pytorch_mps` is the only accepted value. Requires the `[pytorch-mps]` extra. See [Memory](/docs/memory#embedding-runtime--gpu-offload-apple-silicon). | default embedder selection |
+| `HEADROOM_KOMPRESS_BACKEND` | **Python proxy only.** Selects the Kompress (ModernBERT) inference backend, separate from `HEADROOM_EMBEDDER_RUNTIME` above. `auto` tries ONNX CPU then falls back to PyTorch; `onnx`/`onnx_cpu` and `onnx_coreml` force ONNX Runtime (CPU or CoreML); `pytorch` and `pytorch_mps` force PyTorch (`pytorch_mps` targets Apple's GPU, with `mps`/`torch_mps` accepted as aliases). | `auto` |
 | `ORT_DYLIB_PATH` | Path to the ONNX Runtime shared library loaded by the Rust core (magika detection, fastembed embeddings), which loads ORT dynamically on every platform. Auto-pinned at startup to the bundled ONNX Runtime library; set `ORT_DYLIB_PATH` yourself to override. Without a pin, ML detection degrades to the non-ONNX tiers — and on Windows the bare DLL search can resolve to the Windows ML System32 build (1.17.x on Win11 24H2+), which deadlocks ONNX session init — see [Troubleshooting](/docs/troubleshooting#windows-ml-content-detection-hangs-or-silently-falls-back). | auto-pinned |
 | `HEADROOM_MAGIKA_INIT_TIMEOUT_SECS` | Upper bound (integer seconds, > 0) on magika's one-time ONNX session init in the Rust detection chain. On timeout the init error is cached and detection uses the non-ML fallback tiers for the rest of the process; a warning is logged. Safety net for environments where the dylib pin above does not apply. | `5` |
-| `HEADROOM_REQUEST_TIMEOUT` | Request timeout in seconds | `300` |
+| `HEADROOM_REQUEST_TIMEOUT` | **Python proxy only** (Rust: `--upstream-timeout`). Request timeout in seconds | `300` |
 | `HEADROOM_BETA_HEADER_STICKY` | Controls per-session `anthropic-beta` / `OpenAI-Beta` re-echo. `enabled` (default): the proxy unions beta tokens across turns within a session — if the client sends a token in turn N and omits it in turn N+1, the proxy re-injects it to preserve prefix-cache stability. `disabled`: the client's value is forwarded verbatim with no accumulation. Any other value raises at request time. See [Session Beta Header Tracking](/docs/configuration#session-beta-header-tracking). | `enabled` |
-| `HEADROOM_BETA_TRACKER_MAX_SESSIONS` | LRU capacity of the in-memory session beta tracker. Once full, the oldest session entry is evicted. | `1000` |
+| `HEADROOM_BETA_TRACKER_MAX_SESSIONS` | **Python proxy only** (Rust: `HEADROOM_PROXY_BETA_HEADER_STICKY`, fixed capacity). LRU capacity of the in-memory session beta tracker. Once full, the oldest session entry is evicted. | `1000` |
 | `HEADROOM_PROXY_BETA_HEADER_STICKY` | Rust proxy: same per-conversation beta-token union as `HEADROOM_BETA_HEADER_STICKY`, applied to `anthropic-beta` / `openai-beta` on the intercepted `/v1/messages`, `/v1/chat/completions`, and `/v1/responses` routes. Requires the compression interceptor (`HEADROOM_PROXY_COMPRESSION=1`) — with it off the Rust proxy is a strict byte-pipe and this flag has no effect (startup warns). Unlike the Python tracker (keyed on model + system prompt), sessions are keyed per conversation, shared with the cache-drift detector — parallel conversations never inherit each other's tokens. `enabled` default; `disabled` forwards the client value verbatim and keeps no state. Tracker capacity is fixed at 1000 sessions. | `enabled` |
 | `HEADROOM_MODEL_ROUTER_ENABLED` | Enable cost-aware model routing. `1`/`true`/`yes`/`on`/`enabled` turns it on and requires `HEADROOM_MODEL_ROUTES`. See [Cost-aware model routing](/docs/configuration#cost-aware-model-routing). | `off` |
 | `HEADROOM_MODEL_ROUTES` | JSON array of ordered routing rules for cost-aware model routing (schema below). | -- |

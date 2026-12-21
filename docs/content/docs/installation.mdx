@@ -50,7 +50,7 @@ The root `Dockerfile` builds both the Python wheel and the Rust `headroom-proxy`
 
 ## Environment
 
-Every `headroom-proxy` flag also has a `HEADROOM_PROXY_*` environment variable (e.g. `--listen` → `HEADROOM_PROXY_LISTEN`, default `0.0.0.0:8787`). Run `headroom-proxy --help` for the authoritative list.
+Most `headroom-proxy` flags have an environment variable (`HEADROOM_PROXY_*` or `HEADROOM_*`; e.g. `--listen` → `HEADROOM_PROXY_LISTEN`, default `127.0.0.1:8787`). Run `headroom-proxy --help` for the authoritative list.
 
 ## Python mirror
 

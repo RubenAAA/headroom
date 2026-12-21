@@ -11,7 +11,7 @@ Start it via the launcher (`cclaude --context`, which starts the proxy if nothin
 headroom-proxy --listen 127.0.0.1:8787 --upstream https://api.anthropic.com
 ```
 
-> Run `headroom-proxy --help` for the authoritative flag list (144 flags). Every flag also has a `HEADROOM_PROXY_*` environment variable, and the full generated reference lives in `docs/flags.md`. The measured set the maintainer runs is `contrib/headroom-flags.sh`, copied to `~/.headroom-flags.sh` by `install.sh`.
+> Run `headroom-proxy --help` for the authoritative flag list. Most flags have an environment variable (`HEADROOM_PROXY_*` or `HEADROOM_*`), and the full generated reference lives in `docs/flags.md`. The measured set the maintainer runs is `contrib/headroom-flags.sh`, copied to `~/.headroom-flags.sh` by `install.sh`.
 
 ## Starting the proxy
 

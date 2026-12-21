@@ -42,16 +42,20 @@ cclaude --context
 
 > The old Python wrapper (`headroom wrap vscode`) lives in the read-only `upstream-python/` mirror.
 
-The command:
+The Rust launcher does **not** configure VS Code for Copilot: `cclaude
+--context` starts or reuses the proxy and sets `ANTHROPIC_BASE_URL` only. Set up
+the two sides yourself:
 
-1. validates Copilot subscription access and resolves the account API endpoint;
-2. starts Headroom on `127.0.0.1:8787` with the short-lived upstream token;
-3. adds a marker-owned block to VS Code user settings containing
-   `github.copilot.advanced.debug.overrideProxyUrl` (inline completions) and
-   `github.copilot.advanced.debug.overrideCapiUrl` (chat), plus
+1. `headroom copilot-auth login` (device-code flow; `--domain` for a custom
+   GitHub host) and `headroom copilot-auth status`.
+2. Start the proxy with the Copilot upstream settings it needs
+   (`headroom-proxy --help`).
+3. Add the VS Code user settings yourself: a
+   `github.copilot.advanced.debug.overrideProxyUrl` entry (inline completions)
+   and `github.copilot.advanced.debug.overrideCapiUrl` (chat), plus
    `chat.defaultToCopilotHarness` and `chat.editor.preferCopilotHarness` set to
-   `false` so new chats stay on VS Code's Local harness;
-4. keeps running until `Ctrl+C` so the local proxy is available to VS Code.
+   `false` so new chats stay on VS Code's Local harness.
+4. Keep the proxy running while you use VS Code.
 
 Continue using Copilot's normal model picker. The request body—and therefore the
 selected model—is not rewritten by the VS Code integration.
@@ -97,9 +101,9 @@ unmanaged Copilot endpoint override instead of overwriting them.
 For Insiders, VSCodium, portable installations, a custom `--user-data-dir`, or a
 remote extension host, provide the exact user settings file:
 
-(The old Python wrapper flag, `headroom wrap vscode --settings-file`, lives in the read-only `upstream-python/` mirror.)
-
-Use `--no-configure` to print the settings without editing a file.
+(The old Python wrapper flags, `headroom wrap vscode --settings-file` and
+`--no-configure`, live in the read-only `upstream-python/` mirror. The Rust
+launcher has neither; edit the file directly.)
 
 ## Model coverage
 
@@ -148,26 +152,23 @@ Press `Ctrl+C` to stop the session proxy. The VS Code endpoint setting remains s
 future runs need no reconfiguration; while the proxy is
 stopped, Copilot requests will fail closed instead of bypassing Headroom.
 
-Remove only Headroom's settings block with:
-
-Remove the marked block Headroom added from VS Code `settings.json`.
-
-Use the same `--settings-file` override used during setup. Other VS Code and
-Copilot settings are preserved.
+To undo, remove the entries you added from VS Code `settings.json`. Other VS
+Code and Copilot settings are preserved.
 
 ## Remote development
 
 Copilot may run in the local or remote extension host depending on the workspace.
 For Dev Containers, SSH, or WSL, `127.0.0.1` must refer to the host running
-Headroom. Run Headroom in that environment or forward the chosen port. Portable,
-remote, and profile-specific settings should use `--settings-file` explicitly.
+Headroom. Run Headroom in that environment or forward the chosen port, and edit
+the portable, remote or profile-specific settings file directly (the Rust
+launcher has no `--settings-file`).
 
 ## Enterprise
 
 GitHub.com Enterprise Cloud normally requires no override; Headroom uses the API
-URL advertised during token exchange. For GitHub Enterprise Server/custom domains,
-set `GITHUB_COPILOT_ENTERPRISE_URL` or `GITHUB_COPILOT_ENTERPRISE_DOMAIN` before
-both `copilot-auth login` and the wrapper setup.
+URL advertised during token exchange. For GitHub Enterprise Server/custom
+domains, pass `--domain <hostname>` to `headroom copilot-auth login` (the Rust
+CLI reads no `GITHUB_COPILOT_ENTERPRISE_*` variables; the Python mirror does).
 
 ## Verification and troubleshooting
 
@@ -177,14 +178,13 @@ both `copilot-auth login` and the wrapper setup.
 - Select several native models and confirm Headroom metrics show each request.
 - If a model is unavailable, verify the Copilot account entitlement; Headroom
   does not add or rename models.
-- If connection is refused, keep the wrapper running and check loopback/remote
+- If connection is refused, keep the proxy running and check loopback/remote
   port reachability.
 - If Headroom records no requests while Copilot keeps working, the window is
-  probably using a VS Code profile with its own settings. `wrap vscode` warns
-  about each such profile and prints the `--settings-file` path to configure it.
+  probably using a VS Code profile with its own settings; edit that profile's
+  settings file.
 - If only some chats are missing, they are running on the Copilot harness: start
   a new chat, and set `chat.defaultToCopilotHarness` and
   `chat.editor.preferCopilotHarness` to `false` if you had set them to `true`.
-- Use `--port 8788` when the default port is occupied; settings update safely.
-- If Headroom refuses settings, repair the reported JSONC/marker conflict or use
-  `--no-configure` and apply the printed settings manually.
+- Use `HEADROOM_PROXY_LISTEN=127.0.0.1:8788` when the default port is occupied,
+  and the same URL in the VS Code settings.

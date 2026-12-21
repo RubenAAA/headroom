@@ -3,11 +3,11 @@ title: MCP Tools
 description: Compression, retrieval, and stats as MCP tools for Claude Code, Cursor, and any MCP-compatible host.
 ---
 
-Headroom's MCP server exposes compression, retrieval, and observability as tools that any MCP-compatible AI coding tool can call -- Claude Code, Cursor, Codex, and more. No proxy required.
+The Python mirror's MCP server exposes compression, retrieval, and observability as tools that any MCP-compatible AI coding tool can call -- Claude Code, Cursor, Codex, and more. No proxy required. The Rust proxy registers no MCP tools of its own: its `/mcp/{conversation}` endpoint is the Cursor bridge described below.
 
 ## Setup
 
-The Rust proxy serves MCP tools at `/mcp/{conversation}` (`headroom_compress`, `headroom_retrieve`, `headroom_stats`). Start the proxy, then point your MCP host at it:
+The Rust proxy serves the Cursor MCP bridge at `/mcp/{conversation}`: it lists and blocks on whatever tools the conversation advertised. (`headroom_compress`, `headroom_retrieve` and `headroom_stats` belong to the Python mirror's MCP server.) Start the proxy, then point your MCP host at it:
 
 ```bash
 headroom-proxy --listen 127.0.0.1:8787 --upstream https://api.anthropic.com
@@ -189,7 +189,7 @@ The proxy compresses all traffic at the HTTP level (before the LLM sees content)
 
 **"Proxy not running"** -- Start `headroom-proxy` in another terminal (`cclaude --context` does this for you).
 
-**"Entry not found or expired"** -- Local content expires after 1 hour, proxy content after 30 minutes (configurable via `HEADROOM_CCR_TTL_SECONDS`).
+**"Entry not found or expired"** -- Proxy content expires after 7 days by default (`--ctx-offload-ttl-seconds`).
 
 **Claude doesn't see headroom tools** -- Run `headroom mcp status`, restart Claude Code, and verify with `/mcp` inside Claude Code.
 

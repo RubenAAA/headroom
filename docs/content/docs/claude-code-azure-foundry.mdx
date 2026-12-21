@@ -40,20 +40,12 @@ No `ANTHROPIC_API_KEY` is needed — Foundry mode uses your Azure credentials.
 cclaude --context
 ```
 
-That's it. Because `CLAUDE_CODE_USE_FOUNDRY=1` is set, `cclaude --context`
-automatically:
-
-1. derives your Azure AI Foundry endpoint from `ANTHROPIC_FOUNDRY_RESOURCE`,
-2. starts the Headroom proxy with that endpoint as the upstream,
-3. points Claude Code's Foundry endpoint at the proxy (`ANTHROPIC_FOUNDRY_BASE_URL`),
-4. leaves your Azure resource, model, and credentials untouched.
-
-You'll see a line like:
-
-```
-Foundry mode: ANTHROPIC_FOUNDRY_BASE_URL=http://127.0.0.1:8787/anthropic
-  → upstream https://my-org-claude.services.ai.azure.com/anthropic
-```
+`cclaude --context` starts the proxy if it is not running and sets
+`ANTHROPIC_BASE_URL=http://127.0.0.1:8787` for Claude Code. It does **not**
+derive a Foundry endpoint, and it does not set
+`ANTHROPIC_FOUNDRY_BASE_URL`: point that at the proxy yourself, and give the
+proxy the Foundry upstream with `--foundry-base-url` (or
+`ANTHROPIC_FOUNDRY_RESOURCE`; see `headroom-proxy --help`).
 
 Use Claude Code exactly as you normally would.
 
