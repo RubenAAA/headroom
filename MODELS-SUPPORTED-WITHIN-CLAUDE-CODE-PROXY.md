@@ -61,9 +61,11 @@ Notes:
   `~/.config/headroom/fireworks.env` (sourced by the flags file when present).
   A free trial week, then a subscription.
 - `/models` shows which of these this machine can use right now, read from
-  `curl -s localhost:8787/models-status`. A name one or two letters off an
-  alias (`calude-muse-spark-1.3`) fails with that list instead of reaching
-  Anthropic as an unknown model.
+  `curl -s localhost:8787/models-status`. `connected` means the credentials are
+  in place, not that the upstream answers; a row also carries `last_turn` (its
+  error, when it failed) once the proxy has seen a turn on that model. A name
+  one or two letters off an alias (`calude-muse-spark-1.3`) fails with that
+  list instead of reaching Anthropic as an unknown model.
 - When delegating from Claude Code, invoke the subagent without the `model`
   parameter. Passing one overrides the pinned model and sends the work back to
   a Claude alias.

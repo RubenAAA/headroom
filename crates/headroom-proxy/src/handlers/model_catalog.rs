@@ -186,6 +186,15 @@ const MODEL_META: &[(&str, ModelMeta)] = &[
     ),
 ];
 
+/// Whether a logged upstream model id satisfies a route target: exact for a
+/// plain id, prefix for a `{effort}`-style template.
+pub(crate) fn target_matches(entry_model: &str, target: &str) -> bool {
+    match target.split_once('{') {
+        Some((prefix, _)) => entry_model.starts_with(prefix),
+        None => entry_model == target,
+    }
+}
+
 /// Metadata for `model` (an upstream id, or anything containing one).
 pub fn meta_for(model: &str) -> Option<&'static ModelMeta> {
     let model = model.to_ascii_lowercase();
@@ -328,9 +337,34 @@ async fn catalog(config: &Config) -> Vec<Value> {
     rows
 }
 
+/// Attach the newest request-log turn for each row's upstream, so
+/// `/models-status` can say what actually happened the last time a model was
+/// used instead of only whether its credentials exist.
+fn annotate_last_turn(rows: &mut [Value], logger: &crate::request_logger::RequestLogger) {
+    for row in rows {
+        let Some(upstream) = row["upstream_model"].as_str() else {
+            continue;
+        };
+        let Some(entry) = logger.latest_matching(|e| target_matches(&e.model, upstream)) else {
+            continue;
+        };
+        row["last_turn"] = json!({
+            "observed_at": entry.timestamp,
+            "error": entry.error,
+        });
+    }
+}
+
 /// GET `/models-status`: the catalog as JSON, for the `/models` command.
+///
+/// `connected` means the credentials a route needs are in place, not that the
+/// upstream answers; `last_turn` carries what the newest observed turn did
+/// (an error string when it failed), so a connected-but-refused model reads as
+/// one.
 pub async fn handle_models_status(State(state): State<AppState>) -> impl IntoResponse {
-    axum::Json(json!({ "models": catalog(&state.config).await }))
+    let mut rows = catalog(&state.config).await;
+    annotate_last_turn(&mut rows, &state.request_logger);
+    axum::Json(json!({ "models": rows }))
 }
 
 /// The routed alias `model` is a typo of, when it is one.

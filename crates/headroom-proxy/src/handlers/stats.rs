@@ -221,7 +221,7 @@ pub async fn handle_codex_limits(
 ///
 /// Same resolution the request uses: cursor model, then target, then the
 /// alias itself. A target may be a template (`cursor-grok-4.6-{effort}`);
-/// [`target_matches`] handles that.
+/// `model_catalog::target_matches` handles that.
 fn upstream_for(config: &Config, alias: &str) -> Option<String> {
     if config.local_model.as_deref() == Some(alias) {
         return Some(alias.to_string());
@@ -236,15 +236,6 @@ fn upstream_for(config: &Config, alias: &str) -> Option<String> {
                 .or_else(|| r.target_model.clone())
                 .unwrap_or_else(|| r.model_prefix.clone())
         })
-}
-
-/// Whether a logged upstream model id satisfies a route target: exact for a
-/// plain id, prefix for a `{effort}`-style template.
-fn target_matches(entry_model: &str, target: &str) -> bool {
-    match target.split_once('{') {
-        Some((prefix, _)) => entry_model.starts_with(prefix),
-        None => entry_model == target,
-    }
 }
 
 /// Latest routed turn's context usage, for the statusline.
@@ -290,7 +281,9 @@ pub async fn handle_model_context(
                 // The Anthropic passthrough books "anthropic"; every routed
                 // attempt books its wire format instead.
                 None => e.provider != "anthropic",
-                Some(Some(target)) => target_matches(&e.model, target),
+                Some(Some(target)) => {
+                    crate::handlers::model_catalog::target_matches(&e.model, target)
+                }
                 // An alias this proxy does not route: never another model's
                 // reading.
                 Some(None) => false,

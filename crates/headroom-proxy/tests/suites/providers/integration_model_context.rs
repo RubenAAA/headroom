@@ -189,6 +189,36 @@ async fn model_filter_unknown_alias_reports_nothing() {
     proxy.shutdown().await;
 }
 
+#[tokio::test]
+async fn models_status_shows_the_last_turn_outcome() {
+    // connected only means "credentials in place"; the last turn tells the
+    // /models reader whether the upstream actually answered.
+    let proxy = seed_with(
+        vec![savant_route()],
+        vec![entry(
+            "subq-savant-1.4-free",
+            1000,
+            Some("Model is unavailable"),
+        )],
+    )
+    .await;
+    let body: serde_json::Value = reqwest::get(format!("{}/models-status", proxy.url()))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["model"] == "claude-subq-savant-1.4-free")
+        .expect("savant row");
+    assert_eq!(row["last_turn"]["error"], "Model is unavailable");
+    assert!(row["last_turn"]["observed_at"].as_str().is_some());
+    proxy.shutdown().await;
+}
+
 fn in_session(session: &str, mut e: RequestLogEntry) -> RequestLogEntry {
     e.tags.insert("session_id".into(), session.into());
     e
