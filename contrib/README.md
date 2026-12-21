@@ -470,10 +470,21 @@ Two of these need their own worker to be useful (`review-gate.sh` and
 `claude/agents/*.md` are the subagent definitions —
 `codex-sol`, `codex-luna`, `codex-terra`, `codex-6-astra`, `codex-6-sol`,
 `codex-6-luna`, `grok-xhigh`, `grok-high`,
-`grok-low`, `deepseek`, `deepseek-explore`, `savant`, `savant-explore`. They
+`grok-low`, `deepseek`, `deepseek-explore`, `savant`, `savant-explore`,
+`agy-gemini`, `agy-claude`. They
 install into `~/.claude/agents`, and into `~/.claude-work` and
 `~/.claude-personal` as well when those profile directories already exist — an
 agent missing from a profile vanishes from the Agent tool there with no error.
+
+`agy-gemini` and `agy-claude` are relays to the Antigravity CLI (`agy`), not
+proxy routes: a cheap wrapper runs one `agy` command with the task and
+returns its output. The wrapper is SubQ Savant 1.4 Free, which is free on the
+OpenCode Go subscription, so delegation keeps working when the Claude pool is
+exhausted. Antigravity meters Gemini models and Claude/GPT models as
+two separate quota pools, so the two agents pick one pool each
+(`gemini-4-neon-high` and `claude-opus-5-5-high`). They run agy with
+`--dangerously-skip-permissions` in the session's working directory, matching a
+Claude Code session in auto mode.
 
 `claude/CLAUDE.headroom.md` is the memory-tool section the installer splices
 into your `CLAUDE.md` between markers, so a re-install updates it in place
