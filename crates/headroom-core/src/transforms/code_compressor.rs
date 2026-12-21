@@ -1067,6 +1067,10 @@ pub use syntax_breaker::{SyntaxBreakerLanguageStatus, syntax_breaker_status};
 #[derive(Debug, Clone)]
 pub struct CodeAwareCompressor {
     pub config: CodeCompressorConfig,
+    /// Consult and feed the process-wide syntax breaker. Off for the parity
+    /// harness, whose results must not depend on fixture order; a deployment
+    /// opts out with `HEADROOM_CODE_SYNTAX_BREAKER=0` instead.
+    syntax_breaker: bool,
 }
 
 /// Shared per-compression context (source + parsed tables), to keep the
@@ -1118,7 +1122,17 @@ impl<'a> Ctx<'a> {
 
 impl CodeAwareCompressor {
     pub fn new(config: CodeCompressorConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            syntax_breaker: true,
+        }
+    }
+
+    /// Leave the process-wide syntax breaker alone: never skip a language
+    /// because of it, never record an outcome into it.
+    pub fn without_syntax_breaker(mut self) -> Self {
+        self.syntax_breaker = false;
+        self
     }
 
     /// Compress with all defaults (language auto-detect, no context). This
@@ -1211,7 +1225,7 @@ impl CodeAwareCompressor {
         // attempts paused (see `record_syntax_outcome`) — return the original
         // without paying the parse/compress latency for work that would be
         // discarded anyway.
-        if syntax_breaker_open(detected_lang.value()) {
+        if self.syntax_breaker && syntax_breaker_open(detected_lang.value()) {
             return passthrough_result(code, original_tokens, detected_lang, confidence);
         }
 
@@ -1287,10 +1301,12 @@ impl CodeAwareCompressor {
         // the grammar for fragments it never could parse masks real
         // compressor bugs behind input noise. Skips are counted per language
         // and reported on the trip line.
-        if input_valid {
-            record_syntax_outcome(detected_lang.value(), syntax_valid);
-        } else {
-            record_syntax_input_skipped(detected_lang.value());
+        if self.syntax_breaker {
+            if input_valid {
+                record_syntax_outcome(detected_lang.value(), syntax_valid);
+            } else {
+                record_syntax_input_skipped(detected_lang.value());
+            }
         }
 
         // Still broken → never serve invalid code.

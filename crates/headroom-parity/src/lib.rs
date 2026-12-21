@@ -948,14 +948,9 @@ impl TransformComparator for CodeCompressorComparator {
         };
 
         // The process-wide syntax breaker would make results depend on
-        // fixture order; the recorder runs with it off too.
-        // SAFETY: the parity runner is single-threaded, and no other thread
-        // reads the environment while this comparator runs.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::set_var("HEADROOM_CODE_SYNTAX_BREAKER", "0");
-        }
-        let compressor = CodeAwareCompressor::new(cfg);
+        // fixture order (and mutating the environment is not thread-safe);
+        // the recorder runs with it off too.
+        let compressor = CodeAwareCompressor::new(cfg).without_syntax_breaker();
         let result = compressor.compress(content);
 
         let mut symbol_scores = serde_json::Map::new();

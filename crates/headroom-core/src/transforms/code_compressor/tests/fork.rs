@@ -554,6 +554,18 @@ fn breaker_reopens_after_cooldown() {
 }
 
 #[test]
+fn per_compressor_opt_out_is_off_by_default() {
+    // The parity harness opts out so fixture order cannot change results;
+    // ordinary compressors keep consulting the process-wide breaker.
+    assert!(eager_compressor().syntax_breaker);
+    assert!(
+        !CodeAwareCompressor::new(CodeCompressorConfig::default())
+            .without_syntax_breaker()
+            .syntax_breaker
+    );
+}
+
+#[test]
 fn breaker_ignores_invalid_input_fragments() {
     // Fragments that never parsed are input noise, not compressor
     // failure: any number of skips must not trip the breaker.
