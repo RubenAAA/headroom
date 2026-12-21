@@ -589,6 +589,21 @@ pub(crate) fn anthropic_stream_to_turn(body: &[u8]) -> Option<Value> {
     complete.then_some(turn)
 }
 
+/// The unread fields of the first round's own withheld `message_delta`.
+fn withheld_extras(withheld: &[Bytes]) -> ContinuationExtras {
+    let mut framer = SseFramer::new();
+    for frame in withheld {
+        framer.push(frame);
+    }
+    let mut extras = ContinuationExtras::default();
+    while let Some(event) = framer.next_event() {
+        if let Ok(event) = event {
+            collect_extras(&mut extras, &event);
+        }
+    }
+    extras
+}
+
 /// Keep what [`rebuild_message`] would drop from one continuation event.
 fn collect_extras(extras: &mut ContinuationExtras, event: &SseEvent) {
     let Ok(Value::Object(mut data)) = serde_json::from_slice::<Value>(&event.data) else {
@@ -1128,6 +1143,9 @@ struct Rewriter {
     /// continuation has to be spliced in ahead of them.
     withheld: Vec<Bytes>,
     saw_ccr: bool,
+    /// Ids of the `tool_use` blocks forwarded live. Auto mode's verdicts
+    /// are kept for these and the blocks synthesized later, nothing else.
+    client_tool_ids: HashSet<String>,
 }
 
 impl Rewriter {
@@ -1143,6 +1161,7 @@ impl Rewriter {
             client_saw_visible_text: false,
             withheld: Vec::new(),
             saw_ccr: false,
+            client_tool_ids: HashSet::new(),
         }
     }
 
@@ -1175,6 +1194,9 @@ impl Rewriter {
                 }
                 if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                     self.client_saw_tool_use = true;
+                    if let Some(id) = block.get("id").and_then(Value::as_str) {
+                        self.client_tool_ids.insert(id.to_string());
+                    }
                 }
                 if block.get("type").and_then(Value::as_str) == Some("text") {
                     self.client_saw_visible_text = true;
@@ -1351,6 +1373,24 @@ where
             !e.message_id.is_empty()
                 && resolved.get("id").and_then(Value::as_str) == Some(e.message_id.as_str())
         });
+        // No continuation answered the turn (a held memory answer, say), so
+        // the closing frame is still upstream's own. Keep what it carried:
+        // auto mode's `safeguard_results` and the round's usage. A bare
+        // stop_reason made Claude Code decide the server-side check was not
+        // getting through (2026-12-20).
+        let first_round = matches!(ctx.shape, CcrShape::Anthropic)
+            && extras.is_none()
+            && resolved.get("id").and_then(Value::as_str) == rw.state.message_id.as_deref();
+        let mut extras = extras.or_else(|| first_round.then(|| withheld_extras(&rw.withheld)));
+        if first_round
+            && resolved
+                .get("usage")
+                .is_none_or(|u| u.as_object().is_some_and(|o| o.is_empty()))
+            && let Some(usage) = withheld_first_round_usage(&rw.withheld)
+            && let Some(obj) = resolved.as_object_mut()
+        {
+            obj.insert("usage".to_string(), usage);
+        }
         let content = resolved
             .get("content")
             .and_then(Value::as_array)
@@ -1560,6 +1600,24 @@ where
         } else {
             synthesize_blocks(&emit, rw.next_client_index, &emit_extras)
         };
+        // Verdicts only for the calls the client holds: those forwarded live
+        // and those synthesized above, never one the proxy ran and hid.
+        if let Some(extras) = extras.as_mut() {
+            let mut visible = rw.client_tool_ids.clone();
+            visible.extend(
+                emit.iter()
+                    .filter_map(|b| b.get("id").and_then(Value::as_str).map(str::to_string)),
+            );
+            for results in [
+                extras.delta.get_mut("safeguard_results"),
+                extras.message_delta.get_mut("safeguard_results"),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                crate::auto_mode::retain_verdicts(results, |id| visible.contains(id));
+            }
+        }
         // After the blocks they report on, before the turn closes: where the
         // continuation itself sent them.
         if let Some(extras) = &extras {

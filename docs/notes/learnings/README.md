@@ -7,6 +7,10 @@ retests), with status in the file.
 Measurement-led files (`recache-*`, `savings-*`, `proxy-*`) scope every
 number to its window; do not quote across windows.
 
+- [`auto-mode-verdict-lost-on-held-memory-turn.md`](auto-mode-verdict-lost-on-held-memory-turn.md):
+  a turn mixing a proxy memory call with a client call lost auto mode's
+  `safeguard_results` when the stream was rebuilt, so Claude Code fell back
+  to its own classifier. Fixed 2026-12-20.
 - [`zen-free-tier-refuses-proxy.md`](zen-free-tier-refuses-proxy.md):
   Zen answered every routed request for a week with `FreeUsageLimitError`;
   the unbounded 429 hold parked 881 turns and none recovered. Router and

@@ -337,6 +337,13 @@ pub fn strip_memory_tool_calls(response: &mut Value) {
         return;
     };
     blocks.retain(|b| !is_memory_tool_call(b));
+    let kept: std::collections::HashSet<String> = blocks
+        .iter()
+        .filter_map(|b| b.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    if let Some(results) = response.get_mut("safeguard_results") {
+        crate::auto_mode::retain_verdicts(results, |id| kept.contains(id));
+    }
 }
 
 /// Split an Anthropic turn's tool calls into the proxy's and the client's.

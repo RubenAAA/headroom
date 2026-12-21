@@ -68,6 +68,24 @@ pub(crate) fn restore_capability_headers(kept: &HeaderMap, outgoing: &mut Header
     }
 }
 
+/// Drop the verdicts for tool calls the client never received from a
+/// `safeguard_results` value (`[{"status": {"tool_uses": {id: verdict}}}]`).
+/// A call the proxy ran and hid keeps no verdict: the client would hold one
+/// for an id it has never seen.
+pub(crate) fn retain_verdicts(results: &mut Value, keep: impl Fn(&str) -> bool) {
+    let Some(entries) = results.as_array_mut() else {
+        return;
+    };
+    for entry in entries {
+        if let Some(tool_uses) = entry
+            .pointer_mut("/status/tool_uses")
+            .and_then(Value::as_object_mut)
+        {
+            tool_uses.retain(|id, _| keep(id));
+        }
+    }
+}
+
 /// Up to `limit` bytes of `data` for a log line, or a fixed marker when
 /// `data` carries classifier payload (`safeguards` / `safeguard_results`)
 /// anywhere, so none of it reaches the log.

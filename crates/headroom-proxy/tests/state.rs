@@ -21,6 +21,9 @@ mod memory_buffered_mixed_turn;
 #[path = "suites/state/memory_routed_mixed_turn.rs"]
 mod memory_routed_mixed_turn;
 
+#[path = "suites/state/memory_mixed_turn_safeguards.rs"]
+mod memory_mixed_turn_safeguards;
+
 #[path = "suites/state/ctx_endpoints.rs"]
 mod ctx_endpoints;
 
