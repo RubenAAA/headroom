@@ -31,14 +31,14 @@ commit and push first, then request the draft in a later prompt.
 
 ## Model data handling
 
-The default Headroom model alias currently routes to Muse Spark 1.3 Contributor
-Free through OpenCode Zen.
-The contributor tier permits prompts and completions to be used to train future
-Meta models. A review dossier includes private thread text and relevant source
+The default Headroom model alias is `claude-subq-savant-1.4-free` (SubQ Savant
+1.4 Free, served through OpenCode's Go key).
+A review dossier includes private thread text and relevant source
 diffs, so the worker refuses to send anything unless
 `OFFLOAD_ALLOW_EXTERNAL_DATA=1` is set in
-`~/.config/offload-workers/env`. Set it only if that provider's data terms
-are acceptable for the repository. The same gate applies to the GitLab and
+`~/.config/offload-workers/env`. Set it only if the selected route's provider
+terms are acceptable for the repository, and pick the route deliberately:
+`OFFLOAD_MODEL` decides where the data goes. The same gate applies to the GitLab and
 ticket workers when they use the Headroom transport. Earlier versions sent to that route with no consent step, so an existing
 setup drafts nothing until you set the variable once. It is deliberately
 conservative: it requires consent before the worker can inspect which upstream
@@ -101,16 +101,9 @@ this path because it cannot verify how Headroom routes the alias. The ticket
 worker runs the YouTrack CLI itself after the model returns validated ticket
 fields; the model does not need shell tools.
 
-Muse Spark Standard is available from Meta's Model API under the model id
-`muse-spark-1.3`; Meta says Standard prompts and completions are not used for
-training. The current Headroom route uses OpenCode Zen's Contributor Free
-variant instead. Switching to Standard would require a different API route and
-Meta Model API credentials/billing; it cannot work with the current no-key
-route alone. OpenCode Zen itself also requires sign-in, billing details, and
-an API key for its paid routes. Either route still sends review content to an
-external provider. See [OpenCode Zen setup](https://opencode.ai/docs/zen),
-[Meta's model tiers](https://dev.meta.ai/docs/models), and [Meta Model API
-authentication](https://dev.meta.ai/docs/quickstart).
+OpenCode Zen and OpenCode Go require sign-in, and paid routes need billing
+details and an API key; the free routes still send review content to an
+external provider. See [OpenCode Zen setup](https://opencode.ai/docs/zen).
 
 Two survival properties, both learned from MR !597 (14 threads, ~65s each,
 supervisor timeout fired one thread short):
@@ -263,7 +256,7 @@ need no extra setup.
 | `OFFLOAD_REVIEW_HANDOFF_SECONDS` | review note-writing window (default 20 seconds, maximum 120) |
 | `OFFLOAD_MODEL_TRANSPORT` | `headroom` (default, uses Headroom's route for the selected model) or `local-direct` (direct loopback model API, bypasses Headroom) |
 | `OFFLOAD_MODEL_LOCAL_API` | `anthropic` (default, `/v1/messages`) or `openai` (`/v1/chat/completions`) for `local-direct` |
-| `OFFLOAD_MODEL` | model id or Headroom alias; defaults to `claude-muse-spark-1.3`; set to the local server's model id for `local-direct` |
+| `OFFLOAD_MODEL` | model id or Headroom alias; defaults to `claude-subq-savant-1.4-free`; set to the local server's model id for `local-direct` |
 | `OFFLOAD_MODEL_HEADROOM_URL` | optional Headroom base URL (default `http://127.0.0.1:8787`) |
 | `OFFLOAD_MODEL_LOCAL_BASE_URL` | local API base, such as `http://127.0.0.1:11434`; loopback only |
 | `OFFLOAD_MODEL_LOCAL_AUTH_TOKEN` | optional local API token; defaults to the placeholder `ollama` |

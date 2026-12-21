@@ -32,7 +32,7 @@ else:
     TRANSPORT = os.environ.get("SPARK_DRAFT_BACKEND", "proxy").strip().lower()
 TRANSPORT = {"proxy": "headroom", "spark": "headroom", "local": "local-direct"}.get(
     TRANSPORT, TRANSPORT)
-MODEL = _setting("OFFLOAD_MODEL", "SPARK_DRAFT_MODEL", "claude-muse-spark-1.3").strip()
+MODEL = _setting("OFFLOAD_MODEL", "SPARK_DRAFT_MODEL", "claude-subq-savant-1.4-free").strip()
 MODEL_CONFIGURED = bool(
     os.environ.get("OFFLOAD_MODEL", "").strip()
     or os.environ.get("SPARK_DRAFT_MODEL", "").strip()
