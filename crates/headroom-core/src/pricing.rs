@@ -290,6 +290,18 @@ static TABLE: &[(&str, ModelPricing)] = &[
         per_1m(0.0, 0.0, Some(0.0), Some(0.0)),
     ),
     ("glm-5.3-flash-free", per_1m(0.0, 0.0, Some(0.0), Some(0.0))),
+    // ---- Fireworks AI serverless (paid account) ----
+    // Vendored LiteLLM catalog, fireworks_ai/* entries (USD per 1M): GLM-5.3
+    // $1.40/$4.40, cache read $0.26; DeepSeek-V4.1 Flash $0.22/$0.66, cache
+    // read $0.007. No cache-write price published. Both spellings: the alias
+    // is what a client names, the upstream id is what the request log records.
+    ("claude-fw-glm-5p3", per_1m(1.40, 4.40, Some(0.26), None)),
+    ("glm-5p3", per_1m(1.40, 4.40, Some(0.26), None)),
+    (
+        "claude-fw-deepseek-v4p1-flash",
+        per_1m(0.22, 0.66, Some(0.007), None),
+    ),
+    ("deepseek-v4p1-flash", per_1m(0.22, 0.66, Some(0.007), None)),
     // ---- OpenAI (cache_write not published → None) ----
     ("gpt-5-mini", per_1m(0.25, 2.0, Some(0.025), None)),
     ("gpt-5-nano", per_1m(0.05, 0.4, Some(0.005), None)),

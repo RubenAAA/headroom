@@ -93,6 +93,13 @@ export HEADROOM_MODEL_ROUTES='[{"name": "no-tools->glm", "require_no_tools": tru
 # about 2s with Zen's message.
 export HEADROOM_RETRY_ZEN_HOLD=false
 
+# The Fireworks key lives in a private env file, never here. Guarded because
+# the launcher sources this file under `set -e`: on a machine without a
+# Fireworks account, an unguarded source would abort every launch.
+if [ -r "$HOME/.config/headroom/fireworks.env" ]; then
+  source "$HOME/.config/headroom/fireworks.env"
+fi
+
 # How long a routed target is skipped after a turn had to fall back to the
 # client's own model, in seconds. Default 300, `0` disables the skip so every
 # turn re-probes the routed upstream. A rerouted turn whose upstream answers
@@ -643,6 +650,16 @@ HEADROOM_FLAGS=(
   # the old /zen/v1 path answered every free model 429 "Rate limit exceeded"
   # from every exit on 2026-10-18 while the new path served them all.
   --extra-model-route claude-glm-5.3-flash=https://opencode.ai/inference/openai/v1:chat:glm-5.3-flash-free:auth=none
+
+  # Fireworks AI (nexus account). OpenAI-compatible chat completions, so the
+  # `:chat:` shape with the base ending in /v1: the proxy appends
+  # /chat/completions. Fireworks does not serve the Responses API, so `:openai:`
+  # would 404. The key comes from FIREWORKS_API_KEY, exported by
+  # ~/.config/headroom/fireworks.env (sourced at the top of this file);
+  # `:auth=` names the variable, never the token. Upstream ids as listed by
+  # `GET https://api.fireworks.ai/inference/v1/models`.
+  --extra-model-route "claude-fw-glm-5p3=https://api.fireworks.ai/inference/v1:chat:accounts/fireworks/models/glm-5p3:auth=FIREWORKS_API_KEY"
+  --extra-model-route "claude-fw-deepseek-v4p1-flash=https://api.fireworks.ai/inference/v1:chat:accounts/fireworks/models/deepseek-v4p1-flash-1214:auth=FIREWORKS_API_KEY"
 
   # Weaker, faster sibling for the spinner sidecar was 1.2 (~250 tokens
   # vs 1.3's ~500-1000, measured 2026-09-06) until Zen retired

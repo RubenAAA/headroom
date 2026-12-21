@@ -20,6 +20,8 @@ the proxy; the session, tools, and cache stay intact.
 | `claude-union-alpha` | Union Alpha Free | OpenCode Zen, Anthropic Messages | — |
 | `claude-deepseek-v4.1-flash` | DeepSeek V4.1 Flash 1214 | OpenCode Go subscription | `deepseek`, `deepseek-explore` |
 | `claude-subq-savant-1.4-free` | SubQ Savant 1.4 Free | OpenCode Go subscription | `savant`, `savant-explore` |
+| `claude-fw-glm-5p3` | GLM-5.3 | Fireworks AI (paid account) | — |
+| `claude-fw-deepseek-v4p1-flash` | DeepSeek V4.1 Flash 1214 | Fireworks AI (paid account) | — |
 
 Anthropic model IDs supported by Claude Code pass through to Anthropic unchanged;
 that set follows Claude Code and Anthropic's current model catalog, rather than a
@@ -49,6 +51,9 @@ Notes:
   is rate-limited. Savant draws on no Go allowance and keeps working then.
 - Union Alpha uses Zen's Anthropic Messages endpoint with the
   `OPENCODE_API_KEY` environment variable. Its upstream model ID is `union-alpha`.
+- Fireworks AI serves GLM-5.3 and DeepSeek V4.1 Flash 1214 over OpenAI-compatible
+  Chat Completions (`:chat:`), keyed by `FIREWORKS_API_KEY` from
+  `~/.config/headroom/fireworks.env` (sourced by the flags file when present).
 - `/models` shows which of these this machine can use right now, read from
   `curl -s localhost:8787/models-status`. A name one or two letters off an
   alias (`calude-muse-spark-1.3`) fails with that list instead of reaching

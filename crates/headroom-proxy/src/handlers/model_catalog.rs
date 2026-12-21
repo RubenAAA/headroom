@@ -116,6 +116,25 @@ const MODEL_META: &[(&str, ModelMeta)] = &[
             max_output: 32_000,
         },
     ),
+    // Fireworks AI serverless. Context window from `GET /inference/v1/models`
+    // (context_length); output limit from the vendored LiteLLM catalog
+    // (fireworks_ai/* entries).
+    (
+        "glm-5p3",
+        ModelMeta {
+            label: "fw-glm",
+            context_window: 1_048_576,
+            max_output: 128_000,
+        },
+    ),
+    (
+        "deepseek-v4p1",
+        ModelMeta {
+            label: "fw-deepseek",
+            context_window: 1_048_576,
+            max_output: 393_216,
+        },
+    ),
     // models.dev's OpenAI entries for the GPT-5.6 and GPT-6 lines.
     (
         "gpt-5.6",
