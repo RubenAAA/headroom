@@ -63,7 +63,9 @@ Notes:
 - `/models` shows which of these this machine can use right now, read from
   `curl -s localhost:8787/models-status`. `connected` means the credentials are
   in place, not that the upstream answers; a row also carries `last_turn` (its
-  error, when it failed) once the proxy has seen a turn on that model. A name
+  error, when it failed) once the proxy has logged a turn on that model. A
+  refusal before a turn completes is not logged, so a refused model can still
+  show no `last_turn`. A name
   one or two letters off an alias (`calude-muse-spark-1.3`) fails with that
   list instead of reaching Anthropic as an unknown model.
 - When delegating from Claude Code, invoke the subagent without the `model`
