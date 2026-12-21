@@ -482,7 +482,10 @@ impl TransformComparator for DiffCompressorComparator {
                 .map(|v| v as usize)
                 .unwrap_or(50),
             // Rust-only knob; Python fixtures don't carry this field. The
-            // 0.8 default reproduces Python's hardcoded 20%-savings gate.
+            // 0.8 default reproduces the Python hardcoded 20%-savings gate
+            // these mirrored fixtures were recorded with. Upstream now
+            // passes 1.0 (every cut carries a marker) and its newer fixtures
+            // record the unmarked cases; when the mirror advances, follow it.
             min_compression_ratio_for_ccr: config
                 .get("min_compression_ratio_for_ccr")
                 .and_then(|v| v.as_f64())

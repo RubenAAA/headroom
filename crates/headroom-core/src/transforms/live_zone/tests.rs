@@ -1266,3 +1266,65 @@ fn tokens_saved_saturates_when_compressed_exceeds_original() {
     }]);
     assert_eq!(m.tokens_saved(), 0);
 }
+
+// ─── Compressor-advertised CCR keys ───────────────────────────────
+
+/// A diff compressor emits its own `Retrieve full diff: hash=` marker. That
+/// key must resolve through the same CCR store as the `<<ccr:HASH>>` marker,
+/// or the model is pointed at a hash it cannot fetch (upstream `ca8455036`).
+#[test]
+fn compressor_advertised_ccr_key_is_persisted_alongside_the_marker() {
+    let mut diff = String::from(
+        "diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1,60 +1,60 @@\n",
+    );
+    for i in 0..60 {
+        diff.push_str(&format!("-old_dependency_{i} = \"1.0.{i}\"\n"));
+        diff.push_str(&format!("+new_dependency_{i} = \"2.0.{i}\"\n"));
+    }
+    let b = tool_result_body("Bash", &diff);
+    let store = crate::ccr::InMemoryCcrStore::new();
+    let config = DispatchConfig::default();
+    let out = compress_anthropic_live_zone_with_ccr(
+        &b,
+        0,
+        AuthMode::Payg,
+        DEFAULT_MODEL,
+        Some(&store),
+        &config,
+    )
+    .unwrap();
+
+    let raw = outcome_bytes(&out)
+        .unwrap_or_else(|| panic!("not compressed: {:?}", outcome_block_actions(&out)));
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    let content = v["messages"][1]["content"][0]["content"]
+        .as_str()
+        .expect("tool_result content stays a string")
+        .to_string();
+
+    let advertised = content
+        .split("Retrieve full diff: hash=")
+        .nth(1)
+        .expect("the diff's own retrieval instruction")
+        .chars()
+        .take(24)
+        .collect::<String>();
+    let marker = content
+        .split("<<ccr:")
+        .nth(1)
+        .expect("the live-zone CCR marker")
+        .chars()
+        .take(24)
+        .collect::<String>();
+
+    assert_eq!(
+        store.get(&advertised).as_deref(),
+        Some(diff.as_str()),
+        "the advertised full-diff hash must resolve to the original diff"
+    );
+    assert_eq!(
+        store.get(&marker).as_deref(),
+        Some(diff.as_str()),
+        "the <<ccr>> marker must resolve to the original diff"
+    );
+}
