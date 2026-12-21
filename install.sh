@@ -731,6 +731,9 @@ const WANT = [
   // HEADROOM_SCRUB_BASH=0 skips the Bash leg for deliberate token archaeology.
   ["PreToolUse",       "Write|Edit|MultiEdit", "scrub-placeholders.sh", 5],
   ["PreToolUse",       "Bash",                "scrub-placeholders.sh", 5],
+  // Skill arguments (a path, an id) can carry a pasted token too, and the
+  // hook has a Skill-specific hint for it.
+  ["PreToolUse",       "Skill",               "scrub-placeholders.sh", 5],
   // Blocks commands that would dump credentials into the transcript. Bash
   // only: it reads the command line, and there is nothing to check on a write.
   ["PreToolUse",       "Bash",                "scrub-secrets.sh",  5],
