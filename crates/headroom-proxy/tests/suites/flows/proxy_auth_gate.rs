@@ -257,3 +257,44 @@ async fn a_websocket_upgrade_is_gated_too() {
         .expect("response");
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+/// A loopback peer whose `Host` names something else is the shape of a
+/// browser page pointed at 127.0.0.1: not exempt. Without a configured token
+/// it is refused; with one it must present it.
+#[tokio::test]
+async fn a_loopback_peer_under_a_foreign_host_is_not_exempt() {
+    let request = |token: Option<&str>| {
+        let mut req = Request::builder()
+            .uri("/v1/messages")
+            .method("GET")
+            .header("host", "evil.example")
+            .body(Body::empty())
+            .expect("request");
+        if let Some(token) = token {
+            req.headers_mut().insert(
+                "x-headroom-proxy-token",
+                token.parse().expect("header value"),
+            );
+        }
+        req.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:51234".parse::<SocketAddr>().expect("addr"),
+        ));
+        req
+    };
+
+    let resp = app_with_token(None)
+        .oneshot(request(None))
+        .await
+        .expect("response");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = app_with_token(Some("s3cret"))
+        .oneshot(request(None))
+        .await
+        .expect("response");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let resp = app_with_token(Some("s3cret"))
+        .oneshot(request(Some("s3cret")))
+        .await
+        .expect("response");
+    assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
+}

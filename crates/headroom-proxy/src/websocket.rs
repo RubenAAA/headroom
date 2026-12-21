@@ -68,7 +68,7 @@ pub async fn ws_handler(
     } else {
         headroom_core::auth_mode::AuthMode::Payg
     };
-    let forward_headers = build_forward_request_headers(
+    let mut forward_headers = build_forward_request_headers(
         req.headers(),
         client_addr.ip(),
         "http",
@@ -76,6 +76,23 @@ pub async fn ws_handler(
         &request_id,
         strip_internal_ws,
         ws_auth_mode,
+    );
+    // Same relay rules as the HTTP path: never carry a non-local caller
+    // upstream under a loopback Host, mark it remote, and hand the proof
+    // only to the Python upstream.
+    let outgoing_host = forward_headers.get(http::header::HOST).cloned();
+    if let Some(host) = crate::proxy_auth::host_override_for_non_local(
+        outgoing_host.as_ref(),
+        &state.config.upstream,
+        state.config.python_upstream,
+    ) {
+        forward_headers.insert(http::header::HOST, host);
+    }
+    crate::proxy_auth::insert_relay_identity(
+        &mut forward_headers,
+        req.extensions(),
+        &state.config.upstream,
+        state.config.python_upstream,
     );
     // Sec-WebSocket-Protocol must be propagated for subprotocol negotiation.
     let subprotocols: Option<String> = req

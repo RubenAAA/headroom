@@ -123,6 +123,13 @@ Options:
       --no-rewrite-host
           Convenience flag matching the spec; sets rewrite_host=false when present
 
+      --python-upstream <PYTHON_UPSTREAM>
+          The upstream is the Headroom Python proxy on this machine. Non-local callers are then relayed under `Host: headroom-remote.invalid` even with `--no-rewrite-host`, and callers that presented the proxy token carry `X-Headroom-Front-Proof` (only to a loopback upstream). Leave it off for any other upstream: a generic backend then keeps the caller's public `Host` under `--no-rewrite-host` and never sees the proof
+          
+          [env: HEADROOM_PROXY_PYTHON_UPSTREAM=]
+          [default: false]
+          [possible values: true, false]
+
       --graceful-shutdown-timeout <GRACEFUL_SHUTDOWN_TIMEOUT>
           Maximum time to wait for in-flight requests to finish on shutdown
           

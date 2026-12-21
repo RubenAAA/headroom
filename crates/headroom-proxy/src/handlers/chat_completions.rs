@@ -44,7 +44,7 @@
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
-use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
+use axum::http::{Extensions, HeaderMap, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use serde_json::{Value, json};
@@ -155,6 +155,7 @@ pub async fn handle_chat_completions(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    extensions: Extensions,
     body: Bytes,
 ) -> Response {
     // Compatibility shim: GPT-5 / o-series chat models reject the legacy
@@ -189,7 +190,7 @@ pub async fn handle_chat_completions(
     );
     let (body, seam) = gate.seam_bytes(body);
 
-    let response = forward_chat(state, client_addr, method, uri, headers, body).await;
+    let response = forward_chat(state, client_addr, method, uri, headers, extensions, body).await;
     crate::redact::restore_response(seam, response)
 }
 
@@ -214,6 +215,7 @@ async fn forward_chat(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    extensions: Extensions,
     body: Bytes,
 ) -> Response {
     let parsed: Option<Value> = serde_json::from_slice(&body).ok();
@@ -271,14 +273,25 @@ async fn forward_chat(
                 &model,
                 route,
                 InboundShape::Chat,
+                extensions,
             )
             .await
         }
         _ => match route {
             Some(target) => {
-                forward_openai_route(state, client_addr, method, uri, headers, body, &target).await
+                forward_openai_route(
+                    state,
+                    client_addr,
+                    method,
+                    uri,
+                    headers,
+                    extensions,
+                    body,
+                    &target,
+                )
+                .await
             }
-            None => forward_plain(state, client_addr, method, uri, headers, body).await,
+            None => forward_plain(state, client_addr, method, uri, headers, extensions, body).await,
         },
     }
 }
@@ -303,9 +316,10 @@ async fn forward_plain(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    extensions: Extensions,
     body: Bytes,
 ) -> Response {
-    let req = match build_request(method, uri, headers, body) {
+    let req = match build_request(method, uri, headers, extensions, body) {
         Ok(req) => req,
         Err(response) => return response,
     };
@@ -319,12 +333,14 @@ async fn forward_plain(
 ///
 /// Shared with the `/v1/responses` handler: the route decision is about the
 /// upstream, not the inbound OpenAI shape.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_openai_route(
     state: AppState,
     client_addr: SocketAddr,
     method: Method,
     uri: Uri,
     mut headers: HeaderMap,
+    extensions: Extensions,
     mut body: Bytes,
     target: &RouteTarget,
 ) -> Response {
@@ -363,7 +379,7 @@ pub(crate) async fn forward_openai_route(
         &target.upstream,
         &uri,
     );
-    let mut req = match build_request(method, uri, headers, body) {
+    let mut req = match build_request(method, uri, headers, extensions, body) {
         Ok(req) => req,
         Err(response) => return response,
     };
@@ -407,6 +423,7 @@ pub(crate) async fn forward_as_anthropic(
     model: &str,
     route: Option<RouteTarget>,
     shape: InboundShape,
+    extensions: Extensions,
 ) -> Response {
     let include_usage = match shape {
         InboundShape::Chat => parsed
@@ -452,7 +469,7 @@ pub(crate) async fn forward_as_anthropic(
 
     let body = serde_json::to_vec(&anthropic).unwrap_or_default();
     let uri = Uri::from_static("/v1/messages");
-    let mut req = match build_request(method, uri, headers, Bytes::from(body)) {
+    let mut req = match build_request(method, uri, headers, extensions, Bytes::from(body)) {
         Ok(req) => req,
         Err(response) => return response,
     };
@@ -565,11 +582,15 @@ fn build_request(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    extensions: Extensions,
     body: Bytes,
 ) -> Result<Request<Body>, Response> {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(hs) = builder.headers_mut() {
         *hs = headers;
+    }
+    if let Some(ext) = builder.extensions_mut() {
+        *ext = extensions;
     }
     builder.body(Body::from(body)).map_err(|e| {
         tracing::error!(

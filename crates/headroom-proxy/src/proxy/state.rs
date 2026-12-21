@@ -26,6 +26,11 @@ use super::*;
 pub struct AppState {
     pub config: Arc<Config>,
     pub client: reqwest::Client,
+    /// Same settings as `client`, but never through an outbound proxy
+    /// (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, system settings). Every
+    /// request carrying the front relay proof goes through it, so the proof
+    /// reaches the configured Python upstream directly or not at all.
+    pub relay_client: reqwest::Client,
     /// Optional per-stream Zen transports. These are never used for the main
     /// Claude route or routed Codex/OpenAI calls.
     pub(crate) zen_egresses: Option<Arc<ProviderEgressPool>>,
@@ -758,6 +763,12 @@ impl AppState {
         // built. Idempotent; see `crate::tls`.
         crate::tls::install_process_crypto_provider();
         let client = Self::build_upstream_client(&config)?;
+        // The relay proof is a bearer-equivalent credential for the Python
+        // upstream: an outbound proxy must never see it.
+        let relay_client = upstream_client_builder(&config)
+            .no_proxy()
+            .build()
+            .map_err(ProxyError::Upstream)?;
         let zen_egresses = Self::build_zen_egresses(&config)?;
         let default_egress_id = provider_egress_id(config.http_proxy.as_deref());
         // Runtime clients retain their proxy config internally. Do not keep
@@ -896,6 +907,7 @@ impl AppState {
         Ok(Self {
             config: Arc::new(config),
             client,
+            relay_client,
             zen_egresses: zen_egresses.map(Arc::new),
             default_egress_id,
             caller_clients: Arc::new(Mutex::new(lru::LruCache::new(

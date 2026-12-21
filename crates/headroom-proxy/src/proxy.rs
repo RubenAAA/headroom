@@ -355,6 +355,32 @@ pub(crate) async fn forward_http(
             auth_mode,
         );
 
+    // A caller the inbound gate marked non-local must not reach the upstream
+    // looking local: never under a loopback Host, and, for the Python proxy,
+    // under a reserved name it knows is remote. The relay proof (when the
+    // caller presented the token) travels only to that Python upstream.
+    let outgoing_host = outgoing_headers.get(http::header::HOST).cloned();
+    if let Some(host) = crate::proxy_auth::host_override_for_non_local(
+        outgoing_host.as_ref(),
+        &selected_upstream.base,
+        state.config.python_upstream,
+    ) {
+        outgoing_headers.insert(http::header::HOST, host);
+    }
+    crate::proxy_auth::insert_relay_identity(
+        &mut outgoing_headers,
+        req.extensions(),
+        &selected_upstream.base,
+        state.config.python_upstream,
+    );
+    // The proof only ever travels straight to the configured upstream: an
+    // outbound proxy from the environment would be one more party holding it.
+    let upstream_client = if outgoing_headers.contains_key(crate::proxy_auth::RELAY_PROOF_HEADER) {
+        state.relay_client.clone()
+    } else {
+        upstream_client
+    };
+
     // ─── COMPRESSION GATE ──────────────────────────────────────────────
     //
     // PR-A1 lockdown (per `docs/notes/realignment/03-phase-A-lockdown.md`): the
