@@ -5,7 +5,7 @@ each, through a fixed task suite — and says whether a bad turn was the
 model's fault or the proxy's.
 
 ```bash
-scripts/bench/run-bench.sh --models sonnet,spark,codex-sol,grok-high --tasks T0,T1,T2
+scripts/bench/run-bench.sh --models sonnet,savant,codex-sol,grok-high --tasks T0,T1,T2
 tmux attach -t hrbench-<run>
 scripts/bench/bench-report.sh <run>
 tmux kill-session -t hrbench-<run>

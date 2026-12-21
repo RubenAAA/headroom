@@ -9,8 +9,8 @@
 # failure class.
 #
 # Usage:
-#   scripts/bench/run-bench.sh --models spark,codex-sol,grok-high --tasks T0,T1,T2
-#   scripts/bench/run-bench.sh --models spark --tasks T4 --no-observer
+#   scripts/bench/run-bench.sh --models savant,codex-sol,grok-high --tasks T0,T1,T2
+#   scripts/bench/run-bench.sh --models savant --tasks T4 --no-observer
 #
 # Attach with:  tmux attach -t hrbench-<run>
 # Tear down:    tmux kill-session -t hrbench-<run>
@@ -23,7 +23,7 @@ source "$HERE/lib.sh"
 # shellcheck source=tasks.sh
 source "$HERE/tasks.sh"
 
-MODELS="sonnet,spark,codex-sol,grok-high"
+MODELS="sonnet,savant,codex-sol,grok-high"
 TASKS="T0,T1,T2"
 RUN="$(date -u +%m%d-%H%M)"
 OBSERVER=1
