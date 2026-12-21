@@ -311,6 +311,9 @@ static TABLE: &[(&str, ModelPricing)] = &[
     ("gpt-6-astra", per_1m(10.0, 50.0, Some(1.0), None)),
     ("gpt-6-sol", per_1m(2.0, 10.0, Some(0.2), None)),
     ("gpt-6-luna", per_1m(0.10, 0.50, Some(0.01), None)),
+    // GPT-6.3 Astra, verified 2026-12-21: $8/$40 with $0.40 cache reads and
+    // $10 cache writes (OpenAI's page; unchanged from 6.2).
+    ("gpt-6.3-astra", per_1m(8.0, 40.0, Some(0.40), Some(10.0))),
     ("gpt-4o-mini", per_1m(0.15, 0.60, Some(0.075), None)),
     ("gpt-4o", per_1m(2.5, 10.0, Some(1.25), None)),
     ("gpt-4.1-nano", per_1m(0.10, 0.40, Some(0.025), None)),

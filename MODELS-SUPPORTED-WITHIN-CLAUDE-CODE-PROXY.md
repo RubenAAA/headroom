@@ -9,6 +9,9 @@ the proxy; the session, tools, and cache stay intact.
 | `claude-codex-5.6-luna` | GPT-5.6 luna | OpenAI | `codex-luna` |
 | `claude-codex-5.6-terra` | GPT-5.6 terra | OpenAI | `codex-terra` |
 | `claude-codex-6-astra` | GPT-6 astra | OpenAI | `codex-6-astra` |
+| `claude-codex-6.3-astra` | GPT-6.3 astra | OpenAI | `codex-6.3-astra` |
+| `claude-codex-6.2-sol` | GPT-6.2 sol | OpenAI | — |
+| `claude-codex-6.1-terra` | GPT-6.1 terra | OpenAI | — |
 | `claude-codex-6-sol` | GPT-6 sol | OpenAI | `codex-6-sol` |
 | `claude-codex-6-luna` | GPT-6 luna | OpenAI | `codex-6-luna` |
 | `claude-grok-4.6-high` | Grok 4.6 | Cursor subscription | `grok-high` |
@@ -29,7 +32,7 @@ fixed list of proxy aliases.
 
 Notes:
 
-- Codex aliases translate to the matching `gpt-5.6-*` or `gpt-6-*` model on
+- Codex aliases translate to the matching `gpt-5.6-*` or `gpt-6*` model on
   the OpenAI route (`contrib/headroom-flags.sh` `--extra-model-route` lines).
 - Grok aliases ride the Cursor subscription; there is also a
   `claude-grok-4.6` template alias taking an effort suffix.

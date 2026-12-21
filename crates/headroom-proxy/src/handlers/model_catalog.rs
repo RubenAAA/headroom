@@ -9,7 +9,9 @@
 //! Code shows that as "model not found" with no hint of the names that do
 //! exist. The guard answers 400 instead, whose message Claude Code prints
 //! as written, in `/model` and on a turn alike. `GET /model-context` uses
-//! [`meta_for`] to label the statusline's context segment.
+//! [`meta_for`] to label the statusline's context segment, and `GET
+//! /v1/models` uses [`route_meta`] to carry the limits to clients that
+//! configure them (`headroom wrap opencode`).
 //!
 //! [`MODEL_META`] is the one home for per-model quality-of-life metadata.
 //! Adding a model means adding an entry there, not editing the statusline
@@ -156,7 +158,16 @@ const MODEL_META: &[(&str, ModelMeta)] = &[
             max_output: Some(131_072),
         },
     ),
-    // models.dev's OpenAI entries for the GPT-5.6 and GPT-6 lines.
+    // models.dev's OpenAI entries for the GPT-5.6 and GPT-6 lines. The 6.3
+    // entry comes first: "gpt-6" would otherwise swallow it.
+    (
+        "gpt-6.3",
+        ModelMeta {
+            label: "codex",
+            context_window: 1_050_000,
+            max_output: Some(128_000),
+        },
+    ),
     (
         "gpt-5.6",
         ModelMeta {

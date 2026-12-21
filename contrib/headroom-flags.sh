@@ -577,6 +577,16 @@ HEADROOM_FLAGS=(
   --extra-model-route claude-codex-6-astra=https://api.openai.com/:translate:gpt-6-astra
   --extra-model-route claude-codex-6-sol=https://api.openai.com/:translate:gpt-6-sol
   --extra-model-route claude-codex-6-luna=https://api.openai.com/:translate:gpt-6-luna
+  # Current Codex lineup (2026-12-21, developers.openai.com/codex/models):
+  # 6.3 Astra is the latest and the recommended pick (Astra runs a 3x usage
+  # promotion), 6.2 Sol the everyday one, 6.1 Terra the fast one, and Luna
+  # (`claude-codex-6-luna` above) the efficient one for menial high-volume
+  # tasks. All probed through this proxy with the Codex login before being
+  # added. The 5.6 Sol/Terra routes above are retired from Codex's picker
+  # but still answered by the API.
+  --extra-model-route claude-codex-6.3-astra=https://api.openai.com/:translate:gpt-6.3-astra
+  --extra-model-route claude-codex-6.2-sol=https://api.openai.com/:translate:gpt-6.2-sol
+  --extra-model-route claude-codex-6.1-terra=https://api.openai.com/:translate:gpt-6.1-terra
   # Points at a Codex CLI auth.json; drop the line if you don't use Codex.
   # install.sh rewrites the path to whichever ~/.codex*/auth.json it finds.
   # NOTE: `codex` CLI with CODEX_HOME unset reads $HOME/.codex/auth.json
