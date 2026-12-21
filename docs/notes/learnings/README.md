@@ -7,6 +7,9 @@ retests), with status in the file.
 Measurement-led files (`recache-*`, `savings-*`, `proxy-*`) scope every
 number to its window; do not quote across windows.
 
+The list below is a curated shortlist, not the whole directory: every `.md`
+file here is a finding, with its own title, claim and evidence window.
+
 - [`auto-mode-verdict-lost-on-held-memory-turn.md`](auto-mode-verdict-lost-on-held-memory-turn.md):
   a turn mixing a proxy memory call with a client call lost auto mode's
   `safeguard_results` when the stream was rebuilt, so Claude Code fell back
