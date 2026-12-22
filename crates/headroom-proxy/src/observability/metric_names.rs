@@ -354,6 +354,12 @@ pub const METRIC_PROXY_UPSTREAM_REJECTIONS_TOTAL_HELP: &str = "Non-2xx responses
      is costlier than any cache miss. 429 is kept separate by its label \
      because rate limiting is the provider throttling a healthy proxy.";
 
+// ---------- proxy_observer_total ----------
+
+pub const METRIC_PROXY_OBSERVER_TOTAL: &str = "proxy_observer_total";
+pub const METRIC_PROXY_OBSERVER_TOTAL_HELP: &str = "Background observer events: checks started and finished, checks lost by reason, \
+and what became of each note.";
+
 // ---------- proxy_sidecar_total ----------
 
 pub const METRIC_PROXY_SIDECAR_TOTAL: &str = "proxy_sidecar_total";

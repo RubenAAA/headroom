@@ -306,6 +306,8 @@ pub(crate) struct StreamTranslator {
     /// which also stops frame processing: ordinary frames (notably the
     /// trailing `[DONE]`, which still books the outcome) must keep flowing.
     terminal_emitted: bool,
+    /// A Chat Completions chunk carried `finish_reason`: the turn completed.
+    chat_finished: bool,
     /// Identity of the reasoning item currently streaming, assembled from the
     /// `output_item.added`/`.done` pair that describes it.
     pending_reasoning: PendingReasoning,
@@ -488,6 +490,7 @@ impl StreamTranslator {
             saw_thinking_text: false,
             terminated: false,
             terminal_emitted: false,
+            chat_finished: false,
             pending_reasoning: PendingReasoning::default(),
             codex_limits: None,
             codex_rate_limits_seen: false,
@@ -883,6 +886,12 @@ impl StreamTranslator {
                 // evicted from the LRU unclassified, so routed turns never
                 // reached the cache-health counters at all.
                 self.complete_usage_observation(usage.as_ref());
+                // Chat Completions has no `response.completed`, so this is
+                // where its parked replay prefix is committed. Here and not at
+                // `finish_reason`: the usage chunk may follow it.
+                if self.chat_finished {
+                    self.complete_replay(usage.as_ref());
+                }
             }
             if data.trim() == "[DONE]" && self.open.is_some() {
                 self.log_done_with_open_block();
@@ -1002,6 +1011,7 @@ impl StreamTranslator {
         }
 
         if let Some(reason) = finish_reason {
+            self.chat_finished = true;
             self.close_block_final(&mut events);
 
             let stop_reason = match reason {

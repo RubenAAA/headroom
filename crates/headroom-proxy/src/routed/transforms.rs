@@ -1000,6 +1000,7 @@ pub(crate) fn apply_compression_and_replay(
     headers: &HeaderMap,
     request_id: &str,
     session_key: &str,
+    tail_note: Option<&str>,
 ) -> CompressionReport {
     let mut report = CompressionReport::default();
 
@@ -1017,6 +1018,7 @@ pub(crate) fn apply_compression_and_replay(
     // Nothing to do at all: no compression and no replay. Skip the
     // serialize/reparse round trip entirely so the flags-off path stays free.
     if !decision.should_compress && !state.config.prefix_replay {
+        append_tail_note(parsed, tail_note);
         return report;
     }
 
@@ -1029,6 +1031,7 @@ pub(crate) fn apply_compression_and_replay(
                 error = %e,
                 "could not serialize routed body; skipping compression and replay"
             );
+            append_tail_note(parsed, tail_note);
             return report;
         }
     };
@@ -1051,6 +1054,18 @@ pub(crate) fn apply_compression_and_replay(
         request_id,
         &mut report,
     );
+    // After the snapshot, so replay does not mistake the note for a change in
+    // the client's history, and before it parks what was forwarded.
+    let body = match tail_note {
+        Some(_) => match serde_json::from_slice::<Value>(&body) {
+            Ok(mut value) => {
+                append_tail_note(&mut value, tail_note);
+                serde_json::to_vec(&value).map_or(body, bytes::Bytes::from)
+            }
+            Err(_) => body,
+        },
+        None => body,
+    };
 
     let body = match replay_original_messages {
         Some(original_messages) => {
@@ -1077,6 +1092,12 @@ pub(crate) fn apply_compression_and_replay(
     reparse_compressed_body(&body, parsed, request_id, &mut report);
 
     report
+}
+
+fn append_tail_note(parsed: &mut Value, note: Option<&str>) {
+    if let Some(note) = note {
+        crate::observer::append_to_latest_user_tail(parsed, note);
+    }
 }
 
 #[cfg(test)]
@@ -1108,8 +1129,14 @@ mod routed_request_tests {
         });
         let mut body = conversation("hello");
         let before = body.clone();
-        let report =
-            apply_compression_and_replay(&state, &mut body, &HeaderMap::new(), "req-1", "sess-1");
+        let report = apply_compression_and_replay(
+            &state,
+            &mut body,
+            &HeaderMap::new(),
+            "req-1",
+            "sess-1",
+            None,
+        );
         assert_eq!(body, before, "body must forward byte-equal");
         assert_eq!(report.tokens_saved, 0);
         assert!(!report.replay_parked);
@@ -1127,7 +1154,8 @@ mod routed_request_tests {
         headers.insert("x-headroom-bypass", HeaderValue::from_static("true"));
         let mut body = conversation("hello");
         let before = body.clone();
-        let report = apply_compression_and_replay(&state, &mut body, &headers, "req-2", "sess-2");
+        let report =
+            apply_compression_and_replay(&state, &mut body, &headers, "req-2", "sess-2", None);
         assert_eq!(body, before);
         assert!(report.transforms_applied.is_empty());
     }
@@ -1160,7 +1188,8 @@ mod routed_request_tests {
 
         let mut turn1 = conversation_with_cache_markers(0);
         let raw1 = turn1["messages"].as_array().unwrap().clone();
-        let r1 = apply_compression_and_replay(&state, &mut turn1, &headers, "req-a", "sess-x");
+        let r1 =
+            apply_compression_and_replay(&state, &mut turn1, &headers, "req-a", "sess-x", None);
         assert!(r1.replay_parked, "turn one must park for turn two");
         let forwarded1 = turn1["messages"].as_array().unwrap().clone();
         assert_ne!(
@@ -1176,7 +1205,7 @@ mod routed_request_tests {
             .as_array_mut()
             .unwrap()
             .push(json!({"role": "assistant", "content": [{"type": "text", "text": "third"}]}));
-        apply_compression_and_replay(&state, &mut turn2, &headers, "req-b", "sess-x");
+        apply_compression_and_replay(&state, &mut turn2, &headers, "req-b", "sess-x", None);
 
         let forwarded2 = turn2["messages"].as_array().unwrap();
         assert_eq!(
@@ -1235,14 +1264,14 @@ mod routed_request_tests {
         let headers = HeaderMap::new();
 
         let mut turn1 = conversation_with_cache_markers(0);
-        apply_compression_and_replay(&state, &mut turn1, &headers, "req-a", "sess-y");
+        apply_compression_and_replay(&state, &mut turn1, &headers, "req-a", "sess-y", None);
         state.replay_store.complete("req-a", 1_000, 0);
 
         // Rewrite history rather than appending to it.
         let mut turn2 = conversation_with_cache_markers(0);
         turn2["messages"][0]["content"][0]["text"] = json!("a different first turn");
         let expected_tail = turn2["messages"][0].clone();
-        apply_compression_and_replay(&state, &mut turn2, &headers, "req-b", "sess-y");
+        apply_compression_and_replay(&state, &mut turn2, &headers, "req-b", "sess-y", None);
 
         assert_eq!(
             turn2["messages"][0]["content"][0]["text"], expected_tail["content"][0]["text"],
@@ -1584,8 +1613,14 @@ mod routed_request_tests {
             }]
         });
         let before = serde_json::to_string(&body).unwrap().len();
-        let report =
-            apply_compression_and_replay(&state, &mut body, &HeaderMap::new(), "req-c", "sess-c");
+        let report = apply_compression_and_replay(
+            &state,
+            &mut body,
+            &HeaderMap::new(),
+            "req-c",
+            "sess-c",
+            None,
+        );
         let after = serde_json::to_string(&body).unwrap().len();
         assert!(
             report.tokens_saved > 0,
@@ -1635,12 +1670,12 @@ mod routed_request_tests {
         });
         let headers = HeaderMap::new();
         let mut a = conversation("session a");
-        apply_compression_and_replay(&state, &mut a, &headers, "req-a", "sess-a");
+        apply_compression_and_replay(&state, &mut a, &headers, "req-a", "sess-a", None);
         state.replay_store.complete("req-a", 1_000, 0);
 
         let mut b = conversation("session b");
         let before = b.clone();
-        apply_compression_and_replay(&state, &mut b, &headers, "req-b", "sess-b");
+        apply_compression_and_replay(&state, &mut b, &headers, "req-b", "sess-b", None);
         assert_eq!(
             crate::cache_stabilization::prefix_replay::canonicalize_for_prefix_compare(&b),
             crate::cache_stabilization::prefix_replay::canonicalize_for_prefix_compare(&before),

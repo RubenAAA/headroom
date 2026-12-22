@@ -405,7 +405,7 @@ mod tests {
 
     #[test]
     fn flags_a_claim_without_a_test_call_in_the_turn() {
-        let messages = vec![
+        let messages = [
             json!({"role": "user", "content": "fix the parser"}),
             json!({"role": "assistant", "content": [{"type": "text", "text": "Fixed the parser, all tests pass."}]}),
         ];
@@ -417,7 +417,7 @@ mod tests {
 
     #[test]
     fn a_test_call_in_the_turn_clears_the_claim() {
-        let messages = vec![
+        let messages = [
             json!({"role": "user", "content": "fix the parser"}),
             json!({"role": "assistant", "content": [
                 {"type": "tool_use", "name": "Bash", "input": {"command": "cargo test -p headroom-proxy"}},
@@ -431,7 +431,7 @@ mod tests {
 
     #[test]
     fn a_checkout_or_a_file_read_is_not_verification() {
-        let messages = vec![
+        let messages = [
             json!({"role": "user", "content": "look at it"}),
             json!({"role": "assistant", "content": [
                 {"type": "tool_use", "name": "Bash", "input": {"command": "git checkout main"}},
@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn unverified_is_not_a_verified_claim() {
-        let messages = vec![
+        let messages = [
             json!({"role": "user", "content": "what changed?"}),
             json!({"role": "assistant", "content": [{"type": "text", "text": "The result is still unverified."}]}),
         ];
@@ -463,7 +463,7 @@ mod tests {
 
     #[test]
     fn a_claim_from_an_earlier_turn_is_checked_against_its_own_turn_only() {
-        let messages = vec![
+        let messages = [
             json!({"role": "user", "content": "first task"}),
             json!({"role": "assistant", "content": [{"type": "text", "text": "it works"}]}),
             json!({"role": "user", "content": "second task"}),

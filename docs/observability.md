@@ -193,6 +193,7 @@ window also ships in `/cache-health` under `upstream`.
 | Name | Type | Labels | Purpose |
 |------|------|--------|---------|
 | `proxy_sidecar_total` | Counter | `kind` | Sidecar requests answered on a shrunk request instead of forwarded whole. `describe_action` = Claude Code's spinner line (resends the whole conversation for four words of output); `fallback` = shrunk request failed and went whole after all — should stay near zero. |
+| `proxy_observer_total` | Counter | `kind` | Background observer (`--observer`). Checks: `started`, `finished`, and lost by reason (`timeout`, `http_status`, `upstream_unavailable` (502/503/504, after one immediate retry), `empty_answer`, `response_body`, `bad_request`); `retrying` = that immediate retry; `unparsed` = answered without a `learn:`/`ack:` line. Notes: `injected`, `acknowledged`, `repeat`, `expired`, `dropped`, `forwarded` (to a subagent's parent). |
 
 #### CTX offload, recall, and search (CTX-3/4/5/6)
 
@@ -356,6 +357,30 @@ grep. Field lists are the identifying fields, not the full line.
 | `passthrough_bytes_modified` | WARN | `path`, `bytes`, `request_id` | The cache-safety alarm firing. Pairs with `proxy_passthrough_bytes_modified_total`. |
 | `service_tier_unknown` | WARN | `raw`, `bucket="other"` | Unrecognised `service_tier` bucketed to `other` to bound cardinality. |
 | `metric_recorded` | DEBUG | `metric`, labels, `request_id` | Paired with Bedrock / rate-limit / service-tier / status increments for incident correlation under `RUST_LOG=headroom_proxy::observability=debug`. |
+
+### Observer
+
+`grep '"observer_' ~/headroom-proxy-8788.log`. Every check line carries
+`request_id` (`observer-<turn request id>`, shared with the routed path's
+lines for that call) and `session` (`cc:<session>:<agent>:<agent|bare>`, or
+the proxy's session key for other clients).
+
+| Event | Level | What it says |
+|---|---|---|
+| `observer_check_started` | INFO | `trigger` (`interval`, `error`, `retry`), `step`, `observer_model`, `transcript_chars` |
+| `observer_check_finished` | INFO | `topics`, `severities`, `elapsed_ms`, `queued_ms`, `input_tokens`, `output_tokens` |
+| `observer_check_retrying` | INFO | The upstream was unreachable; one more try |
+| `observer_check_failed` | WARN | `reason`, `elapsed_ms`, `queued_ms`, `will_retry` |
+| `observer_request_failed` | WARN | `status` and the first 300 chars of the upstream error |
+| `observer_answer_unparsed` | WARN | The model ignored the format; `answer_chars` |
+| `observer_note_injected` / `_reattached` | INFO | The note went out; `_reattached` is a client retry |
+| `observer_note_forwarded` / `_dropped` / `_expired` | INFO, WARN, INFO | Sent to the parent; queue overflow; never acknowledged |
+| `observer_repeat_ignored`, `observer_topic_acknowledged` | INFO | Backoff up, backoff reset |
+| `observer_result_discarded` | WARN | The session left the cache while its check ran |
+| `observer_turn_skipped`, `observer_note_not_injected` | DEBUG | Side request; no user tail to carry a note |
+
+`GET /debug/observer-notes` shows totals since start and each session's
+`steps`, `in_flight`, `pending` and recent notes.
 
 ## /cache-health
 

@@ -23,6 +23,10 @@
 //! observer's own request carries [`OBSERVER_MARKER_HEADER`], which stops
 //! it from counting as a step or spawning another check.
 //!
+//! State is keyed by Claude Code's session and agent headers when present, so
+//! it survives a context summary; a subagent's high-severity notes also go to
+//! its parent. Clients without those headers use the proxy's session key.
+//!
 //! Findings are deduplicated by topic and text similarity and remembered
 //! per session. Repeats are treated as ignored suggestions and double the
 //! interval (up to 8x); an `ack:` from a later check resets it.
@@ -61,11 +65,17 @@ const MAX_NOTES_PER_TURN: usize = 2;
 /// Output budget for one observer check.
 const MAX_OUTPUT_TOKENS: u32 = 512;
 /// A check that outlives this is abandoned; it only ever costs the observer.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(45);
+/// Generous on purpose: at 45 s two of three checks on a slow free model died,
+/// and the same model has taken 226 s to answer.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(300);
+/// Pause before the one immediate retry of a check the upstream dropped.
+const UPSTREAM_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Cap on the observer's response body read back from the loopback call.
 const MAX_OBSERVER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// Checks running at once across all sessions.
-const MAX_CONCURRENT_CHECKS: usize = 2;
+/// Each session has at most one in flight, so this bounds sessions; it is
+/// sized so a few slow checks do not hold up everyone else.
+const MAX_CONCURRENT_CHECKS: usize = 8;
 /// Cap on the backoff exponent: 3 doublings, 8x the base interval.
 const MAX_BACKOFF_DOUBLINGS: u32 = 3;
 /// Acknowledged topics remembered per session, for the prompt's
@@ -100,10 +110,19 @@ struct Delivered {
 /// already suggested, and how often suggestions were ignored.
 #[derive(Debug, Default)]
 struct SessionState {
+    /// The state key, for log lines.
+    key: String,
     steps: u64,
     last_message_count: usize,
     last_check_step: u64,
     in_flight: bool,
+    /// The last check failed: run again on the next step.
+    retry_due: bool,
+    /// The one early retry is used up until a check succeeds or it fails too.
+    retried: bool,
+    /// Message count and text of the last injected note. A client retry
+    /// resends the turn without it, so it is appended again.
+    last_injection: Option<(usize, String)>,
     consecutive_ignored: u32,
     pending: Vec<Finding>,
     delivered: Vec<Delivered>,
@@ -135,12 +154,69 @@ impl SessionState {
             return false;
         }
         let gap = self.steps.saturating_sub(self.last_check_step);
-        gap >= u64::from(self.effective_interval(base)) || (important_event && gap >= 2)
+        gap >= u64::from(self.effective_interval(base))
+            || (important_event && gap >= 2)
+            || (self.retry_due && gap >= 1)
+    }
+
+    /// Why [`Self::should_check`] said yes. Read before [`Self::begin_check`].
+    fn trigger(&self, base: u32) -> &'static str {
+        if self.steps.saturating_sub(self.last_check_step)
+            >= u64::from(self.effective_interval(base))
+        {
+            "interval"
+        } else if self.retry_due {
+            "retry"
+        } else {
+            "error"
+        }
     }
 
     fn begin_check(&mut self) {
         self.in_flight = true;
+        self.retry_due = false;
         self.last_check_step = self.steps;
+    }
+
+    /// A lost check earns one retry on the next step; a second loss waits
+    /// out the interval, so a dead model is not called on every step.
+    fn fail_check(&mut self) {
+        self.in_flight = false;
+        self.retry_due = !self.retried;
+        self.retried = self.retry_due;
+    }
+
+    /// Queue a note, dropping the oldest once the queue is full.
+    fn push_pending(&mut self, finding: Finding) {
+        self.pending.push(finding);
+        if self.pending.len() > MAX_PENDING {
+            let dropped = self.pending.remove(0);
+            tracing::warn!(
+                event = "observer_note_dropped",
+                session = %self.key,
+                topic = %dropped.topic,
+                "too many notes waiting; dropped the oldest"
+            );
+            crate::observability::observer::record("dropped");
+        }
+    }
+
+    /// Queue another session's finding unless this one already knows it.
+    fn queue_forwarded(&mut self, finding: Finding) {
+        if self.acknowledged.contains(&finding.topic)
+            || self.delivered.iter().any(|d| d.topic == finding.topic)
+            || self.pending.iter().any(|f| f.topic == finding.topic)
+        {
+            return;
+        }
+        tracing::info!(
+            event = "observer_note_forwarded",
+            session = %self.key,
+            topic = %finding.topic,
+            "subagent note queued for its parent"
+        );
+        crate::observability::observer::record("forwarded");
+        self.push_pending(finding);
     }
 
     /// A delivered note nobody acted on within two intervals is ignored.
@@ -154,6 +230,13 @@ impl SessionState {
         self.delivered.retain(|d| {
             let keep = steps.saturating_sub(d.at_step) <= window;
             if !keep {
+                tracing::info!(
+                    event = "observer_note_expired",
+                    session = %self.key,
+                    topic = %d.topic,
+                    "delivered note was never acknowledged"
+                );
+                crate::observability::observer::record("expired");
                 ignored = ignored.saturating_add(1);
             }
             keep
@@ -167,6 +250,15 @@ impl SessionState {
             .iter()
             .map(|d| (d.topic.clone(), self.steps.saturating_sub(d.at_step)))
             .collect()
+    }
+
+    /// Everything already raised, for the prompt. Waiting notes count: the
+    /// observer never sees its notes in the transcript, so a check started
+    /// before one goes out would otherwise raise it again under a new name.
+    fn suggested_topics(&self) -> Vec<(String, u64)> {
+        let mut topics = self.delivered_topics();
+        topics.extend(self.pending.iter().map(|f| (f.topic.clone(), 0)));
+        topics
     }
 
     fn acknowledged_topics(&self) -> &[String] {
@@ -208,7 +300,12 @@ impl SessionState {
             }
             if self.delivered.len() != before {
                 self.consecutive_ignored = 0;
-                tracing::info!(event = "observer_topic_acknowledged", topic = %ack);
+                crate::observability::observer::record("acknowledged");
+                tracing::info!(
+                    event = "observer_topic_acknowledged",
+                    session = %self.key,
+                    topic = %ack,
+                );
             }
         }
         for finding in output.findings {
@@ -221,16 +318,15 @@ impl SessionState {
                 self.consecutive_ignored = self.consecutive_ignored.saturating_add(1);
                 tracing::info!(
                     event = "observer_repeat_ignored",
+                    session = %self.key,
                     topic = %finding.topic,
                     ignored_streak = self.consecutive_ignored,
                     "observer repeated an unaddressed suggestion; backing off"
                 );
+                crate::observability::observer::record("repeat");
                 continue;
             }
-            self.pending.push(finding);
-            if self.pending.len() > MAX_PENDING {
-                self.pending.remove(0);
-            }
+            self.push_pending(finding);
         }
     }
 
@@ -265,6 +361,7 @@ impl SessionState {
     /// fresh expiry window instead of expiring instantly on restart.
     fn restore(persisted: &PersistedSession) -> Self {
         Self {
+            key: persisted.session_key.clone(),
             consecutive_ignored: persisted.consecutive_ignored,
             pending: persisted
                 .pending
@@ -302,6 +399,114 @@ pub struct ObserverRuntime {
     permits: Arc<tokio::sync::Semaphore>,
     /// Where findings survive a restart. `None` keeps them in memory.
     state_file: Option<PathBuf>,
+    checks: Arc<CheckCounts>,
+}
+
+/// Check outcomes since start, for `/debug/observer-notes`.
+#[derive(Debug, Default)]
+struct CheckCounts {
+    started: AtomicU64,
+    finished: AtomicU64,
+    failed: AtomicU64,
+    notes_found: AtomicU64,
+    notes_injected: AtomicU64,
+}
+
+/// One step's decision, with what a check needs from the session.
+struct Step {
+    trigger: Option<&'static str>,
+    number: u64,
+    delivered: Vec<(String, u64)>,
+    acknowledged: Vec<String>,
+    expired: u32,
+}
+
+/// The parts of the turn a background check is made from.
+struct CheckTurn<'a> {
+    state: &'a crate::proxy::AppState,
+    headers: &'a HeaderMap,
+    client_addr: SocketAddr,
+    request_id: &'a str,
+    path: &'a str,
+}
+
+/// What a check's log lines are tied together by.
+struct CheckTag {
+    /// The observer call's own request id, so the routed path's lines for
+    /// it can be found: `observer-<turn request id>`.
+    request_id: String,
+    session: String,
+    model: String,
+}
+
+/// One answered observer call.
+struct Answer {
+    text: String,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+}
+
+/// Where a turn's state lives, and the parent that should also hear its
+/// high-severity notes.
+#[derive(Debug, PartialEq, Eq)]
+struct StateKey {
+    key: String,
+    parent: Option<String>,
+}
+
+/// The proxy's session key hashes the first message, which a context summary
+/// replaces. Claude Code's session and agent ids survive it. Requests that
+/// declare no tool of their own (titles, web search) get a separate bucket so
+/// they cannot take a note meant for the agent.
+fn state_key(headers: &HeaderMap, parsed: &Value, session_key: &str) -> StateKey {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+    };
+    let Some(session) = header("x-claude-code-session-id") else {
+        return StateKey {
+            key: session_key.to_string(),
+            parent: None,
+        };
+    };
+    let has_own_tool = parsed
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| tools.iter().any(|t| t.get("input_schema").is_some()));
+    let bucket = if has_own_tool { "agent" } else { "bare" };
+    let key_of = |agent: &str, bucket: &str| format!("cc:{session}:{agent}:{bucket}");
+    let agent = header("x-claude-code-agent-id");
+    StateKey {
+        key: key_of(agent.unwrap_or("main"), bucket),
+        parent: agent.map(|_| {
+            let parent = header("x-claude-code-parent-agent-id").unwrap_or("main");
+            key_of(parent, "agent")
+        }),
+    }
+}
+
+/// Whether a note appended here would be thrown away: the client's own side
+/// requests, and the summary request that replaces the history.
+fn is_throwaway_turn(messages: &[Value]) -> bool {
+    use crate::cache_stabilization::prefix_replay::{is_ephemeral_eval_tail, is_side_errand};
+    let is_summary_request = messages.last().is_some_and(|last| {
+        let is_request = |text: &str| {
+            text.trim_start()
+                .to_ascii_lowercase()
+                .contains("your task is to create a detailed summary of")
+        };
+        match last.get("content") {
+            Some(Value::String(text)) => is_request(text),
+            Some(Value::Array(blocks)) => blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .any(is_request),
+            _ => false,
+        }
+    });
+    is_summary_request || is_side_errand(messages) || is_ephemeral_eval_tail(messages)
 }
 
 /// One main-agent request, as the observer sees it.
@@ -364,6 +569,7 @@ impl ObserverRuntime {
             sessions: Arc::new(Mutex::new(sessions)),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CHECKS)),
             state_file,
+            checks: Arc::default(),
         }))
     }
 
@@ -411,7 +617,9 @@ impl ObserverRuntime {
                     }));
                 }
                 Some(serde_json::json!({
-                    "session": key.chars().take(12).collect::<String>(),
+                    "session": key,
+                    "in_flight": s.in_flight,
+                    "pending": s.pending.len(),
                     "steps": s.steps,
                     "interval": s.effective_interval(self.settings.interval),
                     "ignored_streak": s.consecutive_ignored,
@@ -423,6 +631,13 @@ impl ObserverRuntime {
             "enabled": true,
             "interval": self.settings.interval,
             "model": self.settings.model,
+            "checks": {
+                "started": self.checks.started.load(Ordering::Relaxed),
+                "finished": self.checks.finished.load(Ordering::Relaxed),
+                "failed": self.checks.failed.load(Ordering::Relaxed),
+                "notes_found": self.checks.notes_found.load(Ordering::Relaxed),
+                "notes_injected": self.checks.notes_injected.load(Ordering::Relaxed),
+            },
             "sessions": sessions,
         })
     }
@@ -465,7 +680,7 @@ impl ObserverRuntime {
     }
 
     /// The same stage on an already-parsed Anthropic body. Returns whether the
-    /// body changed. Used by the routed path, which holds a `Value` throughout.
+    /// body changed.
     #[allow(clippy::too_many_arguments)]
     pub fn on_request_value(
         &self,
@@ -477,114 +692,225 @@ impl ObserverRuntime {
         session_key: &str,
         path: &str,
     ) -> bool {
+        self.observe(
+            parsed,
+            state,
+            headers,
+            client_addr,
+            request_id,
+            session_key,
+            path,
+        )
+        .is_some_and(|note| append_to_latest_user_tail(parsed, &note))
+    }
+
+    /// Count the step, maybe start a check, and return the note this turn
+    /// should carry, leaving the body alone. The routed path appends it itself,
+    /// after it has taken its replay snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe(
+        &self,
+        parsed: &Value,
+        state: &crate::proxy::AppState,
+        headers: &HeaderMap,
+        client_addr: SocketAddr,
+        request_id: &str,
+        session_key: &str,
+        path: &str,
+    ) -> Option<String> {
         if headers.contains_key(OBSERVER_MARKER_HEADER) || session_key.is_empty() {
-            return false;
+            return None;
         }
-        let message_count = parsed
-            .get("messages")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
+        let messages = parsed.get("messages").and_then(Value::as_array)?;
+        let message_count = messages.len();
         if message_count == 0 {
-            return false;
+            return None;
+        }
+        if is_throwaway_turn(messages) {
+            tracing::debug!(
+                event = "observer_turn_skipped",
+                request_id = %request_id,
+                "side request; not observed and given no note"
+            );
+            return None;
+        }
+        let StateKey {
+            key: session_key,
+            parent,
+        } = state_key(headers, parsed, session_key);
+        let session_key = session_key.as_str();
+
+        let step = self.plan_step(parsed, session_key, message_count);
+
+        if let Some(trigger) = step.trigger {
+            let turn = CheckTurn {
+                state,
+                headers,
+                client_addr,
+                request_id,
+                path,
+            };
+            self.start_check(&turn, parsed, session_key, parent, trigger, &step);
         }
 
-        let (should_check, delivered, acknowledged, expired) = {
-            let mut sessions = self.lock_sessions();
-            let entry = session_entry(&mut sessions, session_key);
-            // Only errors that arrived with this turn count: an error still
-            // sitting in the last messages would otherwise re-arm the early
-            // check every two steps and defeat the interval and the backoff.
-            let new_messages_start = entry.last_message_count.min(message_count);
-            entry.observe_step(message_count);
-            let important_event = findings::has_error_tool_result_since(parsed, new_messages_start);
-            let expired = entry.expire_delivered(self.settings.interval);
-            let should_check = entry.should_check(self.settings.interval, important_event);
-            if should_check {
-                entry.begin_check();
-            }
-            (
-                should_check,
-                entry.delivered_topics(),
-                entry.acknowledged_topics().to_vec(),
-                expired,
-            )
-        };
-
-        if should_check {
-            let main_model = parsed
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let model = self.settings.model.clone().unwrap_or(main_model);
-            if model.is_empty() {
-                self.with_session(session_key, |entry| entry.in_flight = false);
-            } else {
-                let user_message = context::build_user_message(
-                    parsed,
-                    &delivered,
-                    &acknowledged,
-                    self.settings.context_budget_tokens,
-                );
-                tracing::info!(
-                    event = "observer_check_started",
-                    request_id = %request_id,
-                    observer_model = %model,
-                    step = self.step_of(session_key),
-                    "background observer check started"
-                );
-                self.spawn_check(
-                    state.clone(),
-                    headers.clone(),
-                    client_addr,
-                    path.to_string(),
-                    model,
-                    user_message,
-                    session_key.to_string(),
-                );
-            }
-        }
-
-        if expired > 0 {
+        if step.expired > 0 {
             self.persist();
         }
         if !self.settings.inject {
-            return false;
+            return None;
         }
-        let pending = self
-            .with_session(session_key, |e| e.take_pending(MAX_NOTES_PER_TURN))
-            .unwrap_or_default();
-        if pending.is_empty() {
-            return false;
+        self.note_for_turn(messages, request_id, session_key)
+    }
+
+    /// Count the step and decide, under one lock, whether to check now.
+    fn plan_step(&self, parsed: &Value, session_key: &str, message_count: usize) -> Step {
+        let mut sessions = self.lock_sessions();
+        let entry = session_entry(&mut sessions, session_key);
+        // Only errors that arrived with this turn count: an error still
+        // sitting in the last messages would otherwise re-arm the early
+        // check every two steps and defeat the interval and the backoff.
+        let new_messages_start = entry.last_message_count.min(message_count);
+        entry.observe_step(message_count);
+        let important_event = findings::has_error_tool_result_since(parsed, new_messages_start);
+        let expired = entry.expire_delivered(self.settings.interval);
+        let trigger = entry
+            .should_check(self.settings.interval, important_event)
+            .then(|| entry.trigger(self.settings.interval));
+        if trigger.is_some() {
+            entry.begin_check();
         }
-        let note = format_note(&pending);
-        if !append_to_latest_user_tail(parsed, &note) {
-            // Put them back at the front, newest last, so a turn with no live
-            // user tail (an assistant/tool_use ending) does not eat the note.
-            self.with_session(session_key, |entry| {
-                for finding in pending.into_iter().rev() {
-                    entry.pending.insert(0, finding);
-                }
-                while entry.pending.len() > MAX_PENDING {
-                    entry.pending.pop();
-                }
-            });
+        Step {
+            trigger,
+            number: entry.steps,
+            delivered: entry.suggested_topics(),
+            acknowledged: entry.acknowledged_topics().to_vec(),
+            expired,
+        }
+    }
+
+    /// Build the transcript and send it to the observer in the background.
+    fn start_check(
+        &self,
+        turn: &CheckTurn<'_>,
+        parsed: &Value,
+        session_key: &str,
+        parent: Option<String>,
+        trigger: &'static str,
+        step: &Step,
+    ) {
+        let main_model = parsed.get("model").and_then(Value::as_str);
+        let model = self
+            .settings
+            .model
+            .clone()
+            .unwrap_or_else(|| main_model.unwrap_or_default().to_string());
+        if model.is_empty() {
+            self.with_session(session_key, |entry| entry.in_flight = false);
+            return;
+        }
+        let user_message = context::build_user_message(
+            parsed,
+            &step.delivered,
+            &step.acknowledged,
+            self.settings.context_budget_tokens,
+        );
+        let tag = CheckTag {
+            request_id: format!("observer-{}", turn.request_id),
+            session: session_key.to_string(),
+            model,
+        };
+        tracing::info!(
+            event = "observer_check_started",
+            request_id = %tag.request_id,
+            session = %tag.session,
+            observer_model = %tag.model,
+            step = step.number,
+            trigger,
+            transcript_chars = user_message.len(),
+            "background observer check started"
+        );
+        self.checks.started.fetch_add(1, Ordering::Relaxed);
+        crate::observability::observer::record("started");
+        self.spawn_check(
+            parent,
+            turn.state.clone(),
+            turn.headers.clone(),
+            turn.client_addr,
+            turn.path.to_string(),
+            tag,
+            user_message,
+        );
+    }
+
+    /// The note this turn should carry, moving it from waiting to delivered.
+    fn note_for_turn(
+        &self,
+        messages: &[Value],
+        request_id: &str,
+        session_key: &str,
+    ) -> Option<String> {
+        // Only a live user tail can carry a note; otherwise it waits.
+        let eligible = messages.last().is_some_and(|m| {
+            m.get("role").and_then(Value::as_str) == Some("user")
+                && m.get("content")
+                    .is_some_and(|c| c.is_string() || c.is_array())
+        });
+        if !eligible {
             tracing::debug!(
                 event = "observer_note_not_injected",
                 request_id = %request_id,
-                "observer: no eligible user tail; note kept for a later turn"
+                session = %session_key,
+                "no user tail to carry a note; any waiting note stays queued"
             );
-            return false;
+            return None;
         }
-        self.with_session(session_key, |entry| entry.record_delivered(&pending));
+        let message_count = messages.len();
+        let (pending, note) = self.with_session(session_key, |e| {
+            if let Some((count, note)) = &e.last_injection
+                && *count == message_count
+            {
+                return (Vec::new(), Some(note.clone()));
+            }
+            let pending = e.take_pending(MAX_NOTES_PER_TURN);
+            if pending.is_empty() {
+                return (pending, None);
+            }
+            let note = format_note(&pending);
+            e.record_delivered(&pending);
+            e.last_injection = Some((message_count, note.clone()));
+            (pending, Some(note))
+        })?;
+        if pending.is_empty() {
+            if note.is_some() {
+                tracing::info!(
+                    event = "observer_note_reattached",
+                    request_id = %request_id,
+                    session = %session_key,
+                    "client resent the turn; note appended again"
+                );
+            }
+        } else {
+            self.record_injected(&pending, request_id, session_key);
+        }
+        note
+    }
+
+    fn record_injected(&self, notes: &[Finding], request_id: &str, session_key: &str) {
         self.persist();
+        self.checks
+            .notes_injected
+            .fetch_add(notes.len() as u64, Ordering::Relaxed);
+        for _ in notes {
+            crate::observability::observer::record("injected");
+        }
         tracing::info!(
             event = "observer_note_injected",
             request_id = %request_id,
-            topics = ?pending.iter().map(|f| f.topic.as_str()).collect::<Vec<_>>(),
+            session = %session_key,
+            severities = ?notes.iter().map(|f| f.severity.as_str()).collect::<Vec<_>>(),
+            topics = ?notes.iter().map(|f| f.topic.as_str()).collect::<Vec<_>>(),
             "observer note appended to the user tail"
         );
-        true
     }
 
     fn lock_sessions(&self) -> std::sync::MutexGuard<'_, LruCache<String, SessionState>> {
@@ -599,53 +925,122 @@ impl ObserverRuntime {
         Some(f(entry))
     }
 
-    fn step_of(&self, key: &str) -> u64 {
-        self.lock_sessions().peek(key).map_or(0, |s| s.steps)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn spawn_check(
         &self,
+        parent: Option<String>,
         state: crate::proxy::AppState,
         headers: HeaderMap,
         client_addr: SocketAddr,
         path: String,
-        model: String,
+        tag: CheckTag,
         user_message: String,
-        session_key: String,
     ) {
         let sessions = Arc::clone(&self.sessions);
         let permits = Arc::clone(&self.permits);
         let state_file = self.state_file.clone();
+        let checks = Arc::clone(&self.checks);
+        let queued = std::time::Instant::now();
         tokio::spawn(async move {
             let Ok(_permit) = permits.acquire_owned().await else {
-                clear_in_flight(&sessions, &session_key);
+                clear_in_flight(&sessions, &tag.session);
                 return;
             };
-            let answer = tokio::time::timeout(
-                CHECK_TIMEOUT,
-                call_observer(state, headers, client_addr, path, model, user_message),
-            )
-            .await
-            .ok()
-            .flatten();
-            let Some(text) = answer else {
-                clear_in_flight(&sessions, &session_key);
-                return;
+            let queued_ms = queued.elapsed().as_millis() as u64;
+            let started = std::time::Instant::now();
+            let call =
+                call_observer_retrying(state, headers, client_addr, path, &tag, user_message);
+            let answer = tokio::time::timeout(CHECK_TIMEOUT, call)
+                .await
+                .unwrap_or(Err("timeout"));
+            let answer = match answer {
+                Ok(answer) => answer,
+                Err(reason) => {
+                    let will_retry = sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(&tag.session)
+                        .is_some_and(|entry| {
+                            entry.fail_check();
+                            entry.retry_due
+                        });
+                    checks.failed.fetch_add(1, Ordering::Relaxed);
+                    crate::observability::observer::record(reason);
+                    tracing::warn!(
+                        event = "observer_check_failed",
+                        request_id = %tag.request_id,
+                        session = %tag.session,
+                        reason,
+                        will_retry,
+                        queued_ms,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        model = %tag.model,
+                        "background observer check lost"
+                    );
+                    return;
+                }
             };
-            let output = findings::parse_output(&text);
+            let output = findings::parse_output(&answer.text);
+            checks.finished.fetch_add(1, Ordering::Relaxed);
+            checks
+                .notes_found
+                .fetch_add(output.findings.len() as u64, Ordering::Relaxed);
+            crate::observability::observer::record("finished");
+            // The model ignored the answer format, so anything it found is
+            // lost. Length only: the text quotes the conversation.
+            if output.findings.is_empty()
+                && output.acks.is_empty()
+                && !answer.text.to_ascii_lowercase().contains("learn:")
+            {
+                tracing::warn!(
+                    event = "observer_answer_unparsed",
+                    request_id = %tag.request_id,
+                    session = %tag.session,
+                    model = %tag.model,
+                    answer_chars = answer.text.len(),
+                    "observer answer had no learn: or ack: line"
+                );
+                crate::observability::observer::record("unparsed");
+            }
+            tracing::info!(
+                event = "observer_check_finished",
+                request_id = %tag.request_id,
+                session = %tag.session,
+                model = %tag.model,
+                topics = ?output.findings.iter().map(|f| f.topic.as_str()).collect::<Vec<_>>(),
+                severities = ?output.findings.iter().map(|f| f.severity.as_str()).collect::<Vec<_>>(),
+                input_tokens = answer.input_tokens,
+                output_tokens = answer.output_tokens,
+                queued_ms,
+                findings = output.findings.len(),
+                acks = output.acks.len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "background observer check finished"
+            );
             {
                 let mut guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(entry) = guard.get_mut(&session_key) else {
+                if let Some(parent) = parent {
+                    for finding in output
+                        .findings
+                        .iter()
+                        .filter(|f| f.severity == Severity::High)
+                    {
+                        let mut finding = finding.clone();
+                        finding.note = format!("(from your subagent) {}", finding.note);
+                        session_entry(&mut guard, &parent).queue_forwarded(finding);
+                    }
+                }
+                let Some(entry) = guard.get_mut(&tag.session) else {
+                    tracing::warn!(
+                        event = "observer_result_discarded",
+                        request_id = %tag.request_id,
+                        session = %tag.session,
+                        "session left the cache while its check ran"
+                    );
                     return;
                 };
                 entry.in_flight = false;
-                tracing::info!(
-                    event = "observer_check_finished",
-                    findings = output.findings.len(),
-                    acks = output.acks.len(),
-                    "background observer check finished"
-                );
+                entry.retried = false;
                 entry.apply_output(output);
             }
             persist_sessions(state_file.as_deref(), &sessions);
@@ -659,7 +1054,11 @@ fn session_entry<'a>(
     key: &str,
 ) -> &'a mut SessionState {
     if !sessions.contains(key) {
-        sessions.put(key.to_string(), SessionState::default());
+        let state = SessionState {
+            key: key.to_string(),
+            ..SessionState::default()
+        };
+        sessions.put(key.to_string(), state);
     }
     sessions.get_mut(key).expect("entry just inserted")
 }
@@ -888,7 +1287,7 @@ fn format_note(findings: &[Finding]) -> String {
 /// The latest user message is the live tail, so growing it cannot invalidate
 /// the cached prefix. Returns false when the turn does not end in a user
 /// message: the note then waits rather than landing in cached history.
-fn append_to_latest_user_tail(parsed: &mut Value, note: &str) -> bool {
+pub(crate) fn append_to_latest_user_tail(parsed: &mut Value, note: &str) -> bool {
     let Some(messages) = parsed.get_mut("messages").and_then(Value::as_array_mut) else {
         return false;
     };
@@ -924,9 +1323,10 @@ async fn call_observer(
     headers: HeaderMap,
     client_addr: SocketAddr,
     path: String,
-    model: String,
+    tag: &CheckTag,
     user_message: String,
-) -> Option<String> {
+) -> Result<Answer, &'static str> {
+    let model = tag.model.as_str();
     let body = serde_json::json!({
         "model": model,
         "max_tokens": MAX_OUTPUT_TOKENS,
@@ -934,13 +1334,13 @@ async fn call_observer(
         "system": prompt::SYSTEM_PROMPT,
         "messages": [{"role": "user", "content": user_message}],
     });
-    let body = serde_json::to_vec(&body).ok()?;
+    let body = serde_json::to_vec(&body).map_err(|_| "bad_request")?;
     // A background review call needs credentials and the protocol version,
     // not the client's whole header map: cookies, origin and the like belong
     // to the main conversation, and must not follow its transcript to
     // another provider. When the observer's route carries its own key,
     // the caller's credentials are dropped too.
-    let route_owns_auth = crate::routed::routing::find_route_target(&state.config, &model)
+    let route_owns_auth = crate::routed::routing::find_route_target(&state.config, model)
         .is_some_and(|target| target.auth_env.is_some());
     let mut forwarded = HeaderMap::new();
     for name in [
@@ -966,8 +1366,11 @@ async fn call_observer(
         http::HeaderName::from_static(OBSERVER_MARKER_HEADER),
         http::HeaderValue::from_static("1"),
     );
+    if let Ok(id) = http::HeaderValue::from_str(&tag.request_id) {
+        forwarded.insert(http::HeaderName::from_static("x-request-id"), id);
+    }
     let headers = forwarded;
-    let uri = http::Uri::try_from(path.as_str()).ok()?;
+    let uri = http::Uri::try_from(path.as_str()).map_err(|_| "bad_request")?;
     let response = crate::handlers::local_model::handle_messages(
         axum::extract::State(state),
         axum::extract::ConnectInfo(client_addr),
@@ -978,18 +1381,72 @@ async fn call_observer(
     )
     .await;
     if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let body = axum::body::to_bytes(response.into_body(), MAX_OBSERVER_RESPONSE_BYTES)
+            .await
+            .unwrap_or_default();
         tracing::warn!(
             event = "observer_request_failed",
-            status = response.status().as_u16(),
+            request_id = %tag.request_id,
+            session = %tag.session,
+            status,
             model = %model,
+            error = %String::from_utf8_lossy(&body).chars().take(300).collect::<String>(),
             "observer model call failed"
         );
-        return None;
+        return Err(match status {
+            502..=504 => "upstream_unavailable",
+            _ => "http_status",
+        });
     }
     let bytes = axum::body::to_bytes(response.into_body(), MAX_OBSERVER_RESPONSE_BYTES)
         .await
-        .ok()?;
-    extract_text(&bytes)
+        .map_err(|_| "response_body")?;
+    let text = extract_text(&bytes).ok_or("empty_answer")?;
+    let usage = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("usage").cloned());
+    let count = |key: &str| usage.as_ref().and_then(|u| u.get(key)?.as_u64());
+    Ok(Answer {
+        text,
+        input_tokens: count("input_tokens"),
+        output_tokens: count("output_tokens"),
+    })
+}
+
+/// One more try right away when the upstream was unreachable: these are
+/// mostly dropped connections that work on the next attempt, and waiting for
+/// the next step would leave the note a turn late.
+async fn call_observer_retrying(
+    state: crate::proxy::AppState,
+    headers: HeaderMap,
+    client_addr: SocketAddr,
+    path: String,
+    tag: &CheckTag,
+    user_message: String,
+) -> Result<Answer, &'static str> {
+    let first = call_observer(
+        state.clone(),
+        headers.clone(),
+        client_addr,
+        path.clone(),
+        tag,
+        user_message.clone(),
+    )
+    .await;
+    if !matches!(first, Err("upstream_unavailable")) {
+        return first;
+    }
+    tracing::info!(
+        event = "observer_check_retrying",
+        request_id = %tag.request_id,
+        session = %tag.session,
+        model = %tag.model,
+        "upstream unavailable; trying the observer once more"
+    );
+    crate::observability::observer::record("retrying");
+    tokio::time::sleep(UPSTREAM_RETRY_DELAY).await;
+    call_observer(state, headers, client_addr, path, tag, user_message).await
 }
 
 /// Pull the assistant text out of a JSON body or an SSE stream, whichever
@@ -1162,8 +1619,10 @@ mod tests {
 
     #[test]
     fn expired_delivery_counts_as_ignored() {
-        let mut s = SessionState::default();
-        s.steps = 10;
+        let mut s = SessionState {
+            steps: 10,
+            ..SessionState::default()
+        };
         s.record_delivered(&[Finding {
             severity: Severity::High,
             topic: "x".into(),
@@ -1240,6 +1699,7 @@ mod tests {
             sessions: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(8).unwrap()))),
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
             state_file: None,
+            checks: Arc::default(),
         };
         rt.with_session("sess", |s| {
             s.pending.push(Finding {
@@ -1311,6 +1771,7 @@ mod tests {
             sessions: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(8).unwrap()))),
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
             state_file: None,
+            checks: Arc::default(),
         }
     }
 

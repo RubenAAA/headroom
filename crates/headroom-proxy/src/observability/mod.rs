@@ -48,6 +48,7 @@ pub mod ctx_offload_by_tool;
 pub mod fleet_prefix;
 pub mod ledger;
 pub mod metric_names;
+pub mod observer;
 pub mod pricing;
 pub mod prometheus;
 pub mod proxy_counters;

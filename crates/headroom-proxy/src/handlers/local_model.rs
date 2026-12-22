@@ -141,7 +141,13 @@ pub async fn handle_messages(
     // One id for this turn, shared by the request outcome and the prefix-replay
     // store — `begin_request` parks under it and the response side hands it
     // back to `complete`, so the two must be the same value.
-    let request_id = uuid::Uuid::new_v4().to_string();
+    // The observer names its own call so its lines can be traced to the turn
+    // that started it.
+    let request_id = if headers.contains_key(crate::observer::OBSERVER_MARKER_HEADER) {
+        crate::proxy::ensure_request_id(&headers)
+    } else {
+        uuid::Uuid::new_v4().to_string()
+    };
     // Parse body to extract model name.
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,

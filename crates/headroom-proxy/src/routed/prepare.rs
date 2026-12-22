@@ -90,19 +90,20 @@ pub(crate) async fn prepare_turn(
     // trackers, drift baselines, or pins.
     let lane_key = ctx_report.lane_key.clone();
     // Background observer: same stage as the Claude path, on the
-    // pre-translation Anthropic body. Counts the step, may start a check, and
-    // appends waiting notes to the live tail. Inert unless `--observer`.
-    if let Some(observer) = state.observer.as_ref() {
-        observer.on_request_value(
-            &mut parsed,
+    // pre-translation Anthropic body. Counts the step and may start a check.
+    // The note it returns is appended after the replay snapshot below, as on
+    // the Claude path, so replay keeps it in history. Inert unless `--observer`.
+    let mut observer_note = state.observer.as_ref().and_then(|observer| {
+        observer.observe(
+            &parsed,
             state,
             headers,
             *client_addr,
             request_id,
             &session_key,
             "/v1/messages",
-        );
-    }
+        )
+    });
     // A lane switch that continues another lane's message lineage inherits
     // its hold pins before the hold below reads them — same contract as the
     // Claude path, and fully consistent here: the CTX transforms above
@@ -123,8 +124,19 @@ pub(crate) async fn prepare_turn(
     // carries placeholders; the response arms restore them at the edge.
     // Only translate paths reach this point — the passthrough above returned
     // early — so there is nothing extra to gate on.
-    let redacted = state.config.redact_sensitive
+    let mut redacted = state.config.redact_sensitive
         && maybe_redact_outbound(&state.redact_store, &session_key, &mut parsed, request_id);
+    // The note quotes the conversation and is not in `parsed` yet.
+    if state.config.redact_sensitive
+        && let Some(note) = observer_note.as_mut()
+    {
+        let mut wrapped = serde_json::json!({"messages": [{"role": "user", "content": note}]});
+        redacted |=
+            maybe_redact_outbound(&state.redact_store, &session_key, &mut wrapped, request_id);
+        if let Some(clean) = wrapped["messages"][0]["content"].as_str() {
+            *note = clean.to_string();
+        }
+    }
     // Kept aside: a later `session_key` binding (the Codex turn-state one)
     // shadows the String above, and the fallback below needs this one.
     let redact_session_key = if state.config.redact_sensitive {
@@ -132,8 +144,14 @@ pub(crate) async fn prepare_turn(
     } else {
         Default::default()
     };
-    let compression_report =
-        apply_compression_and_replay(state, &mut parsed, headers, request_id, &lane_key);
+    let compression_report = apply_compression_and_replay(
+        state,
+        &mut parsed,
+        headers,
+        request_id,
+        &lane_key,
+        observer_note.as_deref(),
+    );
     let compression_tokens_saved = compression_report.tokens_saved;
     let replay_parked = compression_report.replay_parked;
     let ctx_tokens_saved = merge_routed_compression_report(&mut ctx_report, compression_report);
