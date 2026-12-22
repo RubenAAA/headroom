@@ -28,6 +28,12 @@ explicit argument > per-resource env var > derived from the root > default
 | `~/.headroom/ccr_store.db` | CCR — offloaded content, retrievable by hash | yes |
 | `~/.headroom/config/` | read-mostly config | yes |
 | `$HEADROOM_CAPTURE_DIR/req-*.json` | request capture, off unless the var is set | yes |
+| `$HEADROOM_FLEET_BOARD` (default `.fleet/board.db` in the working directory) | `headroom board` — fleet tasks, leases and the event log | yes |
+
+The fleet board is the one writable artifact outside the workspace root, on
+purpose: it belongs to a fleet of agents, which may run in several worktrees,
+not to one proxy process. Give every agent the same absolute
+`HEADROOM_FLEET_BOARD` path and they share one board.
 
 Note: `paths.rs` is a partial port — it carries the roots plus the
 resources the subscription stack and savings ledger need. The

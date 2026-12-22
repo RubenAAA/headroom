@@ -1,47 +1,80 @@
 ---
 title: Architecture
-description: How Headroom compresses LLM traffic — from request interception through the ContentRouter compression pipeline to provider cache optimization.
+description: How Headroom is put together: the Rust gateway, its request pipeline, and the workspace behind it.
 ---
 
-Headroom sits between your application and the LLM provider. It intercepts the request, compresses the parts that carry the most redundant tokens — tool outputs, file reads, logs, search results — and forwards the optimized request upstream. The provider's response is returned unchanged.
+Headroom sits between your application and the LLM provider. It intercepts the request, stabilizes the provider's prompt-cache prefix, compresses the parts that carry the most redundant tokens — tool outputs, file reads, logs, search results — and forwards the optimized request upstream. The provider's response is returned unchanged.
 
 ## High-level flow
 
 ```
 +---------------------------------------------------------------+
 |                       YOUR APPLICATION                        |
+|      Claude Code · Cursor · OpenAI SDK · any HTTP client       |
 +---------------------------------------------------------------+
                                |
                                v
 +---------------------------------------------------------------+
-|                           HEADROOM                            |
-|    Proxy (headroom-proxy)   ·   Python mirror (upstream-python/) |
-|                               |                               |
-|                               v                               |
-|        Transform pipeline  ──▶  ContentRouter                 |
-|      (detect content type, route to one compressor)           |
-|                               |                               |
-|                               v                               |
-|             Backend  (direct · LiteLLM · any-llm)             |
+|              HEADROOM PROXY  (headroom-proxy)                 |
+|                                                               |
+|  inbound gates   auth · admission (RPM/TPM/budget) · fleet    |
+|                                                               |
+|  request pipeline                                             |
+|    cache stabilization   ->   ContentRouter compression       |
+|    ctx offload / CCR     ->   memory + recall injection        |
+|    model routing         ->   fleet prefix check / monitor     |
+|                                                               |
+|  provider handlers                                            |
+|    Anthropic · OpenAI · Gemini · Bedrock · Vertex · Foundry    |
 +---------------------------------------------------------------+
                                |
                                v
 +---------------------------------------------------------------+
-|         OPENAI · ANTHROPIC · GOOGLE · BEDROCK · 100+          |
+|   ANTHROPIC · OPENAI · GOOGLE · BEDROCK · VERTEX · FOUNDRY     |
+|     egress lanes via headroom-egress when VPN egress is set   |
 +---------------------------------------------------------------+
 ```
 
 ## Entry points
 
-Headroom is used through the proxy, which feeds the compression pipeline:
-
 | Entry point | How it works | Code changes |
 |-------------|-------------|--------------|
-| **Proxy mode** | Run `headroom-proxy` and point your client's base URL at it | Zero — just change the base URL |
-| **SDK mode (Python mirror)** | The old `compress()` / `HeadroomClient` path in `upstream-python/` | Minimal — one function call, or a client wrapper |
-| **Integrations** | MCP tools at `/mcp/{conversation}`; the old LangChain/Vercel/Agno/Strands/LiteLLM adapters live in `upstream-python/` | Framework-specific setup |
+| **Proxy mode** | Run `headroom-proxy` (or `cclaude`, which starts it) and point your client's base URL at it | Zero — just change the base URL |
+| **`headroom` CLI** | The same binary ships the CLI: `board`, `ctx`, `tools`, `classify`, `profile`, `doctor`, `savings`, and more | None |
+| **MCP** | The proxy serves `headroom_compress`, `headroom_retrieve` and `headroom_stats` at `/mcp/{conversation}` | Tool configuration only |
+| **Python mirror** | The old SDK path lives in the read-only `upstream-python/` tree | Legacy — not built here |
 
-In proxy mode the server is the Rust binary (`crates/headroom-proxy`) with per-provider handlers (Anthropic, OpenAI, Gemini, Bedrock) that each run the same compression pipeline before forwarding.
+The product is the Rust proxy (`crates/headroom-proxy`). The Python tree is kept only so upstream diffs stay readable; nothing in it is built or installed by this repo.
+
+## Workspace layout
+
+| Crate | What it is |
+|---|---|
+| `headroom-proxy` | The product: the HTTP server, the `headroom` CLI, provider handlers, and every request-path subsystem below |
+| `headroom-core` | The engine and stores: compression transforms, the ctx session/prefix/content stores, memory, CCR, the subscription tracker, the rate limiter, pricing and the savings tracker |
+| `headroom-egress` | The standalone `egress-relay` binary: local SOCKS5/Proton lanes over VPN egresses. An operator sidecar, not part of the HTTP request path |
+| `headroom-parity` | Compares Rust output against the Python mirror |
+| `headroom-simulators` | Drives the benchmarks |
+| `headroom-py` | A PyO3 module built with maturin, not cargo |
+
+Inside `headroom-proxy`, the code is grouped by area rather than by layer: `proxy/` (app, forwarding, SSE, replay, continuation), `handlers/` and the per-provider modules (`openai/`, `codex/`, `bedrock/`, `vertex/`, `foundry/`, `cursor/`), `compression/`, `cache_stabilization/`, `ctx/`, `memory/`, `observability/`, `redact/`, plus the gateway subsystems described below.
+
+## The request path
+
+1. **Inbound gates** (`proxy/app.rs`): the auth gate, then admission (`admission.rs`: request rate, token rate and spend budget on every generation route), then the fleet monitor for requests that carry fleet headers.
+2. **Request transforms**: context capture and offload, compression, cache stabilization, memory and recall injection, model routing. Each stage is independent and fails open.
+3. **Provider dispatch**: one handler per provider shape translates and forwards, through an egress lane when the relay is configured.
+4. **Response path**: streaming responses are relayed as they arrive; a usage observer records cache reads, writes and spend against the conversation, and the savings ledger records what the turn saved.
+
+Cache stabilization deserves its own line. The provider matches its prompt cache from byte 0, so the proxy has a family of holds that stop the client invalidating its own prefix: TTL forcing, stable tool order, roster pinning, prefix replay, tail breakpoints, working-directory and opening-sentence pins, plus detectors that only report drift. Each module under `crates/headroom-proxy/src/cache_stabilization/` names the failure it exists for.
+
+## Coordination at the gateway
+
+Three subsystems serve teams of agents rather than a single conversation:
+
+- **Fleet gateway** (`fleet_monitor.rs`, `cache_stabilization/fleet_prefix.rs`, `admission.rs`): agents send opt-in `x-headroom-fleet-*` headers. The proxy then compares each agent's cache hot zone against the fleet's shared reference (logging `fleet_prefix_diverged`), keeps a lead reserve in the rate limiter helpers cannot spend, and scans tool invocations against a rule set. A rule hit pauses the whole fleet until an operator resumes it.
+- **SQL board** (`board.rs`, `headroom board …`): a local SQLite file where agents claim tasks with leases, split them into a tree, post notes and land work with evidence. One append-only event log gives `digest --since` a single cursor.
+- **Observer** (`observer/`, `--observer`): a second model watches a session in the background and reports what the main agent may have missed. Its note is appended to the latest user message, which is the live tail, so the provider prompt cache is untouched.
 
 ## The compression pipeline
 
@@ -72,9 +105,7 @@ ContentRouter detects the type of each content block and dispatches it to exactl
 
 To avoid recompressing the same content, ContentRouter keeps a **two-tier, TTL-bounded cache**: a *skip set* of content already known not to compress, and a *result cache* of previously compressed output. Default TTL is 30 minutes.
 
-### Rust core
-
-The compressors run natively in the Rust workspace (`crates/headroom-core/src/transforms/`, served by `crates/headroom-proxy`). The ML fallback (**Kompress**, a ModernBERT token compressor) runs through ONNX Runtime, either locally or offloaded to a remote endpoint.
+The compressors run natively in `crates/headroom-core/src/transforms/`, served by `crates/headroom-proxy`. The ML fallback (**Kompress**, a ModernBERT token compressor) runs through ONNX Runtime, either locally or offloaded to a remote endpoint.
 
 ## Compression modes and provider caches
 
