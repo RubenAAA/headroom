@@ -444,15 +444,17 @@ bytes, rather than rescanning the full proxy log.
 ## Claude Code hooks (`claude/hooks/`)
 
 All hooks install to `~/.claude/hooks` and are registered idempotently in the
-settings file — a re-run never duplicates an entry. Each script carries a
+settings file — a re-run never duplicates an entry. The exceptions are
+`review-gate.sh` and `ticket-gate.sh`, off since 2026-12-22: `install.sh` still
+installs the scripts but removes their registrations on every run. Each script carries a
 header comment explaining the failure it exists for; read that before changing
 one. Every hook exits 0 on its own errors, so a broken hook cannot wedge a
 session.
 
 | Hook | Event | Blocks? |
 | --- | --- | --- |
-| `review-gate.sh` | UserPromptSubmit, PreToolUse (Bash, writes), Stop | Only a review articulation it diverts to a worker |
-| `ticket-gate.sh` | UserPromptSubmit, PreToolUse (Bash) | Only a YouTrack filing it diverts to a worker |
+| `review-gate.sh` | UserPromptSubmit, PreToolUse (Bash, writes), Stop | Off. When registered: only a review articulation it diverts to a worker |
+| `ticket-gate.sh` | UserPromptSubmit, PreToolUse (Bash) | Off. When registered: only a YouTrack filing it diverts to a worker |
 | `scrub-secrets.sh` | PreToolUse (Bash) | Yes — commands that would print credentials into the transcript |
 | `scrub-placeholders.sh` | PreToolUse (writes, Bash, Skill) | Yes — redaction tokens that would land literally in code or docs, or wedge a session when pasted into commands; `HEADROOM_SCRUB_BASH=0` skips the Bash leg |
 | `shared-worktree-guard.sh` | PreToolUse (Bash) | Yes — the destructive git commands banned by `.agents/SHARED-WORKTREE-PROTOCOL.md`, but only while another agent is live in the same toplevel |

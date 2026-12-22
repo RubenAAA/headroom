@@ -43,19 +43,16 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-# Where the review hooks get REGISTERED. The scripts themselves always install
+# Where the hooks get REGISTERED. The scripts themselves always install
 # to ~/.claude/hooks -- one copy, one path in every settings file. Only the
 # registration moves, because that is what decides which sessions pay for them.
 #
-# Registering at $HOME runs review-gate on every prompt and every Bash, Write
-# and Edit in every project on the machine. That is right only if reviews start
-# from anywhere. When the slash commands that arm it live in one repo, the hook
-# can never fire usefully elsewhere and a bug in it takes out every session
-# instead of one project's.
+# Registering at $HOME runs them in every project on the machine, so a bug in
+# one takes out every session instead of one project's.
 #
 # Project targets get settings.local.json, not settings.json: the latter is
-# checked in, and switching on automated tracker writes for everyone who clones
-# the repo is not a thing an installer should do quietly.
+# checked in, and switching hooks on for everyone who clones the repo is not a
+# thing an installer should do quietly.
 if [ "$HOOKS_INTO" = "$HOME" ]; then
     HOOK_SETTINGS="$CLAUDE_DIR/settings.json"
     HOOK_PRUNE=""
@@ -708,19 +705,14 @@ if command -v node >/dev/null 2>&1; then
 const fs = require("fs");
 const [file, dir, pruneFile] = process.argv.slice(1);
 
-// Every event the review and ticket chains need, in one list, so a target
-// change moves all of them together. UserPromptSubmit is the one that matters: it fires on
-// the go-ahead, before the diffs are read and the replies are written, which
-// is the only point where diverting still saves anything.
+// Retired on 2026-12-22. Removing them from settings by hand in October did
+// not last: they were still in WANT, so an install put them back. The scripts stay
+// installed; every run drops their registrations.
+const RETIRED = new Set(["review-gate.sh", "ticket-gate.sh"].map(s => dir + "/" + s));
+
+// Every hook to register, in one list, so a target change moves all of them
+// together.
 const WANT = [
-  // Review and ticket diversion: catch the articulation or the filing before
-  // it is written, hand it to a worker. Both exit 0 on every path except the
-  // diverted attempt, so ordinary work never stalls.
-  ["UserPromptSubmit", null,                  "review-gate.sh",    10],
-  ["UserPromptSubmit", null,                  "ticket-gate.sh",    10],
-  ["PreToolUse",       "Bash",                "review-gate.sh",    10],
-  ["PreToolUse",       "Bash",                "ticket-gate.sh",    10],
-  ["PreToolUse",       "Write|Edit|MultiEdit", "review-gate.sh",   10],
   // Vendored since the redaction work but never registered, which is how a
   // masked path reached ~/.claude/settings.json on 2026-09-10 and broke the
   // review hook it overwrote. Bash joined on 2026-09-22: a model that had
@@ -737,7 +729,6 @@ const WANT = [
   // Blocks commands that would dump credentials into the transcript. Bash
   // only: it reads the command line, and there is nothing to check on a write.
   ["PreToolUse",       "Bash",                "scrub-secrets.sh",  5],
-  ["Stop",             null,                  "review-gate.sh",    10],
   // Auto-continue turns parked on a dropped API connection (stream H owns
   // the matching logic), turns holding a retrieval splice or a dropped
   // memory lookup with no answer, and completed upstream errors. Stop and
@@ -822,14 +813,14 @@ for (const [event, matcher, script, timeout] of WANT) {
 // matcher and a generated one with matcher "" both normalise to null, so
 // ensure() appends to the first while the second still holds the same command
 // -- and the hook then runs twice on every prompt. Matchers that genuinely
-// differ are left alone: review-gate is registered for Bash and for
-// Write|Edit|MultiEdit on purpose.
+// differ are left alone: scrub-placeholders is registered for Bash and for
+// Write|Edit|MultiEdit on purpose. Retired hooks go in the same pass.
 for (const event of Object.keys(settings.hooks)) {
   const seen = new Set();
   settings.hooks[event] = (settings.hooks[event] || []).map(g => {
     const key = (g.matcher || null) + " ";
     const keep = (g.hooks || []).filter(h => {
-      if (seen.has(key + h.command)) return false;
+      if (RETIRED.has(h.command) || seen.has(key + h.command)) return false;
       seen.add(key + h.command);
       return true;
     });
@@ -841,7 +832,7 @@ fs.writeFileSync(file, JSON.stringify(settings, null, 2) + "\n");
 // Drop the same commands wherever they were registered before, or the old
 // registration keeps firing in every project alongside the new one.
 if (pruneFile && pruneFile !== file) {
-  const mine = new Set(WANT.map(w => dir + "/" + w[2]));
+  const mine = new Set([...RETIRED, ...WANT.map(w => dir + "/" + w[2])]);
   const other = load(pruneFile);
   if (!other) process.exit(0);
   if (other.hooks != null && (typeof other.hooks !== "object" || Array.isArray(other.hooks))) {
@@ -865,9 +856,9 @@ if (pruneFile && pruneFile !== file) {
 ' "$HOOK_SETTINGS" "$CLAUDE_DIR/hooks" "$HOOK_PRUNE"
     say "hooks wired into $HOOK_SETTINGS"
     [ -n "$HOOK_PRUNE" ] &&
-        say "sessions outside $HOOKS_INTO no longer run the review hooks"
+        say "sessions outside $HOOKS_INTO no longer run these hooks"
 else
-    say "node not found — add the review-gate.sh / ticket-gate.sh / docker-autostart.sh / session-map-log.sh / peer-awareness.sh / stale-branch.sh entries in $HOOK_SETTINGS by hand"
+    say "node not found — add the docker-autostart.sh / session-map-log.sh / peer-awareness.sh / stale-branch.sh entries in $HOOK_SETTINGS by hand"
 fi
 
 # ── CLAUDE.md ─────────────────────────────────────────────────────────────

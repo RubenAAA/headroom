@@ -1,7 +1,9 @@
 # Offload workers
 
 Provider-neutral workers for GitLab review and YouTrack filing. The detection
-and handoff hooks live in `contrib/claude/hooks/`.
+and handoff hooks live in `contrib/claude/hooks/`. Both hooks are off since
+2026-12-22: `install.sh` removes their registrations, so nothing below starts by
+itself.
 
 ## Chain
 
