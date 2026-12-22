@@ -6,6 +6,7 @@
 //! module, so callers keep their paths.
 
 use super::*;
+use headroom_core::tokenizer::Tokenizer;
 
 // ─── Turn hooks ───────────────────────────────────────────────────────────
 
@@ -127,23 +128,118 @@ impl TurnHookUsage {
 /// them. Returns the body unchanged on any parse/serialize failure, plus the
 /// signed tool-schema delta, tokens before minus after (measured on the final
 /// tools object, so in-place shrinks count; negative when a hook added a
-/// tool). [`book_hook_tool_delta`] books it. Callers MUST gate on a
-/// non-empty registry so the empty-registry path is a byte-identical no-op
-/// (this fn re-serializes and would perturb bytes).
+/// tool). [`book_hook_tool_delta`] books it. The per-hook message deltas are
+/// returned too (positive = removed); [`book_hook_message_delta`] books those.
+/// Callers MUST gate on a non-empty registry so the empty-registry path is a
+/// byte-identical no-op (this fn re-serializes and would perturb bytes).
 ///
 /// `booked_deferred_tokens` is the `tool_search_deferred_tokens` credit
 /// already booked for this request. When a hook un-defers some of those
-/// tools, the third value is the lowered credit to book instead (upstream
+/// tools, the last value is the lowered credit to book instead (upstream
 /// f8212a39); `None` leaves the tags alone.
+/// Where `TurnContext::system` was read from, so a hook's rewrite can be
+/// written back to the same slot (upstream 3a9f05c40).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemSlot {
+    /// Anthropic top-level `system`.
+    Anthropic,
+    /// Responses `instructions`.
+    ResponsesInstructions,
+    /// Responses `input[i]`, a leading system/developer item.
+    ResponsesInputItem(usize),
+}
+
+/// Read the request's system prompt and where it lives.
+///
+/// Anthropic keeps it in a top-level `system` field; on the Responses path it
+/// is `instructions` or a leading system/developer input item, and on a
+/// continuation (`previous_response_id`) that item is a turn-level note, not
+/// the client's prompt, so it is not read.
+fn read_system(parsed: &serde_json::Value) -> (serde_json::Value, Option<SystemSlot>) {
+    if let Some(system) = parsed.get("system") {
+        return (system.clone(), Some(SystemSlot::Anthropic));
+    }
+    if let Some(instructions) = parsed.get("instructions") {
+        return (
+            instructions.clone(),
+            Some(SystemSlot::ResponsesInstructions),
+        );
+    }
+    if parsed.get("previous_response_id").is_none()
+        && let Some(first) = parsed
+            .get("input")
+            .and_then(|v| v.as_array())
+            .and_then(|items| items.first())
+        && matches!(
+            first.get("role").and_then(|r| r.as_str()),
+            Some("system" | "developer")
+        )
+    {
+        return (
+            first
+                .get("content")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+            Some(SystemSlot::ResponsesInputItem(0)),
+        );
+    }
+    (serde_json::Value::Null, None)
+}
+
+/// Write a hook's system prompt back to the slot it came from.
+fn write_system(
+    parsed: &mut serde_json::Value,
+    slot: Option<SystemSlot>,
+    system: &serde_json::Value,
+) {
+    let Some(obj) = parsed.as_object_mut() else {
+        return;
+    };
+    match slot {
+        Some(SystemSlot::Anthropic) => {
+            if system.is_null() {
+                obj.remove("system");
+            } else {
+                obj.insert("system".to_string(), system.clone());
+            }
+        }
+        Some(SystemSlot::ResponsesInstructions) => {
+            if system.is_null() {
+                obj.remove("instructions");
+            } else {
+                obj.insert("instructions".to_string(), system.clone());
+            }
+        }
+        Some(SystemSlot::ResponsesInputItem(i)) => {
+            let Some(items) = obj.get_mut("input").and_then(|v| v.as_array_mut()) else {
+                return;
+            };
+            if system.is_null() {
+                if i < items.len() {
+                    items.remove(i);
+                }
+            } else if let Some(item) = items.get_mut(i).and_then(|item| item.as_object_mut()) {
+                item.insert("content".to_string(), system.clone());
+            }
+        }
+        None => {}
+    }
+}
+
 pub(crate) fn apply_request_hooks(
     body: bytes::Bytes,
     endpoint: compression::CompressibleEndpoint,
     request_id: &str,
     booked_deferred_tokens: Option<i64>,
-) -> (bytes::Bytes, i64, Option<DeferredCredit>) {
+) -> (
+    bytes::Bytes,
+    i64,
+    Vec<crate::turn_hooks::HookTokenDelta>,
+    Option<DeferredCredit>,
+) {
     let mut parsed: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
-        Err(_) => return (body, 0, None),
+        Err(_) => return (body, 0, Vec::new(), None),
     };
     let model = parsed
         .get("model")
@@ -156,6 +252,9 @@ pub(crate) fn apply_request_hooks(
         .cloned()
         .unwrap_or_default();
     let tools = parsed.get("tools").cloned();
+    // The system prompt is a live value too: a hook may rewrite or replace it,
+    // and its delta is booked with the message deltas.
+    let (system, system_slot) = read_system(&parsed);
     // The booked credit leaves out tools the transcript already loaded, so
     // the reconcile must too.
     let loaded = crate::tool_search_deferral::loaded_tool_names(&messages);
@@ -166,9 +265,12 @@ pub(crate) fn apply_request_hooks(
     // saw), hence a tag rather than a fold — mirrors upstream
     // `handlers/anthropic.py` + the OpenAI chat path.
     let tok = headroom_core::tokenizer::get_tokenizer(&model);
+    // The hook chain counts the same history once per hook; memoize exact
+    // counts within this request (upstream 3a9f05c40's `hook_token_counts`).
+    let memo = headroom_core::tokenizer::MemoizingTokenizer::new(&*tok);
     let count_value = |v: &serde_json::Value| -> i64 {
         serde_json::to_string(v)
-            .map(|s| tok.count_text(&s) as i64)
+            .map(|s| memo.count_text(&s) as i64)
             .unwrap_or(0)
     };
     // Upstream f8212a39: deferral has its own credit
@@ -179,6 +281,26 @@ pub(crate) fn apply_request_hooks(
         t.as_ref()
             .map_or(0, |v| count_value(&without_deferral_flags(v)))
     };
+    let count_messages = |messages: &[serde_json::Value]| -> Option<i64> {
+        Some(memo.count_messages(messages) as i64)
+    };
+    // Counted as one message on the same scale as the message delta; empty
+    // values cost nothing (upstream `count_system_tokens`).
+    let count_system = |system: &serde_json::Value| -> Option<i64> {
+        if system.is_null()
+            || system.as_str().is_some_and(str::is_empty)
+            || system.as_array().is_some_and(Vec::is_empty)
+        {
+            return Some(0);
+        }
+        Some(
+            memo.count_messages(&[serde_json::json!({"role": "system", "content": system})]) as i64,
+        )
+    };
+    let counters = crate::turn_hooks::HookTokenCounters {
+        messages: &count_messages,
+        system: &count_system,
+    };
 
     let mut ctx = crate::turn_hooks::TurnContext {
         provider: turn_hook_provider(endpoint).to_string(),
@@ -186,11 +308,15 @@ pub(crate) fn apply_request_hooks(
         messages,
         tools,
         config: None,
+        system: system.clone(),
     };
     let tools_before = count_tools(&ctx.tools);
     let deferred_before = booked_deferred_tokens.map(|_| deferred_by_name(ctx.tools.as_ref()));
-    crate::turn_hooks::run_request_hooks(&mut ctx);
+    let hook_deltas = crate::turn_hooks::run_request_hooks(&mut ctx, Some(&counters));
     let tools_delta = tools_before.saturating_sub(count_tools(&ctx.tools));
+    if ctx.system != system {
+        write_system(&mut parsed, system_slot, &ctx.system);
+    }
     let deferred_credit =
         booked_deferred_tokens
             .zip(deferred_before)
@@ -222,10 +348,15 @@ pub(crate) fn apply_request_hooks(
         }
     }
     match serde_json::to_vec(&parsed) {
-        Ok(v) => (bytes::Bytes::from(v), tools_delta, deferred_credit),
+        Ok(v) => (
+            bytes::Bytes::from(v),
+            tools_delta,
+            hook_deltas,
+            deferred_credit,
+        ),
         Err(e) => {
             tracing::warn!(event = "turn_hooks_reserialize_failed", request_id = %request_id, error = %e, "turn hooks: re-serialize failed; forwarding original body");
-            (body, 0, None)
+            (body, 0, Vec::new(), None)
         }
     }
 }
@@ -252,6 +383,27 @@ pub(super) fn book_hook_tool_delta(ctx: &mut OutcomeContext, tools_delta: i64) {
             .push(format!("turn_hook:tools:{tools_delta}tok"));
     } else if tools_delta < 0 {
         ctx.tokens_saved = ctx.tokens_saved.saturating_add(tools_delta).max(0);
+    }
+}
+
+/// Book one hook's net message+system delta from [`apply_request_hooks`].
+///
+/// A fold is a real prompt reduction, so a saving adds to `tokens_saved` and
+/// names the hook. Growth is sent on every request after, so it comes off
+/// `tokens_saved` like tool growth (upstream 3a9f05c40 nets a hook's deltas
+/// and books only positive nets; booking both sides signed leaves the total
+/// identical).
+pub(super) fn book_hook_token_delta(
+    ctx: &mut OutcomeContext,
+    delta: &crate::turn_hooks::HookTokenDelta,
+) {
+    let net = delta.net();
+    if net > 0 {
+        ctx.tokens_saved = ctx.tokens_saved.saturating_add(net);
+        ctx.transforms_applied
+            .push(format!("turn_hook:{}:{net}tok", delta.hook));
+    } else if net < 0 {
+        ctx.tokens_saved = ctx.tokens_saved.saturating_add(net).max(0);
     }
 }
 
@@ -452,6 +604,7 @@ pub(super) async fn apply_response_hooks(
         messages,
         tools,
         config: None,
+        system: read_system(&template).0,
     };
     // The call we already made counts too: if a hook replaces the response,
     // this original is the one nobody else will read.

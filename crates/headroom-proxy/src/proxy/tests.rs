@@ -1385,6 +1385,35 @@ fn hook_tool_growth_comes_off_the_saving() {
     assert_eq!(shrank.tags["turn_hook_tools_saved_tokens"], "40");
 }
 
+/// A hook that folds messages or the system prompt books a real saving; one
+/// that grows them comes off the saving, clamped at zero (upstream 3a9f05c40).
+#[test]
+fn hook_token_delta_books_savings_and_growth() {
+    let delta = |messages, system| crate::turn_hooks::HookTokenDelta {
+        hook: "fold".to_string(),
+        messages,
+        system,
+    };
+
+    let mut folded = outcome_ctx_for_sizes(1_000, 300);
+    book_hook_token_delta(&mut folded, &delta(100, 20));
+    assert_eq!(folded.tokens_saved, 420, "message and system net together");
+    assert!(
+        folded
+            .transforms_applied
+            .iter()
+            .any(|t| t == "turn_hook:fold:120tok")
+    );
+
+    let mut grew = outcome_ctx_for_sizes(1_000, 300);
+    book_hook_token_delta(&mut grew, &delta(-100, -20));
+    assert_eq!(grew.tokens_saved, 180);
+
+    let mut swamped = outcome_ctx_for_sizes(1_000, 50);
+    book_hook_token_delta(&mut swamped, &delta(-120, 0));
+    assert_eq!(swamped.tokens_saved, 0, "clamped once, never negative");
+}
+
 #[test]
 fn proactive_expansion_cache_write_is_attributed_only_to_injected_requests() {
     let registry = crate::observability::prometheus::registry();

@@ -1526,6 +1526,15 @@ pub fn detect_content_native(content: &str) -> ContentType {
     let stripped = strip_detection_envelope(content);
     let result = super::content_detector::detect_content_type(&stripped);
 
+    // A line-numbered view of source code hides the code behind its prefixes
+    // and reads as plain text, which would route it to Kompress. Only a
+    // PLAIN_TEXT verdict is re-checked (upstream 774a2bd5c).
+    if result.content_type == ContentType::PlainText
+        && let Some(view) = super::content_detector::try_detect_code_view(&stripped)
+    {
+        return view.content_type;
+    }
+
     // HTML misroute guard: grep/build output with <> can be misclassified as HTML
     if result.content_type == ContentType::Html
         && let Some(override_result) = super::content_detector::try_detect_log(&stripped)

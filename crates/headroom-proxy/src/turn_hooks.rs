@@ -45,6 +45,14 @@ pub struct TurnContext {
     pub tools: Option<Value>,
     /// Provider-native, untyped extra config carried alongside the turn.
     pub config: Option<Value>,
+    /// The request's system prompt: Anthropic's top-level `system` (a string
+    /// or `text` blocks), or on the Responses path `instructions` or a
+    /// leading system/developer input item; `Null` elsewhere. A hook may
+    /// rewrite it in place or replace it, and the handler forwards the result;
+    /// the runner books its token delta with the message deltas. It comes
+    /// before the messages in the cache key, so a rewrite must be
+    /// deterministic.
+    pub system: Value,
 }
 
 impl TurnContext {
@@ -59,7 +67,33 @@ impl TurnContext {
             messages,
             tools: None,
             config: None,
+            system: Value::Null,
         }
+    }
+}
+
+/// Token counts a hook's request before and after it runs, so the runner can
+/// book what a hook removed. Closures keep this module independent of the
+/// tokenizer; a `None` count means counting failed and that hook's delta is
+/// left unbooked, never the hook unrun (upstream 3a9f05c40).
+pub struct HookTokenCounters<'a> {
+    pub messages: &'a dyn Fn(&[Value]) -> Option<i64>,
+    /// Tokens of the system prompt, counted on the messages scale.
+    pub system: &'a dyn Fn(&Value) -> Option<i64>,
+}
+
+/// Signed token change from one hook: positive means the hook removed tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookTokenDelta {
+    pub hook: String,
+    pub messages: i64,
+    pub system: i64,
+}
+
+impl HookTokenDelta {
+    /// Net prompt reduction, the amount booked.
+    pub fn net(&self) -> i64 {
+        self.messages + self.system
     }
 }
 
@@ -117,18 +151,63 @@ pub fn clear_turn_hooks() {
 
 // ─── Runners ─────────────────────────────────────────────────────────────
 
-/// Run every hook's `on_request`. Inert when none are registered; a hook that
-/// panics is logged and skipped so it can never take the proxy down.
-pub fn run_request_hooks(ctx: &mut TurnContext) {
+/// Run every hook's `on_request`, reporting each hook's message-token delta.
+///
+/// Inert when none are registered; a hook that panics is logged and skipped so
+/// it can never take the proxy down. With `counters`, a successful post-hook
+/// measurement is the next hook's baseline, so a chain that leaves the
+/// history alone counts it once; a panic or a failed count forces a fresh
+/// baseline. Deltas are signed (positive = removed) and are not netted here:
+/// the caller books savings and growth with [`crate::proxy::book_hook_token_delta`].
+pub fn run_request_hooks(
+    ctx: &mut TurnContext,
+    counters: Option<&HookTokenCounters<'_>>,
+) -> Vec<HookTokenDelta> {
     let hooks = registered_turn_hooks();
+    let mut deltas = Vec::new();
+    let mut after_messages: Option<i64> = None;
+    let mut after_system: Option<i64> = None;
     for hook in &hooks {
+        let before_messages = match counters {
+            Some(c) => after_messages
+                .take()
+                .or_else(|| (c.messages)(&ctx.messages)),
+            None => None,
+        };
+        let before_system = match counters {
+            Some(c) => after_system.take().or_else(|| (c.system)(&ctx.system)),
+            None => None,
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             hook.on_request(ctx);
         }));
         if result.is_err() {
             tracing::error!(event = "turn_hook_on_request_panicked", hook = %hook.name(), "turn hook on_request panicked; skipped");
+            // The request may be half-mutated: book nothing and force a fresh
+            // baseline for the next hook.
+            continue;
+        }
+        if let Some(c) = counters {
+            let after_msg = (c.messages)(&ctx.messages);
+            let after_sys = (c.system)(&ctx.system);
+            let mut delta = HookTokenDelta {
+                hook: hook.name().to_string(),
+                messages: 0,
+                system: 0,
+            };
+            if let (Some(before), Some(after)) = (before_messages, after_msg) {
+                delta.messages = before - after;
+            }
+            if let (Some(before), Some(after)) = (before_system, after_sys) {
+                delta.system = before - after;
+            }
+            deltas.push(delta);
+            // Only a successful measurement may seed the next baseline.
+            after_messages = after_msg;
+            after_system = after_sys;
         }
     }
+    deltas
 }
 
 /// Run every hook's `on_response`, chaining any replacements.
@@ -190,7 +269,7 @@ mod tests {
         let mut c = ctx();
         c.tools = Some(serde_json::json!([{"name": "a"}]));
         let before = c.tools.clone();
-        run_request_hooks(&mut c);
+        run_request_hooks(&mut c, None);
         assert_eq!(c.tools, before);
     }
 
@@ -225,13 +304,93 @@ mod tests {
         register_turn_hook(Arc::new(Shrink));
         let mut c = ctx();
         c.tools = Some(serde_json::json!([{"name": "keep"}, {"name": "drop_me"}]));
-        run_request_hooks(&mut c);
+        run_request_hooks(&mut c, None);
         assert_eq!(c.tools, Some(serde_json::json!([{"name": "keep"}])));
         clear_turn_hooks();
     }
 
-    // ── request-seam tool-shrink attribution ──────────────────────────
+    #[test]
+    fn request_runner_reports_per_hook_message_deltas_and_reuses_the_baseline() {
+        let _g = REGISTRY_LOCK.blocking_lock();
+        clear_turn_hooks();
 
+        struct DropOne;
+        impl TurnHook for DropOne {
+            fn name(&self) -> &str {
+                "drop_one"
+            }
+            fn on_request(&self, ctx: &mut TurnContext) {
+                ctx.messages.pop();
+            }
+        }
+        struct Noop;
+        impl TurnHook for Noop {
+            fn name(&self) -> &str {
+                "noop"
+            }
+        }
+        struct ClearSystem;
+        impl TurnHook for ClearSystem {
+            fn name(&self) -> &str {
+                "clear_system"
+            }
+            fn on_request(&self, ctx: &mut TurnContext) {
+                ctx.system = Value::Null;
+            }
+        }
+
+        register_turn_hook(Arc::new(DropOne));
+        register_turn_hook(Arc::new(Noop));
+        register_turn_hook(Arc::new(ClearSystem));
+        let mut c = ctx();
+        c.messages = vec![
+            serde_json::json!({"role": "user", "content": "a"}),
+            serde_json::json!({"role": "assistant", "content": "b"}),
+        ];
+        c.system = serde_json::json!("a system prompt");
+        let message_calls = AtomicUsize::new(0);
+        let count_messages = |messages: &[Value]| {
+            message_calls.fetch_add(1, Ordering::SeqCst);
+            Some((messages.len() * 10) as i64)
+        };
+        let system_calls = AtomicUsize::new(0);
+        let count_system = |system: &Value| {
+            system_calls.fetch_add(1, Ordering::SeqCst);
+            Some(if system.is_null() { 0 } else { 7 })
+        };
+        let counters = HookTokenCounters {
+            messages: &count_messages,
+            system: &count_system,
+        };
+        let deltas = run_request_hooks(&mut c, Some(&counters));
+        assert_eq!(
+            deltas,
+            vec![
+                HookTokenDelta {
+                    hook: "drop_one".to_string(),
+                    messages: 10,
+                    system: 0,
+                },
+                HookTokenDelta {
+                    hook: "noop".to_string(),
+                    messages: 0,
+                    system: 0,
+                },
+                HookTokenDelta {
+                    hook: "clear_system".to_string(),
+                    messages: 0,
+                    system: 7,
+                },
+            ]
+        );
+        // Baseline then one count after each hook: every hook's "before" is
+        // the previous hook's "after", not a fresh count.
+        assert_eq!(message_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(system_calls.load(Ordering::SeqCst), 4);
+        clear_turn_hooks();
+    }
+
+    // ── request-seam tool-shrink attribution ──────────────────────────
     #[test]
     fn apply_request_hooks_reports_tool_shrink_tokens() {
         use crate::compression::CompressibleEndpoint;
@@ -262,7 +421,7 @@ mod tests {
             }))
             .unwrap(),
         );
-        let (out, saved, _) = crate::proxy::apply_request_hooks(
+        let (out, saved, _, _) = crate::proxy::apply_request_hooks(
             body,
             CompressibleEndpoint::AnthropicMessages,
             "req-test",
@@ -271,6 +430,69 @@ mod tests {
         assert!(saved > 0, "removed schema must count, got {saved}");
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["tools"].as_array().unwrap().len(), 1);
+        clear_turn_hooks();
+    }
+
+    #[test]
+    fn apply_request_hooks_reads_and_writes_back_anthropic_system() {
+        use crate::compression::CompressibleEndpoint;
+        let _g = REGISTRY_LOCK.blocking_lock();
+
+        struct SetSystem(&'static str);
+        impl TurnHook for SetSystem {
+            fn name(&self) -> &str {
+                "set_system"
+            }
+            fn on_request(&self, ctx: &mut TurnContext) {
+                ctx.system = if self.0.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::json!(self.0)
+                };
+            }
+        }
+
+        let body = || {
+            bytes::Bytes::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "model": "claude-x",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "system": "a considerably longer system prompt than the replacement",
+                    "max_tokens": 10,
+                }))
+                .unwrap(),
+            )
+        };
+
+        clear_turn_hooks();
+        register_turn_hook(Arc::new(SetSystem("short")));
+        let (out, _, deltas, _) = crate::proxy::apply_request_hooks(
+            body(),
+            CompressibleEndpoint::AnthropicMessages,
+            "req-test",
+            None,
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["system"], "short");
+        let delta = deltas.iter().find(|d| d.hook == "set_system").unwrap();
+        assert!(delta.system > 0, "system shrink must be measured");
+        assert_eq!(delta.messages, 0);
+
+        clear_turn_hooks();
+        register_turn_hook(Arc::new(SetSystem("")));
+        let (out, _, deltas, _) = crate::proxy::apply_request_hooks(
+            body(),
+            CompressibleEndpoint::AnthropicMessages,
+            "req-test",
+            None,
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(
+            v.get("system").is_none(),
+            "a removed system prompt is dropped"
+        );
+        let delta = deltas.iter().find(|d| d.hook == "set_system").unwrap();
+        assert!(delta.system > 0);
         clear_turn_hooks();
     }
 
@@ -306,7 +528,7 @@ mod tests {
             }))
             .unwrap(),
         );
-        let (out, delta, _) = crate::proxy::apply_request_hooks(
+        let (out, delta, _, _) = crate::proxy::apply_request_hooks(
             body,
             CompressibleEndpoint::AnthropicMessages,
             "req-test",
@@ -370,7 +592,7 @@ mod tests {
             )
         };
 
-        let (_, saved, credit) = run(
+        let (_, saved, _, credit) = run(
             serde_json::json!([]),
             count(serde_json::json!([hot.clone(), cold.clone()])),
         );
@@ -389,7 +611,7 @@ mod tests {
             "type": "tool_search_tool_result",
             "content": {"tool_references": [{"type": "tool_reference", "tool_name": "cold"}]},
         }]}]);
-        let (_, _, credit) = run(loaded, count(serde_json::json!([hot.clone()])));
+        let (_, _, _, credit) = run(loaded, count(serde_json::json!([hot.clone()])));
         assert_eq!(credit.expect("released").tokens, 0);
         clear_turn_hooks();
     }
@@ -407,7 +629,7 @@ mod tests {
             }))
             .unwrap(),
         );
-        let (_, saved, _) = crate::proxy::apply_request_hooks(
+        let (_, saved, _, _) = crate::proxy::apply_request_hooks(
             body,
             CompressibleEndpoint::AnthropicMessages,
             "req-test",
@@ -561,7 +783,7 @@ mod tests {
         }
 
         register_turn_hook(Arc::new(Boom));
-        run_request_hooks(&mut ctx()); // must not panic
+        run_request_hooks(&mut ctx(), None); // must not panic
         clear_turn_hooks();
     }
 

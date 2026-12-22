@@ -2200,7 +2200,9 @@ impl SavingsTracker {
             lifetime_footprint: Value,
         }
         sync_history_rendered(st);
-        let serialised = serde_json::to_string_pretty(&Payload {
+        // Compact separators: this file is machine state, rewritten on every
+        // save, so indentation only costs bytes (upstream 3a9f05c40).
+        let serialised = serde_json::to_string(&Payload {
             schema_version: SCHEMA_VERSION,
             lifetime: lifetime_value(&st.lifetime),
             failed_work: failed_work_value(&st.failed_work),

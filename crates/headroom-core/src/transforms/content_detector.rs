@@ -1426,6 +1426,304 @@ fn try_detect_code(content: &str) -> Option<DetectionResult> {
     ))
 }
 
+// ─── Line-numbered code views (upstream 774a2bd5c) ────────────────────
+
+/// Line-number prefix of a numbered file view: Claude Code `Read` (`  12→`),
+/// `cat -n`/`nl -ba` (`  12\t`), and `grep -n`/`rg -n` on one file (`12:` hits,
+/// `12-` context lines), optionally behind the `path:` / `path-` that
+/// multi-file grep prints.
+static CODE_VIEW_PREFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:[^\s:]+[:-])?\s*(\d+)(?:→|\t|:|-)").unwrap());
+
+/// CommonMark fence: a run of 3+ backticks or tildes, then an optional info string.
+static CODE_VIEW_FENCE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(`{3,}|~{3,})\s*(\S*)").unwrap());
+
+static FENCE_ANYWHERE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`{3,}|~{3,}").unwrap());
+
+/// A `# Heading` at column 0, as Markdown writes it.
+static MARKDOWN_HEADING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#{1,6} \S").unwrap());
+
+const CODE_VIEW_MIN_LINES: usize = 3;
+const CODE_VIEW_MIN_FRACTION: f64 = 0.8;
+const CODE_VIEW_MAX_FENCE_PIECES: usize = 4;
+
+/// What may precede a Markdown fence on its line: indentation, blockquote
+/// and list markers (`> ```text`, `- ```text`, `1. ```text`).
+const FENCE_CONTAINER_CHARS: &str = " \t>*+-.)0123456789";
+
+/// Lines of a view that lie outside fenced examples.
+///
+/// Fences pair as in CommonMark: a closer is a bare run of the opener's
+/// marker, at least as long. A view may end inside an example, so a block
+/// still open at the end runs to the end. A view that starts mid-file may
+/// also start inside one: with `first_bare_fence_closes` an unpaired bare
+/// first fence is read as the closer of a block begun above the view,
+/// dropping the lines before it.
+fn outside_fences(lines: &[String], first_bare_fence_closes: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut opener: Option<String> = None;
+    let mut seen_fence = false;
+    for line in lines {
+        let Some(caps) = CODE_VIEW_FENCE_RE.captures(line) else {
+            if opener.is_none() {
+                out.push(line.clone());
+            }
+            continue;
+        };
+        let run = caps.get(1).unwrap().as_str();
+        let info = caps.get(2).unwrap().as_str();
+        match &opener {
+            Some(open) => {
+                if info.is_empty()
+                    && run.chars().next() == open.chars().next()
+                    && run.chars().count() >= open.chars().count()
+                {
+                    opener = None;
+                }
+            }
+            None => {
+                if info.is_empty() && !seen_fence && first_bare_fence_closes {
+                    out.clear();
+                } else {
+                    opener = Some(run.to_string());
+                }
+            }
+        }
+        seen_fence = true;
+    }
+    out
+}
+
+/// Whether a fence marker follows other text on a line, as in a string
+/// literal or a comment in source; Markdown never puts its fences there.
+fn has_inline_fence(lines: &[String]) -> bool {
+    lines.iter().any(|line| {
+        FENCE_ANYWHERE_RE.find(line).is_some_and(|m| {
+            !line[..m.start()]
+                .trim_matches(|c| FENCE_CONTAINER_CHARS.contains(c))
+                .is_empty()
+        })
+    })
+}
+
+/// The runs of lines between lines that contain a fence marker anywhere.
+fn split_at_fence_markers(lines: &[String]) -> Vec<Vec<String>> {
+    let mut pieces: Vec<Vec<String>> = vec![Vec::new()];
+    for line in lines {
+        if FENCE_ANYWHERE_RE.is_match(line) {
+            pieces.push(Vec::new());
+        } else {
+            pieces
+                .last_mut()
+                .expect("starts with one piece")
+                .push(line.clone());
+        }
+    }
+    pieces
+}
+
+/// Lines outside examples when every line holding a fence marker toggles.
+fn outside_toggled_fences(lines: &[String]) -> Vec<String> {
+    split_at_fence_markers(lines)
+        .into_iter()
+        .step_by(2)
+        .flatten()
+        .collect()
+}
+
+/// A SOURCE_CODE detection of `lines`, or None.
+///
+/// The detector samples a fixed number of rows and scores code hits against
+/// the non-blank rows among them, so blank rows can either crowd code out of
+/// the sample or keep the score above its cutoff. Try the rows as shown, then
+/// without blanks; either finding code is enough.
+fn detect_code(lines: &[String]) -> Option<DetectionResult> {
+    let as_shown = lines.join("\n");
+    let compact = lines
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    for probe in [as_shown, compact] {
+        if probe.trim().is_empty() {
+            continue;
+        }
+        let body = detect_content_type(&probe);
+        if body.content_type == ContentType::SourceCode {
+            return Some(body);
+        }
+    }
+    None
+}
+
+/// How many of `lines` match a source-code pattern (`def`, `import`, ...).
+fn code_signal_lines(lines: &[String]) -> usize {
+    lines
+        .iter()
+        .filter(|line| {
+            CODE_PATTERNS
+                .iter()
+                .any(|cp| cp.patterns.iter().any(|p| p.is_match(line)))
+        })
+        .count()
+}
+
+/// Whether the regex code scorer calls `lines` code, as shown or without blanks.
+///
+/// It needs several same-language pattern hits at a minimum share of the
+/// rows, so it never runs a detector backend and stays cheap per piece.
+fn scores_as_code(lines: &[String]) -> bool {
+    let as_shown = lines.join("\n");
+    let compact = lines
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    [as_shown, compact]
+        .into_iter()
+        .any(|probe| try_detect_code(&probe).is_some_and(|result| result.confidence >= 0.5))
+}
+
+fn has_markdown_heading(lines: &[String]) -> bool {
+    lines.iter().enumerate().any(|(i, line)| {
+        MARKDOWN_HEADING_RE.is_match(line) && i + 1 < lines.len() && lines[i + 1].trim().is_empty()
+    })
+}
+
+fn as_code_view(body: DetectionResult) -> DetectionResult {
+    DetectionResult::new(
+        ContentType::SourceCode,
+        body.confidence.max(0.8),
+        body.metadata,
+    )
+}
+
+/// SOURCE_CODE when `content` is a line-numbered view of source code.
+///
+/// `sed`/`cat -n`/`nl`/`Read`/`grep -n` output prefixes each line with a line
+/// number, which hides the code from the detector, so such views read as
+/// PLAIN_TEXT and reach Kompress, whose word-dropping corrupts code. When
+/// nearly every line carries the prefix, detect the prefix-stripped body
+/// instead; only a SOURCE_CODE body changes the verdict, so numbered prose
+/// (Markdown, text) keeps its PLAIN_TEXT route.
+///
+/// Only the text outside fenced examples is judged: a guide's code examples
+/// do not make it code, and a docstring's example (a log, say) does not hide
+/// the code around it. A view that starts past line 1 may start inside an
+/// example; both readings of its first bare fence are tried, and either one
+/// finding code is enough, since compressing code corrupts it while sparing
+/// prose only forgoes savings.
+///
+/// Expects the detection envelope already stripped, as
+/// `content_router::detect_content_native` passes it.
+pub fn try_detect_code_view(content: &str) -> Option<DetectionResult> {
+    let raw_lines: Vec<String> = content
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .collect();
+    let non_blank = raw_lines
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    if non_blank < CODE_VIEW_MIN_LINES {
+        return None;
+    }
+    let mut body_lines: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut numbered = 0usize;
+    let mut first_line_no: Option<String> = None;
+    for line in &raw_lines {
+        if line.trim().is_empty() {
+            // Plain `nl` leaves blank lines unnumbered; keep them (uncounted)
+            // so Markdown structure such as "heading, blank line" survives.
+            body_lines.push(String::new());
+            continue;
+        }
+        if let Some(caps) = CODE_VIEW_PREFIX_RE.captures(line) {
+            body_lines.push(line[caps.get(0).unwrap().end()..].to_string());
+            numbered += 1;
+            if first_line_no.is_none() {
+                // Compared as text: an unbounded digit run can overflow an
+                // integer. Only ASCII digits fold to "1"; other Unicode
+                // decimals stay distinct and take the conservative path.
+                first_line_no = Some(
+                    caps.get(1)
+                        .unwrap()
+                        .as_str()
+                        .trim_start_matches('0')
+                        .to_string(),
+                );
+            }
+        } else {
+            body_lines.push(line.clone());
+        }
+    }
+    if (numbered as f64) < CODE_VIEW_MIN_FRACTION * (non_blank as f64) {
+        return None;
+    }
+    let readings: &[bool] = if first_line_no.as_deref() == Some("1") {
+        &[false]
+    } else {
+        &[false, true]
+    };
+    for &first_bare_fence_closes in readings {
+        if let Some(body) = detect_code(&outside_fences(&body_lines, first_bare_fence_closes)) {
+            return Some(as_code_view(body));
+        }
+    }
+    let inline_fence = has_inline_fence(&body_lines);
+    if inline_fence && let Some(body) = detect_code(&outside_toggled_fences(&body_lines)) {
+        // Source with a fence in a string or comment: CommonMark pairing
+        // misreads its closer as an opener, so also read every marker line
+        // as a toggle.
+        return Some(as_code_view(body));
+    }
+    // Fence parsing can be fooled (a fence inside a string literal, a view
+    // that skips lines), so code safety must not depend on it: split the view
+    // at every line holding a fence marker and judge each piece alone. Any
+    // piece of code is enough, unless the text outside fences is a Markdown
+    // document. A Markdown fence starts its line, so a fence marker mid-line
+    // (in a string literal or a comment) means source, whatever a licence
+    // header looks like. Only a bounded number of pieces reach the detector:
+    // those with the most lines that look like code, then the largest. A
+    // piece left unjudged keeps the view as code only if the regex code
+    // scorer alone would call it code: a lone keyword-like prose line
+    // ("from the archive ...") is not enough.
+    if !inline_fence && has_markdown_heading(&outside_fences(&body_lines, false)) {
+        return None;
+    }
+    let mut ranked: Vec<(usize, usize, Vec<String>)> = split_at_fence_markers(&body_lines)
+        .into_iter()
+        .map(|piece| {
+            let rows = piece.iter().filter(|line| !line.trim().is_empty()).count();
+            (code_signal_lines(&piece), rows, piece)
+        })
+        .collect();
+    // Descending by (code lines, rows); stable, like Python's `sorted`.
+    ranked
+        .sort_by_key(|(signals, rows, _)| (std::cmp::Reverse(*signals), std::cmp::Reverse(*rows)));
+    ranked.retain(|(_, rows, _)| *rows >= CODE_VIEW_MIN_LINES);
+    for (_, _, piece) in ranked.iter().take(CODE_VIEW_MAX_FENCE_PIECES) {
+        if let Some(body) = detect_code(piece) {
+            return Some(as_code_view(body));
+        }
+    }
+    if ranked
+        .iter()
+        .skip(CODE_VIEW_MAX_FENCE_PIECES)
+        .any(|(_, _, piece)| scores_as_code(piece))
+    {
+        return Some(DetectionResult::new(
+            ContentType::SourceCode,
+            0.8,
+            Map::new(),
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
 
@@ -2301,5 +2599,129 @@ pairs with BYTE-IDENTICAL full names: 704
                        Jenkinsfile:88:    sh 'make test'";
         let r = detect_content_type(content);
         assert_eq!(r.content_type, ContentType::SearchResults);
+    }
+
+    // ── line-numbered code views (upstream 774a2bd5c) ────────────────────
+
+    const CODE_VIEW_CODE: &str = r#"def resolve(self, name: str) -> Path:
+    """Resolve a settings name to a path under the root.
+
+    The name may be relative; absolute names are rejected because the loader
+    must never read outside its root directory. Callers that need to read a
+    file elsewhere should construct a separate loader for that directory.
+    """
+    # Reject absolute paths early so the error message names the input.
+    if name.startswith("/"):
+        raise ValueError(f"absolute settings name not allowed: {name}")
+    return self.root / name
+
+
+def describe(self) -> str:
+    """Return a short human readable description of this loader."""
+    return f"loader at {self.root}"
+"#;
+
+    const CODE_VIEW_MARKDOWN: &str = r#"# Settings guide
+
+This document explains how the settings loader works and why it exists.
+The loader reads a file from disk and parses it into a dictionary that the
+rest of the application uses at startup.
+
+## Usage
+
+Call the load function with a path. If the file is empty the loader raises an
+error so that misconfiguration is caught early rather than at request time.
+Most deployments keep the file next to the binary and never edit it by hand.
+"#;
+
+    fn numbered(text: &str, sep: &str, start: usize) -> String {
+        text.lines()
+            .enumerate()
+            .map(|(i, line)| format!("{:>6}{sep}{line}", start + i))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn numbered_code_view_is_source_code() {
+        // Claude Code Read (`→`), cat -n (`\t`), rg -n on one file (`:`).
+        for sep in ["→", "\t", ":"] {
+            let view = numbered(CODE_VIEW_CODE, sep, 1040);
+            let r = try_detect_code_view(&view).unwrap_or_else(|| panic!("sep {sep:?}"));
+            assert_eq!(r.content_type, ContentType::SourceCode, "sep {sep:?}");
+            assert!(r.confidence >= 0.8);
+        }
+    }
+
+    #[test]
+    fn numbered_markdown_stays_prose() {
+        let view = numbered(CODE_VIEW_MARKDOWN, "→", 1040);
+        assert!(try_detect_code_view(&view).is_none());
+    }
+
+    #[test]
+    fn numbered_markdown_with_code_examples_stays_prose() {
+        let doc = format!(
+            "{CODE_VIEW_MARKDOWN}\n## Example\n\nA typical caller looks like this:\n\n```python\n{CODE_VIEW_CODE}```\n"
+        );
+        assert!(try_detect_code_view(&numbered(&doc, "→", 1)).is_none());
+    }
+
+    #[test]
+    fn numbered_pytest_output_stays_prose() {
+        let pytest = r#"============================= test session starts ==============================
+platform linux -- Python 3.12.1, pytest-8.3.2, pluggy-1.5.0
+collected 42 items
+
+tests/test_loader.py ....................F.....                          [ 61%]
+tests/test_parser.py ................                                    [100%]
+
+=================================== FAILURES ===================================
+    def test_empty_file():
+>       assert load("x") == {}
+E       ValueError: empty settings file
+
+tests/test_loader.py:21: ValueError
+FAILED tests/test_loader.py::test_empty_file - ValueError: empty settings file
+========================= 1 failed, 41 passed in 0.52s ========================"#;
+        // Numbered like a terminal would show it, but the prefixes are not
+        // uniform enough for the 80% rule anyway.
+        assert!(try_detect_code_view(pytest).is_none());
+    }
+
+    #[test]
+    fn numbered_log_stays_prose() {
+        let log = (1..=8)
+            .map(|d| format!("2026-01-0{d} 12:00:0{d} INFO worker started job {d} for queue default and finished"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(try_detect_code_view(&log).is_none());
+    }
+
+    #[test]
+    fn partial_read_starting_at_docstring_fence_stays_code() {
+        // A read of lines 63-90 that begins at the closing ``` of a docstring
+        // example.
+        let excerpt = format!("    ```\n    \"\"\"\n\n{CODE_VIEW_CODE}");
+        let view = numbered(&excerpt, "→", 63);
+        assert!(try_detect_code_view(&view).is_some());
+    }
+
+    #[test]
+    fn partial_read_ending_inside_docstring_log_example_stays_code() {
+        let log = (0..29)
+            .map(|n| {
+                format!(
+                    "        2026-12-11 18:26:{n:02} worker 1: completed queued job {} in 101 ms",
+                    2400 + n
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let excerpt = format!(
+            "{CODE_VIEW_CODE}\n\ndef run(self) -> None:\n    \"\"\"Run queued jobs. Output looks like:\n\n    ```text\n{log}"
+        );
+        let view = numbered(&excerpt, "→", 1040);
+        assert!(try_detect_code_view(&view).is_some());
     }
 }
