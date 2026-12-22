@@ -808,34 +808,18 @@ pub(crate) async fn forward_http(
             &request_id,
             &mut shaper_labels,
         );
-        // Background observer: count the step, maybe start a check, and
-        // append any waiting note to the live tail. Anthropic-shaped turns
-        // only, since the observer's own request is Anthropic-shaped, and
-        // inert unless `--observer` built the runtime. The injected note is
-        // tail content, the same placement memory uses, so the cached
-        // prefix is untouched.
-        let buffered = match state.observer.as_ref() {
-            Some(observer)
-                if matches!(
-                    endpoint,
-                    compression::CompressibleEndpoint::AnthropicMessages
-                ) && !request_session_key.is_empty() =>
-            {
-                match headers_snapshot.as_ref() {
-                    Some(headers) => observer.on_request(crate::observer::ObserverTurn {
-                        state: &state,
-                        body: buffered,
-                        headers,
-                        client_addr,
-                        request_id: &request_id,
-                        session_key: &request_session_key,
-                        path: uri.path(),
-                    }),
-                    None => buffered,
-                }
-            }
-            _ => buffered,
-        };
+        let buffered = forward::run_observer_stage(
+            buffered,
+            forward::RequestScope {
+                state: &state,
+                endpoint,
+                request_id: &request_id,
+                headers_snapshot: &headers_snapshot,
+            },
+            client_addr,
+            &request_session_key,
+            uri.path(),
+        );
 
         // Plan 2 step 1: `parse` gap ends where the ctx block closes. Covers
         // buffer end through ctx/memory transforms; subtract `memory` to
@@ -981,19 +965,8 @@ pub(crate) async fn forward_http(
         // The replay stage above may have adopted another session's prefix
         // for this turn. Hand the donor to the observer so the first-turn
         // event files it as session-key drift rather than new history.
-        if let Some(donor_session_key_hash) = state.replay_store.take_adoption(&request_lane_key) {
-            state.usage_observer.note_prefix_adoption(
-                &request_id,
-                cache_stabilization::usage_observer::PrefixAdoption {
-                    donor_session_key_hash,
-                },
-            );
-        }
+        forward::note_prefix_adoption(&state, &request_id, &request_lane_key);
 
-        // Snapshot the prefix as the replay stage leaves it, to be checked
-        // against what actually goes out. See [`message_digests`]. Gated the
-        // same way as the outbound drift reading below, since both want a body
-        // whose shape this code understands.
         let post_replay_digests = request_api_kind.and_then(|_| message_digests(&body_to_send));
 
         // PR-E4: OpenAI `prompt_cache_key` auto-injection.
@@ -1140,16 +1113,13 @@ pub(crate) async fn forward_http(
         // Savings ledger: the request carried the model id (learned from the
         // sanitized buffered body via the outcome context) and the compression
         // stage already measured before/after — record both before the send.
-        if let Some(p) = pending_stats.as_mut() {
-            if let Some(ctx) = outcome_ctx.as_ref() {
-                p.set_model(&ctx.model);
-            }
-            p.set_compression(
-                compress_tokens_before.max(0) as u64,
-                (compress_tokens_before - compress_tokens_saved).max(0) as u64,
-                compress_strategies.clone(),
-            );
-        }
+        forward::note_request_side_stats(
+            pending_stats.as_mut(),
+            outcome_ctx.as_ref(),
+            compress_tokens_before,
+            compress_tokens_saved,
+            &compress_strategies,
+        );
         // Forward the request with retry on transient errors (429, 529, 5xx).
         forward::send_buffered_with_retry(
             &state,
@@ -1400,6 +1370,9 @@ mod tests;
 
 #[cfg(test)]
 mod inbound_metrics_tests;
+
+#[cfg(test)]
+mod reasoning_block_tests;
 
 #[cfg(test)]
 mod timing_field_tests;

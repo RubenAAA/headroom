@@ -1641,6 +1641,46 @@ pub struct LogCompressor {
     levels: LevelClassifier,
 }
 
+/// The lines of a log sorted into the groups selection draws from.
+#[derive(Default)]
+struct Categorized {
+    errors: Vec<LogLine>,
+    low_confidence_errors: Vec<LogLine>,
+    fails: Vec<LogLine>,
+    warnings: Vec<LogLine>,
+    summaries: Vec<LogLine>,
+    stack_traces: Vec<Vec<LogLine>>,
+}
+
+/// Single pass to categorize (Python does 4).
+fn categorize(log_lines: &[LogLine]) -> Categorized {
+    let mut out = Categorized::default();
+    let mut current_stack: Vec<LogLine> = Vec::new();
+    for line in log_lines {
+        match line.level {
+            LogLevel::Error if line.low_confidence_error => {
+                out.low_confidence_errors.push(line.clone())
+            }
+            LogLevel::Error => out.errors.push(line.clone()),
+            LogLevel::Fail => out.fails.push(line.clone()),
+            LogLevel::Warn => out.warnings.push(line.clone()),
+            _ => {}
+        }
+        if line.is_stack_trace {
+            current_stack.push(line.clone());
+        } else if !current_stack.is_empty() {
+            out.stack_traces.push(std::mem::take(&mut current_stack));
+        }
+        if line.is_summary {
+            out.summaries.push(line.clone());
+        }
+    }
+    if !current_stack.is_empty() {
+        out.stack_traces.push(current_stack);
+    }
+    out
+}
+
 impl LogCompressor {
     pub fn new(config: LogCompressorConfig) -> Self {
         Self {
@@ -1928,6 +1968,45 @@ impl LogCompressor {
         collapsed_frame_indices
     }
 
+    /// A line ranks by its highest level, but a lower-level `\r` segment on
+    /// it (`ERROR retrying\rWARN: read-only mode`) may claim that level's
+    /// spare quota, so it never displaces a line kept by its own level.
+    /// It is capped at the admitting level's score, so under the global
+    /// line cap it cannot evict an error the error quota picked.
+    fn admit_cr_segments(
+        &self,
+        log_lines: &[LogLine],
+        selected: &mut BTreeSet<LogLine>,
+        mut spare_fails: usize,
+        mut spare_warnings: usize,
+    ) {
+        for line in log_lines {
+            if spare_fails == 0 && spare_warnings == 0 {
+                break;
+            }
+            for level in inline_cr_segment_levels(&line.content, &self.levels) {
+                let spare = match level {
+                    LogLevel::Fail if line.level == LogLevel::Error => &mut spare_fails,
+                    LogLevel::Warn if matches!(line.level, LogLevel::Error | LogLevel::Fail) => {
+                        &mut spare_warnings
+                    }
+                    _ => continue,
+                };
+                if *spare > 0 && !selected.contains(line) {
+                    *spare -= 1;
+                    let as_admitted = LogLine {
+                        level,
+                        low_confidence_error: false,
+                        ..line.clone()
+                    };
+                    let mut admitted = line.clone();
+                    admitted.score = score_log_line(&as_admitted).min(line.score);
+                    selected.insert(admitted);
+                }
+            }
+        }
+    }
+
     pub fn select_lines(
         &self,
         log_lines: &[LogLine],
@@ -1940,37 +2019,14 @@ impl LogCompressor {
         let adaptive_max =
             compute_optimal_k(&all_strings, bias, 10, Some(self.config.max_total_lines));
 
-        // Single pass to categorize (Python does 4).
-        let mut errors: Vec<LogLine> = Vec::new();
-        let mut low_confidence_errors: Vec<LogLine> = Vec::new();
-        let mut fails: Vec<LogLine> = Vec::new();
-        let mut warnings: Vec<LogLine> = Vec::new();
-        let mut summaries: Vec<LogLine> = Vec::new();
-        let mut stack_traces: Vec<Vec<LogLine>> = Vec::new();
-        let mut current_stack: Vec<LogLine> = Vec::new();
-
-        for line in log_lines {
-            match line.level {
-                LogLevel::Error if line.low_confidence_error => {
-                    low_confidence_errors.push(line.clone())
-                }
-                LogLevel::Error => errors.push(line.clone()),
-                LogLevel::Fail => fails.push(line.clone()),
-                LogLevel::Warn => warnings.push(line.clone()),
-                _ => {}
-            }
-            if line.is_stack_trace {
-                current_stack.push(line.clone());
-            } else if !current_stack.is_empty() {
-                stack_traces.push(std::mem::take(&mut current_stack));
-            }
-            if line.is_summary {
-                summaries.push(line.clone());
-            }
-        }
-        if !current_stack.is_empty() {
-            stack_traces.push(current_stack);
-        }
+        let Categorized {
+            errors,
+            low_confidence_errors,
+            fails,
+            warnings,
+            summaries,
+            stack_traces,
+        } = categorize(log_lines);
         stats.stack_traces_seen = stack_traces.len();
 
         let mut selected: BTreeSet<LogLine> = BTreeSet::new();
@@ -1997,7 +2053,7 @@ impl LogCompressor {
             }
         }
         let picked_fails = self.select_with_first_last(&fails, self.config.max_errors);
-        let mut spare_fails = self.config.max_errors.saturating_sub(picked_fails.len());
+        let spare_fails = self.config.max_errors.saturating_sub(picked_fails.len());
         for line in picked_fails {
             selected.insert(line);
         }
@@ -2009,41 +2065,12 @@ impl LogCompressor {
         } else {
             warnings
         };
-        let mut spare_warnings = self.config.max_warnings.saturating_sub(warnings.len());
+        let spare_warnings = self.config.max_warnings.saturating_sub(warnings.len());
         for line in warnings.into_iter().take(self.config.max_warnings) {
             selected.insert(line);
         }
 
-        // A line ranks by its highest level, but a lower-level `\r` segment on
-        // it (`ERROR retrying\rWARN: read-only mode`) may claim that level's
-        // spare quota, so it never displaces a line kept by its own level.
-        // It is capped at the admitting level's score, so under the global
-        // line cap it cannot evict an error the error quota picked.
-        for line in log_lines {
-            if spare_fails == 0 && spare_warnings == 0 {
-                break;
-            }
-            for level in inline_cr_segment_levels(&line.content, &self.levels) {
-                let spare = match level {
-                    LogLevel::Fail if line.level == LogLevel::Error => &mut spare_fails,
-                    LogLevel::Warn if matches!(line.level, LogLevel::Error | LogLevel::Fail) => {
-                        &mut spare_warnings
-                    }
-                    _ => continue,
-                };
-                if *spare > 0 && !selected.contains(line) {
-                    *spare -= 1;
-                    let as_admitted = LogLine {
-                        level,
-                        low_confidence_error: false,
-                        ..line.clone()
-                    };
-                    let mut admitted = line.clone();
-                    admitted.score = score_log_line(&as_admitted).min(line.score);
-                    selected.insert(admitted);
-                }
-            }
-        }
+        self.admit_cr_segments(log_lines, &mut selected, spare_fails, spare_warnings);
 
         let collapsed_frame_indices = self.select_stack_traces(&stack_traces, &mut selected, stats);
 

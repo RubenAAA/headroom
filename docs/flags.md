@@ -1096,6 +1096,19 @@ Options:
           [env: HEADROOM_BUDGET_PERIOD=]
           [default: daily]
 
+      --fleet-lead-reserve-pct <FLEET_LEAD_RESERVE_PCT>
+          Percentage of the request/token rate helpers cannot spend, so the lead keeps headroom. Applies only to requests carrying `x-headroom-fleet-id` with a role other than `lead`. 0 disables
+          
+          [env: HEADROOM_FLEET_LEAD_RESERVE_PCT=]
+          [default: 20]
+
+      --fleet-monitor <FLEET_MONITOR>
+          Gateway tool-call monitor for fleet traffic: a rule hit pauses the whole fleet until an operator resumes it. Only requests carrying `x-headroom-fleet-id` are ever inspected
+          
+          [env: HEADROOM_FLEET_MONITOR=]
+          [default: true]
+          [possible values: true, false]
+
       --min-tokens-to-crush <MIN_TOKENS_TO_CRUSH>
           Minimum token count before a message is eligible for compression.
           

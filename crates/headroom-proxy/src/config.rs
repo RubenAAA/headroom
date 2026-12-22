@@ -3348,7 +3348,7 @@ pub struct Config {
     /// Budget aggregation period ("hourly", "daily", "monthly").
     pub budget_period: String,
     /// Percentage of the request/token rate helpers cannot spend, so the
-    /// lead keeps headroom. Fleet traffic only; see [`admission`].
+    /// lead keeps headroom. Fleet traffic only; see [`crate::admission`].
     pub fleet_lead_reserve_pct: f64,
     /// Run the gateway tool-call monitor on fleet traffic. See
     /// [`crate::fleet_monitor`].

@@ -187,6 +187,77 @@ pub(crate) fn run_prereplay_holds(
     }
 }
 
+/// Background observer: count the step, maybe start a check, and append any
+/// waiting note to the live tail. Anthropic-shaped turns only, since the
+/// observer's own request is Anthropic-shaped, and inert unless `--observer`
+/// built the runtime. The note is tail content, the same placement memory
+/// uses, so the cached prefix is untouched.
+pub(crate) fn run_observer_stage(
+    body: bytes::Bytes,
+    scope: RequestScope<'_>,
+    client_addr: SocketAddr,
+    session_key: &str,
+    path: &str,
+) -> bytes::Bytes {
+    let (Some(observer), Some(headers)) = (
+        scope.state.observer.as_ref(),
+        scope.headers_snapshot.as_ref(),
+    ) else {
+        return body;
+    };
+    let anthropic = matches!(
+        scope.endpoint,
+        compression::CompressibleEndpoint::AnthropicMessages
+    );
+    if !anthropic || session_key.is_empty() {
+        return body;
+    }
+    observer.on_request(crate::observer::ObserverTurn {
+        state: scope.state,
+        body,
+        headers,
+        client_addr,
+        request_id: scope.request_id,
+        session_key,
+        path,
+    })
+}
+
+/// Tells the usage observer when the replay store just adopted another
+/// session's prefix for this lane.
+pub(crate) fn note_prefix_adoption(state: &AppState, request_id: &str, lane_key: &str) {
+    if let Some(donor_session_key_hash) = state.replay_store.take_adoption(lane_key) {
+        state.usage_observer.note_prefix_adoption(
+            request_id,
+            cache_stabilization::usage_observer::PrefixAdoption {
+                donor_session_key_hash,
+            },
+        );
+    }
+}
+
+/// Fills the savings record with what is known before the send: the model and
+/// the compression totals.
+pub(crate) fn note_request_side_stats(
+    pending: Option<&mut capture::PendingRecord>,
+    ctx: Option<&OutcomeContext>,
+    tokens_before: i64,
+    tokens_saved: i64,
+    strategies: &[String],
+) {
+    let Some(pending) = pending else {
+        return;
+    };
+    if let Some(ctx) = ctx {
+        pending.set_model(&ctx.model);
+    }
+    pending.set_compression(
+        tokens_before.max(0) as u64,
+        (tokens_before - tokens_saved).max(0) as u64,
+        strategies.to_vec(),
+    );
+}
+
 /// Runs the prefix-replay overlay over the compressed body.
 ///
 /// Replays the previously-forwarded prefix byte-identical when this turn

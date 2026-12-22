@@ -129,7 +129,7 @@ impl TurnHookUsage {
 /// signed tool-schema delta, tokens before minus after (measured on the final
 /// tools object, so in-place shrinks count; negative when a hook added a
 /// tool). [`book_hook_tool_delta`] books it. The per-hook message deltas are
-/// returned too (positive = removed); [`book_hook_message_delta`] books those.
+/// returned too (positive = removed); [`book_hook_token_delta`] books those.
 /// Callers MUST gate on a non-empty registry so the empty-registry path is a
 /// byte-identical no-op (this fn re-serializes and would perturb bytes).
 ///

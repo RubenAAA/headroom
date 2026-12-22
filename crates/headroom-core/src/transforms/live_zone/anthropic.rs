@@ -619,56 +619,25 @@ pub(super) fn compress_one_block(
                 // populate the store with hashes whose markers
                 // never reach the wire (still correct, but wastes
                 // storage capacity).
-                if let (Some(store), Some(hash)) = (ccr_store, ccr_hash_emitted.as_deref()) {
-                    if store.put(hash, content_text) {
-                        // The compressor's own retrieval instruction (e.g. the
-                        // diff `Retrieve full diff: hash=` MD5 key) must resolve
-                        // through the same store.
-                        if let Some(key) = advertised_key.as_deref()
-                            && !store.put(key, content_text)
-                        {
-                            tracing::warn!(
-                                event = "ccr_put_failed",
-                                target = "ccr.live_zone",
-                                hash = %key,
-                                "ccr_put_failed for the compressor-advertised key"
-                            );
-                        }
-                        // One line per marker that reaches the wire. Joined to
-                        // `ccr_retrieval_call` on `hash`, it gives the rate at
-                        // which the model asks for each strategy's blocks back
-                        // and the tokens those retrievals undo
-                        // (`scripts/ccr-marker-rate.py`).
-                        tracing::info!(
-                            event = "ccr_marker_offered",
-                            target = "ccr.live_zone",
-                            hash = %hash,
-                            strategy = strategy,
-                            original_tokens = original_tokens,
-                            compressed_tokens = compressed_tokens,
-                            "ccr marker offered"
-                        );
-                    } else {
-                        // A marker whose original never reached the store
-                        // points the model at a hash it cannot fetch, and
-                        // the dropped content is lost. Forward the block as
-                        // it came (upstream 185454be).
-                        tracing::warn!(
-                            event = "ccr_put_failed",
-                            target = "ccr.live_zone",
-                            hash = %hash,
-                            "ccr_put_failed; forwarding the original block"
-                        );
-                        return BlockOutcome {
-                            message_index,
-                            block_index,
-                            block_type,
-                            action: BlockAction::CompressorError {
-                                strategy,
-                                error: "ccr store refused the original".to_string(),
-                            },
-                        };
-                    }
+                if let (Some(store), Some(hash)) = (ccr_store, ccr_hash_emitted.as_deref())
+                    && !store_original(
+                        store,
+                        hash,
+                        advertised_key.as_deref(),
+                        content_text,
+                        strategy,
+                        (original_tokens, compressed_tokens),
+                    )
+                {
+                    return BlockOutcome {
+                        message_index,
+                        block_index,
+                        block_type,
+                        action: BlockAction::CompressorError {
+                            strategy,
+                            error: "ccr store refused the original".to_string(),
+                        },
+                    };
                 }
                 let replacement_bytes = serde_json::to_vec(&compressed_for_replacement)
                     .expect("string is always JSON-encodable");
@@ -697,6 +666,56 @@ pub(super) fn compress_one_block(
             action: BlockAction::CompressorError { strategy, error },
         },
     }
+}
+
+/// Persist a block's original under the hash its marker names. `false` when
+/// the store refused it.
+fn store_original(
+    store: &dyn CcrStore,
+    hash: &str,
+    advertised_key: Option<&str>,
+    content_text: &str,
+    strategy: &'static str,
+    (original_tokens, compressed_tokens): (usize, usize),
+) -> bool {
+    if !store.put(hash, content_text) {
+        // A marker whose original never reached the store points the model
+        // at a hash it cannot fetch, and the dropped content is lost.
+        // Forward the block as it came (upstream 185454be).
+        tracing::warn!(
+            event = "ccr_put_failed",
+            target = "ccr.live_zone",
+            hash = %hash,
+            "ccr_put_failed; forwarding the original block"
+        );
+        return false;
+    }
+    // The compressor's own retrieval instruction (e.g. the diff
+    // `Retrieve full diff: hash=` MD5 key) must resolve through the same store.
+    if let Some(key) = advertised_key
+        && !store.put(key, content_text)
+    {
+        tracing::warn!(
+            event = "ccr_put_failed",
+            target = "ccr.live_zone",
+            hash = %key,
+            "ccr_put_failed for the compressor-advertised key"
+        );
+    }
+    // One line per marker that reaches the wire. Joined to
+    // `ccr_retrieval_call` on `hash`, it gives the rate at which the model
+    // asks for each strategy's blocks back and the tokens those retrievals
+    // undo (`scripts/ccr-marker-rate.py`).
+    tracing::info!(
+        event = "ccr_marker_offered",
+        target = "ccr.live_zone",
+        hash = %hash,
+        strategy = strategy,
+        original_tokens = original_tokens,
+        compressed_tokens = compressed_tokens,
+        "ccr marker offered"
+    );
+    true
 }
 
 /// The `compact_lossless` kind that fits a detected content type, or

@@ -158,7 +158,7 @@ pub fn clear_turn_hooks() {
 /// measurement is the next hook's baseline, so a chain that leaves the
 /// history alone counts it once; a panic or a failed count forces a fresh
 /// baseline. Deltas are signed (positive = removed) and are not netted here:
-/// the caller books savings and growth with [`crate::proxy::book_hook_token_delta`].
+/// the caller books savings and growth with `proxy::book_hook_token_delta`.
 pub fn run_request_hooks(
     ctx: &mut TurnContext,
     counters: Option<&HookTokenCounters<'_>>,

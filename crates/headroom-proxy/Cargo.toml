@@ -82,7 +82,6 @@ image = { version = "0.25", default-features = false, features = [
   "jpeg",
   "png",
 ] }
-libc = "0.2"
 # `mi_collect`, so the memory-release sweep hands freed pages back at once.
 # Same crate `mimalloc` already links. See `spawn_memory_release` in `src/main.rs`.
 libmimalloc-sys = { version = "0.1", features = ["extended"] }

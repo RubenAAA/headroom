@@ -389,21 +389,40 @@ fn report(
             dims,
             early_drift,
             reference_agent,
-        } => tracing::warn!(
-            event = "fleet_prefix_diverged",
-            fleet_hash = %fleet,
-            role = %role,
-            agent = %agent,
-            reference_agent = %bounded_label(reference_agent),
-            task = %task,
-            api = api_label(kind),
-            dims = %dims,
-            early_drift = %early_drift.as_deref().unwrap_or(""),
-            hash_prefix = %hash_prefix,
-            "fleet request diverges from the shared prefix; it will not hit the fleet's cache"
+        } => report_diverged(
+            identity,
+            kind,
+            &hash_prefix,
+            dims,
+            early_drift,
+            reference_agent,
         ),
     }
     crate::observability::fleet_prefix::observe(&fleet, &role, verdict_status(verdict));
+}
+
+/// The divergence line, apart from [`report`] to keep each small.
+fn report_diverged(
+    identity: &FleetIdentity,
+    kind: ApiKind,
+    hash_prefix: &str,
+    dims: &str,
+    early_drift: &Option<String>,
+    reference_agent: &str,
+) {
+    tracing::warn!(
+        event = "fleet_prefix_diverged",
+        fleet_hash = %label_hash(&identity.fleet),
+        role = %bounded_label(&identity.role),
+        agent = %bounded_label(&identity.agent),
+        reference_agent = %bounded_label(reference_agent),
+        task = %identity.task.as_deref().map(bounded_label).unwrap_or_default(),
+        api = api_label(kind),
+        dims = %dims,
+        early_drift = %early_drift.as_deref().unwrap_or(""),
+        hash_prefix = %hash_prefix,
+        "fleet request diverges from the shared prefix; it will not hit the fleet's cache"
+    );
 }
 
 /// Bounded status label for the counter.
