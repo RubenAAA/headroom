@@ -574,7 +574,17 @@ async fn fleet_helper_note_reaches_the_lead_it_names() {
     wait_for_count(&url, "finished", 2).await;
 
     let model = "claude-3-5-sonnet-20241022";
-    let lead = json!([{"role": "user", "content": "lead"}]);
+    // A headless session ends its turns with a system reminder. The note
+    // skips a summary request, whose text is thrown away, and waits.
+    let summary = json!([
+        {"role": "user", "content": "Your task is to create a detailed summary of this"},
+        {"role": "system", "content": "a reminder"}]);
+    assert_eq!(post_turn(&url, model, None, &summary).await, 200);
+    let body = main_bodies(&mock).await.pop().unwrap();
+    assert!(!body.contains("from your subagent"), "{body}");
+
+    let lead = json!([{"role": "user", "content": "lead"},
+        {"role": "system", "content": "a reminder"}]);
     assert_eq!(post_turn(&url, model, None, &lead).await, 200);
     let body = main_bodies(&mock).await.pop().unwrap();
     assert_eq!(body.matches("from your subagent").count(), 1, "{body}");

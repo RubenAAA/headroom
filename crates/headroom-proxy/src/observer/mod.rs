@@ -501,6 +501,7 @@ fn state_key(headers: &HeaderMap, parsed: &Value, session_key: &str) -> StateKey
 /// requests, and the summary request that replaces the history.
 fn is_throwaway_turn(messages: &[Value]) -> bool {
     use crate::cache_stabilization::prefix_replay::{is_ephemeral_eval_tail, is_side_errand};
+    let messages = without_trailing_system(messages);
     let is_summary_request = messages.last().is_some_and(|last| {
         let is_request = |text: &str| {
             text.trim_start()
@@ -860,12 +861,7 @@ impl ObserverRuntime {
         session_key: &str,
     ) -> Option<String> {
         // Only a live user tail can carry a note; otherwise it waits.
-        let eligible = messages.last().is_some_and(|m| {
-            m.get("role").and_then(Value::as_str) == Some("user")
-                && m.get("content")
-                    .is_some_and(|c| c.is_string() || c.is_array())
-        });
-        if !eligible {
+        if live_user_message(messages).is_none() {
             tracing::debug!(
                 event = "observer_note_not_injected",
                 request_id = %request_id,
@@ -1292,6 +1288,26 @@ fn format_note(findings: &[Finding]) -> String {
     out
 }
 
+/// The turn without the `system` messages (reminders) Claude Code may put
+/// after the user message, as a headless session does. They are as new as that
+/// message, so it is still the live tail.
+fn without_trailing_system(messages: &[Value]) -> &[Value] {
+    let is_system = |m: &Value| m.get("role").and_then(Value::as_str) == Some("system");
+    let end = messages.iter().rposition(|m| !is_system(m));
+    &messages[..end.map_or(0, |index| index + 1)]
+}
+
+/// Index of the user message this turn ends with, if it can carry a note.
+fn live_user_message(messages: &[Value]) -> Option<usize> {
+    let messages = without_trailing_system(messages);
+    let last = messages.last()?;
+    let carries_text = last
+        .get("content")
+        .is_some_and(|c| c.is_string() || c.is_array());
+    (last.get("role").and_then(Value::as_str) == Some("user") && carries_text)
+        .then(|| messages.len() - 1)
+}
+
 /// Append `note` to the last user message, string or block content.
 ///
 /// The latest user message is the live tail, so growing it cannot invalidate
@@ -1301,13 +1317,10 @@ pub(crate) fn append_to_latest_user_tail(parsed: &mut Value, note: &str) -> bool
     let Some(messages) = parsed.get_mut("messages").and_then(Value::as_array_mut) else {
         return false;
     };
-    let Some(last) = messages.last_mut() else {
+    let Some(index) = live_user_message(messages) else {
         return false;
     };
-    if last.get("role").and_then(Value::as_str) != Some("user") {
-        return false;
-    }
-    match last.get_mut("content") {
+    match messages[index].get_mut("content") {
         Some(Value::String(text)) => {
             text.push_str("\n\n");
             text.push_str(note);
