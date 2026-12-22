@@ -353,6 +353,7 @@ pub async fn proxy_auth_gate(
     // Before the token check: loopback callers skip it, and a page in the
     // user's browser reaches the proxy as a loopback caller (upstream
     // `ab1d0292`).
+    let peer_ip = peer.map(|p| p.ip().to_string());
     if let Some(refusal) = crate::browser_origin::refuse_untrusted_browser(
         req.method(),
         req.uri().path(),
