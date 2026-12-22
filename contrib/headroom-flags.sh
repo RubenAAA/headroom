@@ -101,6 +101,13 @@ if [ -r "$HOME/.config/headroom/fireworks.env" ]; then
   source "$HOME/.config/headroom/fireworks.env"
 fi
 
+# Inbound token for callers that are not this machine (a trusted gateway, a
+# non-loopback bind). Loopback callers never need it. Private file, never here.
+if [ -r "$HOME/.config/headroom/proxy-token.env" ]; then
+  # shellcheck source=/dev/null
+  source "$HOME/.config/headroom/proxy-token.env"
+fi
+
 # How long a routed target is skipped after a turn had to fall back to the
 # client's own model, in seconds. Default 300, `0` disables the skip so every
 # turn re-probes the routed upstream. A rerouted turn whose upstream answers
