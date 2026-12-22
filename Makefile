@@ -117,7 +117,7 @@ bench:
 	$(CARGO) bench --workspace
 
 build-proxy:
-	$(CARGO) build --release -p headroom-proxy --bins
+	$(CARGO) build --release -p headroom-proxy -p headroom-egress --bins
 	@BIN=target/release/headroom-proxy; \
 	if command -v strip >/dev/null 2>&1; then strip "$$BIN" || true; fi; \
 	SIZE=$$(wc -c < "$$BIN"); \

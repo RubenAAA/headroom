@@ -24,10 +24,6 @@ path = "src/main.rs"
 name = "headroom"
 path = "src/bin/headroom_cli.rs"
 
-[[bin]]
-name = "egress-relay"
-path = "src/bin/egress_relay.rs"
-
 [features]
 # Pass-through to headroom-core. `ml` is OFF by default, so a stock build is
 # the fast lexical one; turning it ON (`--features ml`) restores ONNX Runtime

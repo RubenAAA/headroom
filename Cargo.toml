@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/headroom-core",
+  "crates/headroom-egress",
   "crates/headroom-parity",
   "crates/headroom-proxy",
   "crates/headroom-py",
@@ -14,6 +15,7 @@ members = [
 # because pyo3 can dynamically link here for the cdylib used by tests.
 default-members = [
   "crates/headroom-core",
+  "crates/headroom-egress",
   "crates/headroom-proxy",
   "crates/headroom-simulators",
   "crates/headroom-parity",
