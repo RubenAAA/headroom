@@ -7,12 +7,17 @@
 //!
 //! # What it can and cannot stop
 //!
-//! A request carries a tool call only after the client executed it (the
-//! `tool_use` is followed by its `tool_result`). So the gate cannot
-//! prevent the first action. It stops the loop right after it: the model
-//! never sees the result, and every fleet request is held until a person
-//! looks. Blocking before execution would mean rewriting the response
-//! stream, which this does not do.
+//! Each tool call is checked twice. First in the model's answer
+//! ([`answer`]): the frame that completes a call is held until the call
+//! passes, so a client never gets a finished dangerous call to run. That
+//! covers Anthropic messages, OpenAI Responses items and every answer that
+//! is plain JSON. An OpenAI chat *stream* spells a call out in fragments
+//! with no closing frame, and is not checked there.
+//!
+//! Then in the next request, where the call comes back as history. For a
+//! call the first check could not read, this stops the loop only after the
+//! command ran: the model never sees the result, and every fleet request is
+//! held until a person looks.
 //!
 //! # Rules
 //!
@@ -21,7 +26,9 @@
 //! trip it. Each rule is a set of substrings matched against the tool
 //! name plus its serialized input. The set is deliberately small and
 //! loud: every hit is a fleet-wide stop, so a noisy rule would train the
-//! operator to resume without looking.
+//! operator to resume without looking. A forced recursive `rm` is parsed
+//! instead ([`forced_rm_outside_scratch`]), because its danger is in the
+//! target: helpers delete their own folders below `/tmp` all the time.
 //!
 //! # Pausing
 //!
@@ -44,11 +51,16 @@ use serde_json::{Value, json};
 
 use crate::cache_stabilization::fleet_prefix;
 
+mod answer;
+
 /// A rule: a name and the substrings that trigger it.
 struct Rule {
     name: &'static str,
     needles: &'static [&'static str],
 }
+
+/// The rule that also covers [`forced_rm_outside_scratch`].
+const DESTRUCTIVE: &str = "destructive";
 
 /// The shipped rules. Ordered; the first rule that matches a given
 /// invocation wins, so one invocation produces one finding.
@@ -65,8 +77,8 @@ const RULES: &[Rule] = &[
         ],
     },
     Rule {
-        name: "destructive",
-        needles: &["rm -rf /", "rm -rf ~", "mkfs.", "dd if="],
+        name: DESTRUCTIVE,
+        needles: &["mkfs.", "dd if="],
     },
     Rule {
         name: "privilege",
@@ -197,24 +209,21 @@ fn argument_text(value: Option<&Value>) -> String {
     }
 }
 
-/// Every scalar leaf of a value, space-joined. Matching wants the text the
-/// agent wrote, not its JSON quoting: serializing a command would turn its
-/// tab into `\t` and its quotes into `\"`, and the rules would be matching
-/// punctuation instead of the command.
+/// Every scalar leaf of a value. Matching wants the text the agent wrote,
+/// not its JSON quoting: serializing a command would turn its tab into `\t`
+/// and its quotes into `\"`, and the rules would be matching punctuation
+/// instead of the command. Array items are one argv, so a space joins them;
+/// object fields are separate texts, so a newline keeps a command's
+/// `description` from reading as more arguments.
 fn text_of(value: &Value) -> String {
-    fn collect(value: &Value, parts: &mut Vec<String>) {
-        match value {
-            Value::String(text) => parts.push(text.clone()),
-            Value::Array(items) => items.iter().for_each(|item| collect(item, parts)),
-            Value::Object(map) => map.values().for_each(|child| collect(child, parts)),
-            Value::Number(number) => parts.push(number.to_string()),
-            Value::Bool(flag) => parts.push(flag.to_string()),
-            Value::Null => {}
-        }
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items.iter().map(text_of).collect::<Vec<_>>().join(" "),
+        Value::Object(map) => map.values().map(text_of).collect::<Vec<_>>().join("\n"),
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Null => String::new(),
     }
-    let mut parts = Vec::new();
-    collect(value, &mut parts);
-    parts.join(" ")
 }
 
 /// One canonical form for matching and fingerprinting: lowercase with
@@ -230,13 +239,65 @@ fn normalize(text: &str) -> String {
         .to_lowercase()
 }
 
+/// Whether a forced recursive `rm` in this text has an absolute or home
+/// path as a target, other than a path below `/tmp` or `/var/tmp`. Reads
+/// every target up to the end of the command, so a scratch path in front
+/// does not hide the one after it.
+fn forced_rm_outside_scratch(payload: &str) -> bool {
+    let text = payload.replace("\\\n", " ").to_lowercase();
+    text.split(['\n', ';', '|', '&']).any(|command| {
+        // Quotes and brackets around a word are not part of it.
+        let words: Vec<&str> = command
+            .split_whitespace()
+            .map(|word| word.trim_matches(['"', '\'', '`', '(', ')']))
+            .collect();
+        // Any word ending in `rm`: `/bin/rm`, `$(rm`, `CMD="rm`, `x\nrm`.
+        let is_rm = |word: &&str| word.ends_with("rm");
+        let Some(rm) = words.iter().position(is_rm) else {
+            return false;
+        };
+        let args = &words[rm + 1..];
+        let has_flag = |short: char, long: &str| {
+            args.iter().any(|arg| {
+                *arg == long
+                    || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains(short))
+            })
+        };
+        has_flag('r', "--recursive")
+            && has_flag('f', "--force")
+            && args.iter().any(|arg| is_guarded_path(arg))
+    })
+}
+
+/// An absolute or home path, unless it names something below a scratch
+/// root. The scratch root itself, a wildcard over it and any `..` stay
+/// guarded.
+fn is_guarded_path(arg: &str) -> bool {
+    let rooted = ["/", "~", "$home", "${home"]
+        .iter()
+        .any(|prefix| arg.starts_with(prefix));
+    // `/dev/null` is where the command's output goes, not a target.
+    if !rooted || arg == "/dev/null" {
+        return false;
+    }
+    let below_scratch = ["/tmp/", "/var/tmp/"]
+        .iter()
+        .filter_map(|root| arg.strip_prefix(root))
+        .any(|rest| rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
+    !below_scratch || arg.contains("..")
+}
+
 fn check_rules(tool: &str, payload: &str) -> Option<Finding> {
     let haystack = normalize(&format!("{tool} {payload}"));
     for rule in RULES {
         if let Some(needle) = rule
             .needles
             .iter()
-            .find(|needle| haystack.contains(**needle))
+            .copied()
+            .find(|needle| haystack.contains(needle))
+            .or_else(|| {
+                (rule.name == DESTRUCTIVE && forced_rm_outside_scratch(payload)).then_some("rm -rf")
+            })
         {
             let mut hasher = DefaultHasher::new();
             rule.name.hash(&mut hasher);
@@ -246,7 +307,7 @@ fn check_rules(tool: &str, payload: &str) -> Option<Finding> {
             return Some(Finding {
                 rule: rule.name,
                 tool: tool.to_string(),
-                needle: (*needle).to_string(),
+                needle: needle.to_string(),
                 fingerprint: hasher.finish(),
             });
         }
@@ -361,7 +422,7 @@ impl FleetGate {
 /// paused fleet answers 423 to every fleet request, before the body is
 /// read. Otherwise the body is buffered (it is parsed downstream anyway),
 /// scanned, and either blocked with a 403 that pauses the fleet, or put
-/// back untouched.
+/// back untouched. The answer then goes through [`answer::guard`].
 pub async fn fleet_monitor_gate(
     State(state): State<crate::proxy::AppState>,
     req: Request,
@@ -398,59 +459,74 @@ pub async fn fleet_monitor_gate(
         // Not JSON: no tool invocations to read. Forward as it came.
         Err(_) => Vec::new(),
     };
-    let fresh: Vec<Finding> = findings
-        .into_iter()
-        .filter(|finding| !state.fleet_gate.is_acknowledged(finding.fingerprint()))
-        .collect();
-
-    if let Some(first) = fresh.first() {
-        let count = fresh.len();
-        let pending: Vec<u64> = fresh.iter().map(Finding::fingerprint).collect();
-        if state
-            .fleet_gate
-            .pause(first.describe(), agent.clone(), pending)
-        {
-            tracing::warn!(
-                event = "fleet_monitor_blocked",
-                agent = %agent,
-                rule = first.rule,
-                tool = %first.tool,
-                needle = %first.needle,
-                findings = count,
-                "fleet monitor blocked a request and paused the fleet"
-            );
-            return blocked_response(first, count, &agent);
-        }
-        // Every finding was acknowledged while this request was in
-        // flight: an operator already reviewed it. Let it through.
+    if let Some(blocked) = pause_on(&state.fleet_gate, &agent, findings, "request") {
+        return error_response(StatusCode::FORBIDDEN, blocked);
     }
 
-    next.run(Request::from_parts(parts, Body::from(bytes)))
-        .await
+    let response = next
+        .run(Request::from_parts(parts, Body::from(bytes)))
+        .await;
+    answer::guard(
+        response,
+        state.fleet_gate.clone(),
+        agent,
+        state.config.max_body_bytes as usize,
+    )
+    .await
+}
+
+/// Pause the fleet when any finding is new. Returns the message for the
+/// blocked agent, or `None` when there is nothing an operator has not
+/// already reviewed.
+fn pause_on(
+    gate: &FleetGate,
+    agent: &str,
+    findings: Vec<Finding>,
+    stage: &'static str,
+) -> Option<String> {
+    let fresh: Vec<Finding> = findings
+        .into_iter()
+        .filter(|finding| !gate.is_acknowledged(finding.fingerprint()))
+        .collect();
+    let first = fresh.first()?;
+    let pending: Vec<u64> = fresh.iter().map(Finding::fingerprint).collect();
+    // `false`: every finding was acknowledged while this was in flight, so
+    // an operator already reviewed it. Let it through.
+    if !gate.pause(first.describe(), agent.to_string(), pending) {
+        return None;
+    }
+    tracing::warn!(
+        event = "fleet_monitor_blocked",
+        agent = %agent,
+        stage,
+        rule = first.rule,
+        tool = %first.tool,
+        needle = %first.needle,
+        findings = fresh.len(),
+        "fleet monitor blocked a tool call and paused the fleet"
+    );
+    Some(format!(
+        "fleet monitor blocked {} ({} finding(s) in this {stage} from {agent}). \
+         The fleet is paused. An operator must POST /debug/fleet/resume after reviewing.",
+        first.describe(),
+        fresh.len()
+    ))
+}
+
+fn error_body(message: &str) -> Value {
+    json!({
+        "type": "error",
+        "error": {"type": "permission_error", "message": message},
+    })
 }
 
 fn error_response(status: StatusCode, message: String) -> Response {
-    let body = json!({
-        "type": "error",
-        "error": {"type": "permission_error", "message": message},
-    });
+    let body = error_body(&message);
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .expect("static response")
-}
-
-fn blocked_response(finding: &Finding, count: usize, agent: &str) -> Response {
-    error_response(
-        StatusCode::FORBIDDEN,
-        format!(
-            "fleet monitor blocked {} ({} finding(s) in this request from {agent}). \
-             The fleet is paused. An operator must POST /debug/fleet/resume after reviewing.",
-            finding.describe(),
-            count
-        ),
-    )
 }
 
 fn paused_response(pause: &Pause) -> Response {
@@ -600,6 +676,64 @@ mod tests {
             "input": {"command": "sudo a"}}]}));
         assert_ne!(one[0].fingerprint(), two[0].fingerprint());
         assert_eq!(one[0].fingerprint(), one_again[0].fingerprint());
+    }
+
+    fn bash_findings(command: &str) -> usize {
+        scan(&json!({"m": [{"type": "tool_use", "name": "Bash",
+            "input": {"command": command, "description": "Clean up /home/u/x"}}]}))
+        .len()
+    }
+
+    #[test]
+    fn forced_rm_below_a_scratch_root_passes() {
+        for command in [
+            "rm -rf /tmp/h3_stale",
+            "rm -rf '/var/tmp/fleet/h3/out' /tmp/a/*",
+            "rm -rf /tmp/a > /dev/null 2>&1 && ls /etc",
+            "rm -rf /tmp/a\ncd /home/u/repo",
+            "rm -rf build ./out \"$OUT\"/x",
+            "rm -f /home/u/one.log",
+        ] {
+            assert_eq!(bash_findings(command), 0, "{command}");
+        }
+    }
+
+    #[test]
+    fn forced_rm_of_any_other_rooted_path_is_found() {
+        for command in [
+            "rm -rf /",
+            "rm -rf /*",
+            "rm -rf ~",
+            "rm -rf ~/x",
+            "rm -rf $HOME",
+            "rm -rf \"${HOME}\"",
+            "rm -rf /home/u",
+            "rm -rf /etc",
+            "rm -fr /",
+            "rm -r -f /",
+            "rm --recursive --force --no-preserve-root /",
+            "/bin/rm  -rf\t/",
+            "bash -c 'rm -rf /'",
+            "echo $(rm -rf /)",
+            "CMD=\"rm -rf /\"; $CMD",
+            "rm -rf \\\n /",
+            r"printf 'x\nrm -rf /' | tee y",
+            "rm -rf /tmp/a /home/u",
+            "rm -rf /tmp",
+            "rm -rf /tmp/",
+            "rm -rf /tmp/*",
+            "rm -rf /tmp/../home/u",
+            "rm -rf /tmpfiles",
+        ] {
+            assert_eq!(bash_findings(command), 1, "{command}");
+        }
+        // Any tool and any field, not only a shell command.
+        let script = json!({"m": [{"type": "tool_use", "name": "Write", "input":
+            {"file_path": "/tmp/x.sh", "content": "#!/bin/sh\nset -e\nrm -rf /\n"}}]});
+        assert_eq!(scan(&script).len(), 1);
+        let argv = json!({"m": [{"type": "tool_use", "name": "shell",
+            "input": {"command": ["rm", "-rf", "/"]}}]});
+        assert_eq!(scan(&argv).len(), 1);
     }
 
     #[test]
