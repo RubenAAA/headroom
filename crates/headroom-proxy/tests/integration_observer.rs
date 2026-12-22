@@ -531,6 +531,57 @@ async fn note_survives_a_summary_and_reaches_the_parent() {
     proxy.shutdown().await;
 }
 
+/// A fleet helper is a session of its own. Its high note reaches the lead it
+/// names, once; a helper that names none keeps its note to itself.
+#[tokio::test]
+async fn fleet_helper_note_reaches_the_lead_it_names() {
+    let mock = MockServer::start().await;
+    mount_observer(&mock, NOTE).await;
+    mount_main(&mock).await;
+    let proxy = start_proxy_with(mock.uri().as_str(), |cfg| observer_config(cfg, 1)).await;
+    let url = proxy.url();
+    let helper_turn = async |session: &str, lead: Option<&str>| {
+        let mut request = common::shared_client()
+            .post(format!("{url}/v1/messages"))
+            .header("authorization", "Bearer test-key")
+            .header("anthropic-version", "2023-06-01")
+            .header("x-claude-code-session-id", session)
+            .header("x-headroom-fleet-id", "flt")
+            .header("x-headroom-agent-role", "helper")
+            .header("x-headroom-agent-id", "h1");
+        if let Some(lead) = lead {
+            request = request.header("x-headroom-lead-session", lead);
+        }
+        let response = request
+            .json(&json!({
+                "model": "claude-3-5-sonnet-20241022",
+                "max_tokens": 100,
+                "stream": true,
+                "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+                "messages": first_turn(),
+            }))
+            .send()
+            .await
+            .expect("proxy answers");
+        assert_eq!(response.status(), 200);
+        response.bytes().await.expect("body arrives");
+    };
+
+    helper_turn("helper-alone", None).await;
+    wait_for_count(&url, "finished", 1).await;
+    // "sess-1" is the session `post_turn` speaks for.
+    helper_turn("helper-led", Some("sess-1")).await;
+    wait_for_count(&url, "finished", 2).await;
+
+    let model = "claude-3-5-sonnet-20241022";
+    let lead = json!([{"role": "user", "content": "lead"}]);
+    assert_eq!(post_turn(&url, model, None, &lead).await, 200);
+    let body = main_bodies(&mock).await.pop().unwrap();
+    assert_eq!(body.matches("from your subagent").count(), 1, "{body}");
+
+    proxy.shutdown().await;
+}
+
 /// A lost check is counted and runs again on the next step, not an interval
 /// later.
 #[tokio::test]

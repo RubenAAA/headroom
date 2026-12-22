@@ -25,7 +25,9 @@
 //!
 //! State is keyed by Claude Code's session and agent headers when present, so
 //! it survives a context summary; a subagent's high-severity notes also go to
-//! its parent. Clients without those headers use the proxy's session key.
+//! its parent. A fleet helper is a session of its own, so it names its lead in
+//! [`LEAD_SESSION_HEADER`] and the lead hears them. Clients without the session
+//! header use the proxy's session key.
 //!
 //! Findings are deduplicated by topic and text similarity and remembered
 //! per session. Repeats are treated as ignored suggestions and double the
@@ -53,6 +55,10 @@ pub use findings::{Finding, Severity};
 
 /// Marks the observer's own request so it cannot observe itself.
 pub const OBSERVER_MARKER_HEADER: &str = "x-headroom-observer";
+
+/// The Claude Code session id of the lead that should hear a fleet helper's
+/// notes. Set by the launcher next to `x-headroom-fleet-id`.
+pub const LEAD_SESSION_HEADER: &str = "x-headroom-lead-session";
 
 /// Sessions remembered at once. Each entry is a few hundred bytes plus the
 /// recent notes; the working set is active conversations, like the drift
@@ -478,12 +484,16 @@ fn state_key(headers: &HeaderMap, parsed: &Value, session_key: &str) -> StateKey
     let bucket = if has_own_tool { "agent" } else { "bare" };
     let key_of = |agent: &str, bucket: &str| format!("cc:{session}:{agent}:{bucket}");
     let agent = header("x-claude-code-agent-id");
+    let lead = header(LEAD_SESSION_HEADER).filter(|lead| *lead != session);
     StateKey {
         key: key_of(agent.unwrap_or("main"), bucket),
-        parent: agent.map(|_| {
-            let parent = header("x-claude-code-parent-agent-id").unwrap_or("main");
-            key_of(parent, "agent")
-        }),
+        parent: match agent {
+            Some(_) => {
+                let parent = header("x-claude-code-parent-agent-id").unwrap_or("main");
+                Some(key_of(parent, "agent"))
+            }
+            None => lead.map(|lead| format!("cc:{lead}:main:agent")),
+        },
     }
 }
 
