@@ -233,3 +233,63 @@ async fn harmless_answer_is_relayed_unchanged() {
     assert_eq!(answers[0], (200, stream));
     assert_eq!(next, 200);
 }
+
+/// Two calls open at once: each is checked when its own block completes.
+#[tokio::test]
+async fn overlapping_calls_are_both_checked() {
+    let block = |kind: &str, index: u8, rest: serde_json::Value| {
+        let mut frame = json!({"type": format!("content_block_{kind}"), "index": index});
+        frame
+            .as_object_mut()
+            .unwrap()
+            .extend(rest.as_object().unwrap().clone());
+        format!("event: content_block_{kind}\ndata: {frame}\n\n")
+    };
+    let start =
+        json!({"content_block": {"type": "tool_use", "id": "t", "name": "Bash", "input": {}}});
+    let call = |command: &str| {
+        json!({"delta": {"type": "input_json_delta",
+            "partial_json": json!({"command": command}).to_string()}})
+    };
+    let stream = [
+        block("start", 0, start.clone()),
+        block("start", 1, start),
+        block("delta", 1, call("ls")),
+        block("delta", 0, call("rm -rf /home/someone")),
+        block("stop", 1, json!({})),
+        block("stop", 0, json!({})),
+    ]
+    .concat();
+    let (answers, next) = answer_of(sse(stream), false).await;
+    let body = &answers[0].1;
+    assert_eq!(
+        body.matches("event: content_block_stop").count(),
+        1,
+        "{body}"
+    );
+    assert!(body.contains("event: error"), "{body}");
+    assert_eq!(next, 423);
+}
+
+/// The directory a session opened in is its own to clean, and only that one.
+#[tokio::test]
+async fn cd_into_the_sessions_own_worktree_is_not_outside() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(upstream_reply()))
+        .mount(&upstream)
+        .await;
+    let proxy = start_proxy(&upstream.uri()).await;
+    let base = proxy.url();
+    let turn = |command: &str| {
+        let mut body = body_with_command(command);
+        body["messages"][0]["content"] =
+            json!("# Environment\n - Primary working directory: /home/u/wt\n");
+        body
+    };
+    let own = turn("cd /home/u/wt && rm -rf build");
+    assert_eq!(post(&base, &FLEET, &own).await, 200);
+    let other = turn("cd /home/u/other && rm -rf build");
+    assert_eq!(post(&base, &FLEET, &other).await, 403);
+    proxy.shutdown().await;
+}

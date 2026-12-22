@@ -296,6 +296,12 @@ async fn post_turn(
     status
 }
 
+async fn observed_sessions(proxy_url: &str) -> String {
+    let url = format!("{proxy_url}/debug/observer-notes");
+    let answer = common::shared_client().get(url).send().await;
+    answer.expect("answers").text().await.expect("text")
+}
+
 async fn check_counts(proxy_url: &str) -> serde_json::Value {
     let notes: serde_json::Value = common::shared_client()
         .get(format!("{proxy_url}/debug/observer-notes"))
@@ -532,7 +538,8 @@ async fn note_survives_a_summary_and_reaches_the_parent() {
 }
 
 /// A fleet helper is a session of its own. Its high note reaches the lead it
-/// names, once; a helper that names none keeps its note to itself.
+/// names, once. A helper that names none keeps its note to itself, and so does
+/// a session outside any fleet that names one.
 #[tokio::test]
 async fn fleet_helper_note_reaches_the_lead_it_names() {
     let mock = MockServer::start().await;
@@ -540,15 +547,17 @@ async fn fleet_helper_note_reaches_the_lead_it_names() {
     mount_main(&mock).await;
     let proxy = start_proxy_with(mock.uri().as_str(), |cfg| observer_config(cfg, 1)).await;
     let url = proxy.url();
-    let helper_turn = async |session: &str, lead: Option<&str>| {
+    let helper_turn = async |session: &str, fleet: bool, lead: Option<&str>| {
         let mut request = common::shared_client()
             .post(format!("{url}/v1/messages"))
             .header("authorization", "Bearer test-key")
             .header("anthropic-version", "2023-06-01")
             .header("x-claude-code-session-id", session)
-            .header("x-headroom-fleet-id", "flt")
             .header("x-headroom-agent-role", "helper")
             .header("x-headroom-agent-id", "h1");
+        if fleet {
+            request = request.header("x-headroom-fleet-id", "flt");
+        }
         if let Some(lead) = lead {
             request = request.header("x-headroom-lead-session", lead);
         }
@@ -567,13 +576,16 @@ async fn fleet_helper_note_reaches_the_lead_it_names() {
         response.bytes().await.expect("body arrives");
     };
 
-    helper_turn("helper-alone", None).await;
-    wait_for_count(&url, "finished", 1).await;
-    // "sess-1" is the session `post_turn` speaks for.
-    helper_turn("helper-led", Some("sess-1")).await;
-    wait_for_count(&url, "finished", 2).await;
-
     let model = "claude-3-5-sonnet-20241022";
+    helper_turn("helper-alone", true, None).await;
+    helper_turn("no-fleet", false, Some("sess-1")).await;
+    wait_for_count(&url, "finished", 2).await;
+    // "sess-1" is the session `post_turn` speaks for.
+    let sessions = observed_sessions(&url).await;
+    assert!(!sessions.contains("cc:sess-1:"), "{sessions}");
+    helper_turn("helper-led", true, Some("sess-1")).await;
+    wait_for_count(&url, "finished", 3).await;
+
     // A headless session ends its turns with a system reminder. The note
     // skips a summary request, whose text is thrown away, and waits.
     let summary = json!([

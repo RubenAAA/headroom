@@ -685,25 +685,41 @@ pub(super) fn identity_header_is_trusted(client_ip: Option<&str>) -> bool {
 /// Missing peer metadata is not evidence of loopback, so it fails closed —
 /// unlike [`crate::loopback_guard::is_loopback_host`], which treats `None` as
 /// local for the benefit of test clients.
+///
+/// The observer's lead-session header goes the same way: it puts notes in
+/// another session's conversation. It is also dropped for a caller that a
+/// gateway on this machine relays, whose peer address is loopback.
 pub(super) async fn strip_untrusted_identity(
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     const USER_ID_HEADER: &str = "x-headroom-user-id";
-    if req.headers().contains_key(USER_ID_HEADER) {
-        let client_ip = req
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ci| ci.0.ip().to_string());
-        if !identity_header_is_trusted(client_ip.as_deref()) {
-            req.headers_mut().remove(USER_ID_HEADER);
-            tracing::warn!(
-                event = "identity_header_stripped",
-                header = USER_ID_HEADER,
-                client_ip = client_ip.as_deref().unwrap_or("unknown"),
-                "ignoring x-headroom-user-id from a non-loopback caller"
-            );
-        }
+    let lead_header = crate::observer::LEAD_SESSION_HEADER;
+    let client_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string());
+    let client_ip = client_ip.as_deref();
+    let loopback = identity_header_is_trusted(client_ip);
+    let relayed = req
+        .extensions()
+        .get::<crate::proxy_auth::NonLocalCaller>()
+        .is_some();
+    if !loopback && req.headers_mut().remove(USER_ID_HEADER).is_some() {
+        tracing::warn!(
+            event = "identity_header_stripped",
+            header = USER_ID_HEADER,
+            client_ip = client_ip.unwrap_or("unknown"),
+            "ignoring x-headroom-user-id from a non-loopback caller"
+        );
+    }
+    if (!loopback || relayed) && req.headers_mut().remove(lead_header).is_some() {
+        tracing::warn!(
+            event = "identity_header_stripped",
+            header = lead_header,
+            client_ip = client_ip.unwrap_or("unknown"),
+            "ignoring x-headroom-lead-session from a caller that is not local"
+        );
     }
     next.run(req).await
 }
@@ -867,6 +883,42 @@ mod identity_trust_tests {
                 !identity_header_is_trusted(Some(ip)),
                 "{ip} must not be trusted"
             );
+        }
+    }
+
+    /// Only a local caller may name the session its notes go to; one relayed
+    /// by a gateway on this machine is not local.
+    #[tokio::test]
+    async fn lead_session_header_is_kept_for_local_callers_only() {
+        use tower::ServiceExt;
+        let header = crate::observer::LEAD_SESSION_HEADER;
+        let router = axum::Router::new()
+            .route(
+                "/",
+                get(async move |headers: HeaderMap| headers.contains_key(header).to_string()),
+            )
+            .layer(axum::middleware::from_fn(strip_untrusted_identity));
+        for (peer, relayed, kept) in [
+            (Some("127.0.0.1:9"), false, "true"),
+            (Some("127.0.0.1:9"), true, "false"),
+            (Some("10.0.0.5:9"), false, "false"),
+            (None, false, "false"),
+        ] {
+            let mut req = axum::extract::Request::builder()
+                .header(header, "sess-1")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            if let Some(peer) = peer {
+                let peer: SocketAddr = peer.parse().unwrap();
+                req.extensions_mut().insert(ConnectInfo(peer));
+            }
+            if relayed {
+                req.extensions_mut()
+                    .insert(crate::proxy_auth::NonLocalCaller);
+            }
+            let answer = router.clone().oneshot(req).await.unwrap();
+            let body = axum::body::to_bytes(answer.into_body(), 64).await.unwrap();
+            assert_eq!(body, kept, "{peer:?} relayed={relayed}");
         }
     }
 

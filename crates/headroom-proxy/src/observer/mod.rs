@@ -57,7 +57,8 @@ pub use findings::{Finding, Severity};
 pub const OBSERVER_MARKER_HEADER: &str = "x-headroom-observer";
 
 /// The Claude Code session id of the lead that should hear a fleet helper's
-/// notes. Set by the launcher next to `x-headroom-fleet-id`.
+/// notes. Set by the launcher next to `x-headroom-fleet-id`, without which it
+/// is ignored; the router drops it from callers that are not local.
 pub const LEAD_SESSION_HEADER: &str = "x-headroom-lead-session";
 
 /// Sessions remembered at once. Each entry is a few hundred bytes plus the
@@ -484,7 +485,9 @@ fn state_key(headers: &HeaderMap, parsed: &Value, session_key: &str) -> StateKey
     let bucket = if has_own_tool { "agent" } else { "bare" };
     let key_of = |agent: &str, bucket: &str| format!("cc:{session}:{agent}:{bucket}");
     let agent = header("x-claude-code-agent-id");
-    let lead = header(LEAD_SESSION_HEADER).filter(|lead| *lead != session);
+    let lead = header(crate::cache_stabilization::fleet_prefix::FLEET_ID_HEADER)
+        .and_then(|_| header(LEAD_SESSION_HEADER))
+        .filter(|lead| *lead != session);
     StateKey {
         key: key_of(agent.unwrap_or("main"), bucket),
         parent: match agent {
