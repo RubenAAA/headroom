@@ -278,6 +278,28 @@ pub(super) fn mount_debug_routes(router: Router<AppState>) -> Router<AppState> {
         )
     }
 
+    /// What the replay store holds and the process's resident size, so a
+    /// growing proxy can be read without a debugger. The replay walk holds its
+    /// lock for the length of the count; this is for an operator's curl.
+    async fn debug_memory(
+        axum::extract::State(state): axum::extract::State<AppState>,
+    ) -> axum::response::Json<serde_json::Value> {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let field_kb = |name: &str| -> Option<u64> {
+            status
+                .lines()
+                .find(|l| l.starts_with(name))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        };
+        axum::response::Json(serde_json::json!({
+            "rss_kb": field_kb("VmRSS:"),
+            "peak_rss_kb": field_kb("VmHWM:"),
+            "swap_kb": field_kb("VmSwap:"),
+            "replay_store": state.replay_store.memory_stats(),
+        }))
+    }
+
     async fn debug_zen_egresses(
         axum::extract::State(state): axum::extract::State<AppState>,
     ) -> axum::response::Json<serde_json::Value> {
@@ -312,6 +334,7 @@ pub(super) fn mount_debug_routes(router: Router<AppState>) -> Router<AppState> {
             "/debug/fleet/resume",
             post(crate::fleet_monitor::debug_fleet_resume),
         )
+        .route("/debug/memory", get(debug_memory))
         .route(
             "/debug/zen-egresses/{egress_id}/maintenance",
             post(debug_zen_egress_maintenance),

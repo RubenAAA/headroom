@@ -14,6 +14,10 @@ file here is a finding, with its own title, claim and evidence window.
   a turn mixing a proxy memory call with a client call lost auto mode's
   `safeguard_results` when the stream was rebuilt, so Claude Code fell back
   to its own classifier. Fixed 2026-12-20.
+- [`replay-store-held-idle-sessions.md`](replay-store-held-idle-sessions.md):
+  idle prefix-replay trackers and never-completed parked turns stayed
+  resident until LRU pressure; 1.3 GB + 3.7 GB swap after a day. Now
+  released on a timer, with a per-thread mimalloc purge.
 - [`zen-free-tier-refuses-proxy.md`](zen-free-tier-refuses-proxy.md):
   Zen answered every routed request for a week with `FreeUsageLimitError`;
   the unbounded 429 hold parked 881 turns and none recovered. Router and

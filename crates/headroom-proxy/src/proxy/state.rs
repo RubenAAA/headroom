@@ -734,6 +734,7 @@ impl AppState {
                 std::path::PathBuf::from(&config.replay_store_dir),
             )
         };
+        replay_store.set_session_ttl(config.replay_session_ttl);
         // A prefix adopted from another session carries that session's offload
         // digests, so the gate must learn them under the adopter's key too.
         if let Some(runtime) = ctx_offload.as_ref() {

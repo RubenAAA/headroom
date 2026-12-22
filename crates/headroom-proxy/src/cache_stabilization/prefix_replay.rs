@@ -159,6 +159,7 @@ mod compare;
 mod divergence;
 mod fetched;
 mod overlay;
+mod release;
 mod store;
 mod tracker;
 
@@ -167,7 +168,8 @@ mod tracker;
 // otherwise warn that they re-export nothing.
 #[allow(unused_imports)]
 pub use self::{
-    breakpoints::*, compare::*, divergence::*, fetched::*, overlay::*, store::*, tracker::*,
+    breakpoints::*, compare::*, divergence::*, fetched::*, overlay::*, release::*, store::*,
+    tracker::*,
 };
 
 /// Why a turn declined to replay its cached prefix. Non-replaying turns were

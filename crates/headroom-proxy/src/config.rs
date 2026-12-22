@@ -1175,6 +1175,44 @@ pub struct CliArgs {
     )]
     pub replay_store_dir: String,
 
+    /// How long a session's replay prefix stays usable after its last turn.
+    ///
+    /// Default `1h`, the provider cache tier the proxy asks for: past it the
+    /// provider has dropped the prefix, so replaying it buys nothing. The
+    /// memory release below frees trackers idle this long.
+    #[arg(
+        long = "replay-session-ttl",
+        env = "HEADROOM_PROXY_REPLAY_SESSION_TTL",
+        default_value = "1h",
+        value_parser = parse_duration
+    )]
+    pub replay_session_ttl: Duration,
+
+    /// How often the proxy frees replay-store memory no session can still use,
+    /// then asks the allocator to return free pages to the OS. `0s` turns
+    /// the sweep off, which is how every build before it behaved.
+    ///
+    /// Idle trackers stayed resident until LRU pressure at 1000 sessions:
+    /// 1.3 GB resident plus 3.7 GB swapped after a day on 2026-12-19.
+    #[arg(
+        long = "memory-release-interval",
+        env = "HEADROOM_PROXY_MEMORY_RELEASE_INTERVAL",
+        default_value = "60s",
+        value_parser = parse_duration
+    )]
+    pub memory_release_interval: Duration,
+
+    /// Estimated heap, in MiB, that live replay trackers may hold before the
+    /// sweep drops the least recently used ones that have a current copy
+    /// under `--replay-store-dir`. They load back from disk on their next
+    /// turn. `0` means no cap. Without a store dir nothing is dropped.
+    #[arg(
+        long = "replay-memory-cap-mb",
+        env = "HEADROOM_PROXY_REPLAY_MEMORY_CAP_MB",
+        default_value_t = 1024
+    )]
+    pub replay_memory_cap_mb: usize,
+
     /// Hold the working-directory line in the `system` preamble to the value
     /// each conversation opened with, and state the live one at the message
     /// tail.
@@ -3041,6 +3079,12 @@ pub struct Config {
     /// Where forwarded prefixes are persisted so they survive a restart. Empty
     /// keeps them in memory only.
     pub replay_store_dir: String,
+    /// See `--replay-session-ttl`.
+    pub replay_session_ttl: Duration,
+    /// See `--memory-release-interval`. Zero disables the sweep.
+    pub memory_release_interval: Duration,
+    /// See `--replay-memory-cap-mb`, in bytes. Zero means no cap.
+    pub replay_memory_cap_bytes: usize,
     /// CTX-3: min serialized byte length for a block to be offloaded.
     pub ctx_offload_min_bytes: usize,
     /// CTX-3: offload on the OpenCode Zen route too.
@@ -3426,6 +3470,9 @@ impl Config {
             cache_stampede_gate: args.cache_stampede_gate,
             cache_stampede_wait_cap: args.cache_stampede_wait_cap,
             replay_store_dir: args.replay_store_dir.clone(),
+            replay_session_ttl: args.replay_session_ttl,
+            memory_release_interval: args.memory_release_interval,
+            replay_memory_cap_bytes: args.replay_memory_cap_mb.saturating_mul(1024 * 1024),
             ctx_offload_min_bytes: args.ctx_offload_min_bytes,
             ctx_offload_zen: args.ctx_offload_zen,
             ctx_offload_spark_min_bytes: args.ctx_offload_spark_min_bytes,
@@ -3746,6 +3793,9 @@ impl Config {
             cache_stampede_gate: false,
             cache_stampede_wait_cap: Duration::from_secs(10),
             replay_store_dir: String::new(),
+            replay_session_ttl: Duration::from_secs(3600),
+            memory_release_interval: Duration::ZERO,
+            replay_memory_cap_bytes: 0,
             ctx_offload_min_bytes: 50_000,
             ctx_offload_zen: false,
             ctx_offload_spark_min_bytes: 0,

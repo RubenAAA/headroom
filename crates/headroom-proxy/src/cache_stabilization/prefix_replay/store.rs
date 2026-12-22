@@ -17,6 +17,10 @@ pub(super) struct PendingTurn {
     /// went out under. Recorded into the tracker at completion so the adoption
     /// gate can compare it against a later turn's post-hold system.
     pub(super) forwarded_system_hash: String,
+    /// When the turn was parked. A turn whose client went away never reaches
+    /// [`SessionReplayStore::complete`]; the release sweep uses this to drop
+    /// it instead of holding two full message arrays until LRU pressure.
+    pub(super) parked_at: Instant,
 }
 
 /// One session's prefix, on disk, so a proxy restart does not throw it away.
@@ -416,6 +420,10 @@ pub struct SessionReplayStore {
     /// Apart from the trackers so a rebuild boundary, which resets a tracker,
     /// does not send the session back to fetching what it already has.
     pub(super) fetched: Arc<Mutex<LruCache<String, std::collections::HashSet<String>>>>,
+    /// Estimated heap per tracker, keyed by session and stamped with the
+    /// `last_activity` it was measured at, so a release pass walks only the
+    /// trackers that changed since the last one. See [`super::release`].
+    pub(super) sized: Arc<Mutex<std::collections::HashMap<String, (Instant, usize)>>>,
 }
 
 impl std::fmt::Debug for SessionReplayStore {
@@ -536,6 +544,7 @@ impl SessionReplayStore {
             persist_lock: Arc::new(Mutex::new(())),
             recent_adoptions: Arc::new(Mutex::new(LruCache::new(pending_cap))),
             fetched: Arc::new(Mutex::new(LruCache::new(cap))),
+            sized: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -1140,6 +1149,12 @@ impl SessionReplayStore {
         self.session_ttl = ttl;
     }
 
+    /// Set how long a session's prefix stays usable after its last turn.
+    /// See [`SESSION_TTL`] for the default and why it is an hour.
+    pub fn set_session_ttl(&mut self, ttl: Duration) {
+        self.session_ttl = ttl;
+    }
+
     /// Invalidate a session's stored prefix (drift/rebuild boundary).
     pub fn invalidate(&self, session_key: &str) {
         if let Ok(mut guard) = self.trackers.lock()
@@ -1170,6 +1185,7 @@ impl SessionReplayStore {
                     original_messages,
                     forwarded_messages,
                     forwarded_system_hash,
+                    parked_at: Instant::now(),
                 },
             );
         }
