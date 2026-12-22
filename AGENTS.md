@@ -157,6 +157,9 @@ redaction guards the wire, not the disk.
   `scripts/split-rust-module.py split`, then `verify`; its docstring has
   the steps.
 - `crates/headroom-core` holds compression, the context store and memory.
+- `crates/headroom-egress` is the standalone `egress-relay` binary: local
+  SOCKS5/Proton lanes over VPN egresses. It imports nothing from the proxy and
+  is an operator sidecar, not part of the HTTP request path.
 - `crates/headroom-parity` checks Rust output against Python.
   `crates/headroom-simulators` drives the benchmarks.
 - `crates/headroom-py` is a PyO3 module built with maturin, not cargo.

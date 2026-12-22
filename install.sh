@@ -150,9 +150,9 @@ if [ "$BUILD" = 1 ]; then
     if [ "$NO_ML" = 1 ]; then
         say "without the ML crates (--no-default-features): ort/fastembed/magika"
         say "stay out of the tree; TextCrusher/BM25/extension fallbacks only"
-        ( cd "$REPO_DIR" && cargo build --release -p headroom-proxy --bins --no-default-features )
+        ( cd "$REPO_DIR" && cargo build --release -p headroom-proxy -p headroom-egress --bins --no-default-features )
     else
-        ( cd "$REPO_DIR" && cargo build --release -p headroom-proxy --bins )
+        ( cd "$REPO_DIR" && cargo build --release -p headroom-proxy -p headroom-egress --bins )
     fi
 fi
 for bin in headroom-proxy headroom egress-relay; do

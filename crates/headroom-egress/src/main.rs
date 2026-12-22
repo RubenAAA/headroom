@@ -19,9 +19,7 @@ macro_rules! log_line {
     };
 }
 
-#[path = "egress_relay/nord.rs"]
 mod nord;
-#[path = "egress_relay/proton.rs"]
 mod proton;
 
 use std::collections::{HashMap, HashSet};

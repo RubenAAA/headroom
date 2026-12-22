@@ -25,6 +25,10 @@ cache=$("$here/statusline-cache-health.sh" --segment)
 model=$(printf '%s' "$input" | jq -r '.model.id // .model.display_name // empty' 2>/dev/null)
 codex=$("$here/statusline-codex-limits.sh" --segment "$model")
 
+# Background observer notes. The proxy reviews the session in the background;
+# this mirrors the newest finding to the person. Silent when nothing is new.
+observer=$("$here/statusline-observer.sh" --segment)
+
 # Routed-model context. Claude Code sends no usable `context_window` for a
 # routed model, so the `ctx:` segment above never fires there; this reads the
 # last turn the proxy saw for this session's own id and model, so parallel
@@ -128,6 +132,7 @@ if [[ "$cache" != cache\ ✓\ * ]]; then
   [ -n "$cache" ] && line="$line | $cache"
 fi
 [ -n "$codex" ] && line="$line | $codex"
+[ -n "$observer" ] && line="$line | $observer"
 fold_line "$line"
 [ -n "$perf" ] && fold_line "$perf"
 # Claude Code drops the statusline when the command exits non-zero; the last

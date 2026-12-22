@@ -859,6 +859,74 @@ pub struct CliArgs {
     #[arg(long = "memory-project-root", env = "HEADROOM_MEMORY_PROJECT_ROOT")]
     pub memory_project_root: Option<String>,
 
+    /// Background observer: a second model watches the session and reports
+    /// what the main agent may have missed (an unstated tradeoff, an
+    /// unexplained decision, an unverified claim). Off by default; when off
+    /// the request path is byte-identical.
+    ///
+    /// The observer runs off inbound requests, every `--observer-interval`
+    /// steps, and appends its note to the latest user message (the live
+    /// tail, so the provider prompt cache is untouched).
+    #[arg(
+        long = "observer",
+        env = "HEADROOM_PROXY_OBSERVER",
+        default_value_t = false,
+        action = clap::ArgAction::Set,
+    )]
+    pub observer: bool,
+
+    /// Model the observer uses. Any id the proxy serves works: a Claude name
+    /// on the main upstream, an `--extra-model-route` alias, a Codex or
+    /// Cursor route. Empty follows the main turn's model.
+    ///
+    /// The transcript of the watched session goes to this model's upstream,
+    /// so choosing a model on another provider means conversation excerpts
+    /// leave for that provider.
+    #[arg(long = "observer-model", env = "HEADROOM_PROXY_OBSERVER_MODEL")]
+    pub observer_model: Option<String>,
+
+    /// Main-agent steps between observer checks (default 6, the plugin's
+    /// cadence). Steps count only requests whose conversation grew, so
+    /// retries do not accelerate the interval; the interval doubles when
+    /// suggestions are repeatedly ignored, up to 8x.
+    #[arg(
+        long = "observer-interval",
+        env = "HEADROOM_PROXY_OBSERVER_INTERVAL",
+        default_value_t = 6,
+        value_parser = clap::value_parser!(u32).range(1..),
+    )]
+    pub observer_interval: u32,
+
+    /// Token budget for the transcript sent to the observer (default
+    /// 30000). Estimated at 4 chars per token; older messages are dropped
+    /// first and long tool results are clipped.
+    #[arg(
+        long = "observer-context-budget",
+        env = "HEADROOM_PROXY_OBSERVER_CONTEXT_BUDGET",
+        default_value_t = 30_000
+    )]
+    pub observer_context_budget: usize,
+
+    /// Append observer notes to the main conversation's latest user message.
+    /// On by default; `false` still runs checks and logs findings, leaving
+    /// the conversation untouched.
+    #[arg(
+        long = "observer-inject",
+        env = "HEADROOM_PROXY_OBSERVER_INJECT",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+    )]
+    pub observer_inject: bool,
+
+    /// Where observer findings survive a restart. Default: the CTX store dir
+    /// (or Headroom's base dir) joined with `observer-state.json`. Empty
+    /// disables persistence and keeps everything in memory.
+    #[arg(
+        long = "observer-state-file",
+        env = "HEADROOM_PROXY_OBSERVER_STATE_FILE"
+    )]
+    pub observer_state_file: Option<String>,
+
     /// Path to the `cursor-agent` CLI, for `MODEL=cursor:ID` routes.
     ///
     /// Defaults to `agent` on `PATH`. Worth setting explicitly when the proxy
@@ -3203,6 +3271,18 @@ pub struct Config {
     pub memory_enabled: bool,
     /// Project root override for CCR/memory workspace resolution.
     pub memory_project_root: Option<String>,
+    /// Background observer on/off. Off by default; see the flag docs.
+    pub observer: bool,
+    /// Observer model id; `None` follows the main turn's model.
+    pub observer_model: Option<String>,
+    /// Main-agent steps between observer checks.
+    pub observer_interval: u32,
+    /// Token budget for the observer transcript.
+    pub observer_context_budget: usize,
+    /// Append observer notes to the conversation's live tail.
+    pub observer_inject: bool,
+    /// Where observer findings persist. Empty string disables.
+    pub observer_state_file: Option<String>,
     /// Path to the `cursor-agent` CLI, for `MODEL=cursor:ID` routes.
     pub cursor_agent_binary: String,
     /// Memory injection mode: "auto_tail" (append to user message) or "tool" (model calls memory_search).
@@ -3570,6 +3650,12 @@ impl Config {
                 .memory_project_root
                 .clone()
                 .filter(|s| !s.trim().is_empty()),
+            observer: args.observer,
+            observer_model: args.observer_model.clone(),
+            observer_interval: args.observer_interval,
+            observer_context_budget: args.observer_context_budget,
+            observer_inject: args.observer_inject,
+            observer_state_file: args.observer_state_file.clone(),
             cursor_agent_binary: args.cursor_agent_binary.clone(),
             memory_mode: std::env::var("HEADROOM_MEMORY_MODE")
                 .unwrap_or_else(|_| "auto_tail".to_string()),
@@ -3851,6 +3937,14 @@ impl Config {
             max_injection_bytes: crate::injection_budget::DEFAULT_MAX_INJECTION_BYTES,
             memory_enabled: false,
             memory_project_root: None,
+            observer: false,
+            observer_model: None,
+            observer_interval: 6,
+            observer_context_budget: 30_000,
+            observer_inject: true,
+            // Tests must never write the machine's real observer state: the
+            // default resolves under $HOME. An explicit test sets a path.
+            observer_state_file: Some(String::new()),
             cursor_agent_binary: "agent".to_string(),
             memory_mode: "auto_tail".to_string(),
             memory_inject_tools: true,
@@ -4386,6 +4480,35 @@ mod ctx_implies_interception_tests {
         let mut argv = vec!["headroom-proxy", "--upstream", "https://api.anthropic.com"];
         argv.extend_from_slice(extra);
         Config::from_cli(CliArgs::try_parse_from(argv).unwrap())
+    }
+
+    #[test]
+    fn observer_flags_parse_and_default_off() {
+        let c = cfg(&[]);
+        assert!(!c.observer);
+        assert_eq!(c.observer_model, None);
+        assert_eq!(c.observer_interval, 6);
+        assert_eq!(c.observer_context_budget, 30_000);
+        assert!(c.observer_inject);
+        assert_eq!(c.observer_state_file, None);
+
+        let c = cfg(&[
+            "--observer",
+            "true",
+            "--observer-model",
+            "claude-observer",
+            "--observer-interval",
+            "3",
+            "--observer-context-budget",
+            "8000",
+            "--observer-inject",
+            "false",
+        ]);
+        assert!(c.observer);
+        assert_eq!(c.observer_model.as_deref(), Some("claude-observer"));
+        assert_eq!(c.observer_interval, 3);
+        assert_eq!(c.observer_context_budget, 8_000);
+        assert!(!c.observer_inject);
     }
 
     /// The intercept arm buffers up to `compression_max_body_bytes`, so a

@@ -202,6 +202,10 @@ pub struct AppState {
     pub trusted_dashboard_client_cidrs: Vec<crate::forwarded_headers::IpCidr>,
     /// Background compressor for deferred off-path compression jobs.
     pub background_compressor: Option<Arc<crate::background_compression::BackgroundCompressor>>,
+    /// Background observer: a second model watching the session for
+    /// consequential things the main agent missed. `Some` only when
+    /// `--observer` is set; the request path is byte-identical otherwise.
+    pub observer: Option<Arc<crate::observer::ObserverRuntime>>,
     /// Fail-closed action for compression failures on WebSocket frames.
     pub compression_failure_action: crate::compression_failure::CompressionFailureAction,
     /// CCR batch context store — keyed by upstream batch id, holds the
@@ -913,6 +917,11 @@ impl AppState {
         crate::routed::reasoning_blobs::set_enabled(config.zen_reasoning_replay);
         crate::routed::reasoning_blobs::set_keep_recent(config.zen_reasoning_keep_recent);
 
+        // Built from the flags before `config` moves into the Arc below.
+        // Off by default; `None` keeps every observer check out of the
+        // request path.
+        let observer = crate::observer::ObserverRuntime::from_config(&config);
+
         Ok(Self {
             config: Arc::new(config),
             client,
@@ -1007,6 +1016,7 @@ impl AppState {
                     .map_err(crate::error::ProxyError::Config)?,
             },
             background_compressor: Self::build_background_compressor(),
+            observer,
             compression_failure_action:
                 crate::compression_failure::decide_compression_failure_action(
                     std::env::var("HEADROOM_WS_FAIL_OPEN_ON_COMPRESSION_FAILURE")

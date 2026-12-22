@@ -420,6 +420,7 @@ exactly like the usage dump on its own.
 | `statusline-cache-perf.sh` | Recent cache hit rate and subscription quota forecasts. |
 | `statusline-quota-forecast.py` | Renders the 5h projection and, during the final 24h, one 7d forecast from the live gauges and `unified_utilization_sample` log history. It needs three comparable local-time intervals; with five observed 5h windows, it also includes the converted current-rate estimate. |
 | `statusline-codex-limits.sh` | Codex quota left. |
+| `statusline-observer.sh` | Newest background-observer note, read from the proxy's `/debug/observer-notes`. Silent when the observer is off or has nothing to say. |
 | `statusline-model-context.sh` | Context use of the routed model in play, read from the proxy's `/model-context` (label and window from its model registry). |
 
 The quota arrows are estimates, not promises. The 5h arrow assumes its

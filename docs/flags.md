@@ -391,6 +391,46 @@ Options:
           
           [env: HEADROOM_MEMORY_PROJECT_ROOT=]
 
+      --observer <OBSERVER>
+          Background observer: a second model watches the session and reports what the main agent may have missed (an unstated tradeoff, an unexplained decision, an unverified claim). Off by default; when off the request path is byte-identical.
+          
+          The observer runs off inbound requests, every `--observer-interval` steps, and appends its note to the latest user message (the live tail, so the provider prompt cache is untouched).
+          
+          [env: HEADROOM_PROXY_OBSERVER=]
+          [default: false]
+          [possible values: true, false]
+
+      --observer-model <OBSERVER_MODEL>
+          Model the observer uses. Any id the proxy serves works: a Claude name on the main upstream, an `--extra-model-route` alias, a Codex or Cursor route. Empty follows the main turn's model.
+          
+          The transcript of the watched session goes to this model's upstream, so choosing a model on another provider means conversation excerpts leave for that provider.
+          
+          [env: HEADROOM_PROXY_OBSERVER_MODEL=]
+
+      --observer-interval <OBSERVER_INTERVAL>
+          Main-agent steps between observer checks (default 6, the plugin's cadence). Steps count only requests whose conversation grew, so retries do not accelerate the interval; the interval doubles when suggestions are repeatedly ignored, up to 8x
+          
+          [env: HEADROOM_PROXY_OBSERVER_INTERVAL=]
+          [default: 6]
+
+      --observer-context-budget <OBSERVER_CONTEXT_BUDGET>
+          Token budget for the transcript sent to the observer (default 30000). Estimated at 4 chars per token; older messages are dropped first and long tool results are clipped
+          
+          [env: HEADROOM_PROXY_OBSERVER_CONTEXT_BUDGET=]
+          [default: 30000]
+
+      --observer-inject <OBSERVER_INJECT>
+          Append observer notes to the main conversation's latest user message. On by default; `false` still runs checks and logs findings, leaving the conversation untouched
+          
+          [env: HEADROOM_PROXY_OBSERVER_INJECT=]
+          [default: true]
+          [possible values: true, false]
+
+      --observer-state-file <OBSERVER_STATE_FILE>
+          Where observer findings survive a restart. Default: the CTX store dir (or Headroom's base dir) joined with `observer-state.json`. Empty disables persistence and keeps everything in memory
+          
+          [env: HEADROOM_PROXY_OBSERVER_STATE_FILE=]
+
       --cursor-agent-binary <CURSOR_AGENT_BINARY>
           Path to the `cursor-agent` CLI, for `MODEL=cursor:ID` routes.
           

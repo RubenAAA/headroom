@@ -808,6 +808,34 @@ pub(crate) async fn forward_http(
             &request_id,
             &mut shaper_labels,
         );
+        // Background observer: count the step, maybe start a check, and
+        // append any waiting note to the live tail. Anthropic-shaped turns
+        // only, since the observer's own request is Anthropic-shaped, and
+        // inert unless `--observer` built the runtime. The injected note is
+        // tail content, the same placement memory uses, so the cached
+        // prefix is untouched.
+        let buffered = match state.observer.as_ref() {
+            Some(observer)
+                if matches!(
+                    endpoint,
+                    compression::CompressibleEndpoint::AnthropicMessages
+                ) && !request_session_key.is_empty() =>
+            {
+                match headers_snapshot.as_ref() {
+                    Some(headers) => observer.on_request(crate::observer::ObserverTurn {
+                        state: &state,
+                        body: buffered,
+                        headers,
+                        client_addr,
+                        request_id: &request_id,
+                        session_key: &request_session_key,
+                        path: uri.path(),
+                    }),
+                    None => buffered,
+                }
+            }
+            _ => buffered,
+        };
 
         // Plan 2 step 1: `parse` gap ends where the ctx block closes. Covers
         // buffer end through ctx/memory transforms; subtract `memory` to
