@@ -46,6 +46,7 @@ pub mod model_sanitize;
 pub mod modes;
 pub mod net_offload;
 pub mod observability;
+pub mod observer;
 pub mod openai;
 pub mod openai_buffered_ccr;
 pub mod operator_gate;

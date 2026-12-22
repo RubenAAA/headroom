@@ -315,6 +315,12 @@ pub(super) fn mount_debug_routes(router: Router<AppState>) -> Router<AppState> {
             "/debug/active-conversations",
             get(debug_active_conversations),
         )
+        // Background observer notes, polled by the statusline. Loopback-only
+        // like the rest of /debug because notes quote the conversation.
+        .route(
+            "/debug/observer-notes",
+            get(crate::observer::endpoint::handle_notes),
+        )
         .route(
             "/debug/inflight",
             get(
