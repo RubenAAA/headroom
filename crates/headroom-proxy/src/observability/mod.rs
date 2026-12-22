@@ -45,6 +45,7 @@ pub mod ccr_splice;
 pub mod compression_ratio;
 pub mod ctx_metrics;
 pub mod ctx_offload_by_tool;
+pub mod fleet_prefix;
 pub mod ledger;
 pub mod metric_names;
 pub mod pricing;

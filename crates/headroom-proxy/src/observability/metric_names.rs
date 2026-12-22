@@ -439,6 +439,16 @@ pub const METRIC_PROXY_UPSTREAM_RETRIES_EXHAUSTED_TOTAL_HELP: &str = "Turns the 
      healthy there and loses the turn anyway. This is the denominator that \
      tells the two apart, and every count here is a whole turn lost.";
 
+// ---------- proxy_fleet_prefix_total ----------
+
+pub const METRIC_PROXY_FLEET_PREFIX_TOTAL: &str = "proxy_fleet_prefix_total";
+pub const METRIC_PROXY_FLEET_PREFIX_TOTAL_HELP: &str = "Fleet shared-prefix check outcomes: whether a request's cache hot zone \
+     matched its fleet's latched reference. Labelled by fleet (8 hex of \
+     the id), role and status (latched, relatched, matched, diverged). A \
+     rising diverged count against a flat matched one means the fleet is \
+     paying for N cold prefixes instead of one warm one; join the events \
+     with per-session cache reads to see what it costs.";
+
 // ---------- shared label keys ----------
 
 pub const LABEL_PROVIDER: &str = "provider";
@@ -452,6 +462,8 @@ pub const LABEL_REASON: &str = "reason";
 pub const LABEL_OUTCOME: &str = "outcome";
 pub const LABEL_TOOL: &str = "tool";
 pub const LABEL_KIND: &str = "kind";
+pub const LABEL_FLEET: &str = "fleet";
+pub const LABEL_ROLE: &str = "role";
 
 // ---------- bounded label vocabularies ----------
 

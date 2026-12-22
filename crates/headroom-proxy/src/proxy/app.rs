@@ -307,6 +307,11 @@ pub(super) fn mount_debug_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/debug/ws-sessions", get(debug_ws_sessions))
         .route("/debug/warmup", get(debug_warmup))
         .route("/debug/zen-egresses", get(debug_zen_egresses))
+        .route("/debug/fleet", get(crate::fleet_monitor::debug_fleet))
+        .route(
+            "/debug/fleet/resume",
+            post(crate::fleet_monitor::debug_fleet_resume),
+        )
         .route(
             "/debug/zen-egresses/{egress_id}/maintenance",
             post(debug_zen_egress_maintenance),
@@ -587,6 +592,15 @@ pub fn build_app(state: AppState) -> Router {
     // miss it — and the readers that matter (`handle_memory_response`, the
     // routed transforms) sit behind the catch-all.
     let router = router.layer(axum::middleware::from_fn(strip_untrusted_identity));
+
+    // Fleet monitor: for requests that carry `x-headroom-fleet-id`, hold
+    // everything while the fleet is paused and scan tool invocations before
+    // the handler sees them. Innermost of the gates, so admission refuses
+    // over-limit traffic before this pays to buffer a body.
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        crate::fleet_monitor::fleet_monitor_gate,
+    ));
 
     // Request rate, token rate and spend budget for every generation route,
     // including `/v1/messages`, which reaches the catch-all above rather than

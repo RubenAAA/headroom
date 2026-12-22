@@ -1264,7 +1264,7 @@ pub fn check_continuation_prefix(
     }
 }
 
-fn drift_dims(prev: &StructuralHash, curr: &StructuralHash) -> String {
+pub(crate) fn drift_dims(prev: &StructuralHash, curr: &StructuralHash) -> String {
     let mut dims: Vec<&'static str> = Vec::with_capacity(3);
     if prev.system != curr.system {
         dims.push("system");
@@ -1418,7 +1418,7 @@ fn system_drift_detail(prev: &SystemShape, curr: &SystemShape) -> String {
     parts.join(",")
 }
 
-fn early_drift_detail(prev: &StructuralHash, curr: &StructuralHash) -> String {
+pub(crate) fn early_drift_detail(prev: &StructuralHash, curr: &StructuralHash) -> String {
     let mut parts: Vec<String> = Vec::new();
     for slot in 0..EARLY_MESSAGES_WINDOW {
         let (Some(p), c) = (prev.early_messages[slot], curr.early_messages[slot]) else {

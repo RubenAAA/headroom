@@ -315,8 +315,13 @@ pub(crate) fn run_endpoint_rewrite(
         state,
         endpoint,
         request_id,
-        ..
+        headers_snapshot,
     } = scope;
+    // A fleet agent's role, read once for the routing stage. `None` for
+    // every non-fleet request, which matches only role-less rules.
+    let agent_role = headers_snapshot
+        .as_ref()
+        .and_then(crate::cache_stabilization::fleet_prefix::role_from_headers);
     match endpoint {
         compression::CompressibleEndpoint::OpenAiChatCompletions
         | compression::CompressibleEndpoint::OpenAiResponses => {
@@ -366,6 +371,7 @@ pub(crate) fn run_endpoint_rewrite(
             selected_upstream_base,
             skip_model_routing,
             auto_mode_turn,
+            agent_role,
             outcome_ctx,
         ),
     }

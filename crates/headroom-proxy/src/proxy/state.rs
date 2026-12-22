@@ -64,6 +64,14 @@ pub struct AppState {
     /// do this?" directly. Separate LRU, because the two hash sequences are
     /// different and sharing one would make each overwrite the other.
     pub outbound_drift_state: DriftState,
+    /// Fleet shared-prefix check: one reference hash per
+    /// `(fleet, role, API kind)` group, latched from the headers a fleet
+    /// client sends (`x-headroom-fleet-id`). Bounded LRU like
+    /// `drift_state`; observer only, never mutates the request.
+    pub fleet_prefix_state: cache_stabilization::fleet_prefix::FleetPrefixState,
+    /// Fleet monitor pause state. One pause holds every fleet request
+    /// until an operator resumes it; see [`crate::fleet_monitor`].
+    pub fleet_gate: crate::fleet_monitor::FleetGate,
     /// B2: per-session record of the tool order last forwarded upstream,
     /// bounded to 1000 sessions. Read and written once per Anthropic
     /// request, after tools are final.
@@ -916,6 +924,10 @@ impl AppState {
             bedrock_credentials: None,
             drift_state: DriftState::new(DRIFT_DETECTOR_CAPACITY),
             outbound_drift_state: DriftState::new(DRIFT_DETECTOR_CAPACITY),
+            fleet_prefix_state: cache_stabilization::fleet_prefix::FleetPrefixState::new(
+                cache_stabilization::fleet_prefix::FLEET_PREFIX_CAPACITY,
+            ),
+            fleet_gate: crate::fleet_monitor::FleetGate::default(),
             tool_order_state: cache_stabilization::tool_order::ToolOrderStore::default(),
             roster_pin_state: cache_stabilization::tool_roster_pin::RosterPinStore::default(),
             redact_store: crate::redact::RedactStore::new(),

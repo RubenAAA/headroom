@@ -212,6 +212,28 @@ fn is_trusted_request(
     matches!(peer, Some(host) if crate::loopback_guard::is_loopback_host(Some(host)))
 }
 
+/// Fraction of the request/token rate kept for the lead, or `None` when this
+/// caller may spend the whole bucket.
+///
+/// Only fleet traffic is split: a request needs `x-headroom-fleet-id`, and
+/// the lead (`x-headroom-agent-role: lead`) is exempt. An agent that names no
+/// role counts as a helper, so the reserve holds unless the lead identifies
+/// itself. The reserve is a floor inside the fleet's one bucket, not a second
+/// bucket: the fleet shares one subscription, so the total stays the total.
+///
+/// Only the rate limiter is split. Spend is already one fleet-wide budget
+/// (`cost_tracker`), and a spend reserve would need per-role spend
+/// attribution, which the proxy does not keep.
+fn fleet_helper_reserve_fraction(reserve_pct: f64, headers: &HeaderMap) -> Option<f64> {
+    if reserve_pct <= 0.0
+        || crate::cache_stabilization::fleet_prefix::fleet_from_headers(headers).is_none()
+        || crate::cache_stabilization::fleet_prefix::is_lead(headers)
+    {
+        return None;
+    }
+    Some((reserve_pct / 100.0).clamp(0.0, 1.0))
+}
+
 /// A 429 in Anthropic's error shape. OpenAI clients read the same
 /// `error.message` and `error.type` fields.
 fn too_many_requests(message: String, retry_after_seconds: Option<f64>) -> Response {
@@ -344,8 +366,17 @@ pub(crate) async fn admission_gate(
         })
         .unwrap_or_default();
 
+    // Helpers spend with a floor they cannot cross; the lead (and every
+    // non-fleet caller) spends the whole bucket. Computed before the body
+    // is consumed, reused for the token check below.
+    let helper_reserve =
+        fleet_helper_reserve_fraction(state.config.fleet_lead_reserve_pct, req.headers());
+
     if let Some(limiter) = &limiter {
-        let r = limiter.check_request(&key);
+        let r = match helper_reserve {
+            Some(fraction) => limiter.check_request_with_reserve(&key, fraction),
+            None => limiter.check_request(&key),
+        };
         if !r.allowed {
             return rate_limited(&state, req.uri().path(), "Request", r.wait_seconds);
         }
@@ -372,7 +403,11 @@ pub(crate) async fn admission_gate(
         }
     };
     let tokens = estimate_request_tokens(parts.uri.path(), &bytes);
-    let r = limiter.check_tokens(&key, u32::try_from(tokens).unwrap_or(u32::MAX));
+    let tokens = u32::try_from(tokens).unwrap_or(u32::MAX);
+    let r = match helper_reserve {
+        Some(fraction) => limiter.check_tokens_with_reserve(&key, tokens, fraction),
+        None => limiter.check_tokens(&key, tokens),
+    };
     if !r.allowed {
         return rate_limited(&state, parts.uri.path(), "Token", r.wait_seconds);
     }
@@ -425,6 +460,40 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn fleet_reserve_applies_to_helpers_only() {
+        let helper = headers(&[
+            ("x-headroom-fleet-id", "flt"),
+            ("x-headroom-agent-role", "helper"),
+        ]);
+        assert_eq!(fleet_helper_reserve_fraction(20.0, &helper), Some(0.2));
+
+        let lead = headers(&[
+            ("x-headroom-fleet-id", "flt"),
+            ("x-headroom-agent-role", "lead"),
+        ]);
+        assert_eq!(fleet_helper_reserve_fraction(20.0, &lead), None);
+
+        // An unnamed role counts as a helper: the lead must identify itself.
+        let unnamed = headers(&[("x-headroom-fleet-id", "flt")]);
+        assert_eq!(fleet_helper_reserve_fraction(20.0, &unnamed), Some(0.2));
+
+        // No fleet header: no split, even for a helper role.
+        let plain = headers(&[("x-headroom-agent-role", "helper")]);
+        assert_eq!(fleet_helper_reserve_fraction(20.0, &plain), None);
+
+        // An empty fleet header is not a fleet: same rule as the prefix check.
+        let empty = headers(&[
+            ("x-headroom-fleet-id", "  "),
+            ("x-headroom-agent-role", "helper"),
+        ]);
+        assert_eq!(fleet_helper_reserve_fraction(20.0, &empty), None);
+
+        // Zero disables, and an absurd percentage clamps.
+        assert_eq!(fleet_helper_reserve_fraction(0.0, &helper), None);
+        assert_eq!(fleet_helper_reserve_fraction(500.0, &helper), Some(1.0));
     }
 
     fn gateway() -> Vec<crate::forwarded_headers::IpCidr> {

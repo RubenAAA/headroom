@@ -652,6 +652,20 @@ pub(crate) async fn apply_ctx_request_transforms(
     let (drift_dims, lane_birth) = observe_drift_with_birth(&state.drift_state, &lane_key, hash);
     let rebuild_boundary = drift_dims.is_some();
 
+    // Fleet shared-prefix check: the same hash, compared across the
+    // fleet's agents instead of within this session's turns. Header
+    // opt-in, observer only.
+    if let Some(identity) =
+        crate::cache_stabilization::fleet_prefix::FleetIdentity::from_headers(headers)
+    {
+        crate::cache_stabilization::fleet_prefix::observe(
+            &state.fleet_prefix_state,
+            &identity,
+            ApiKind::Anthropic,
+            hash,
+        );
+    }
+
     // Cross-session gate seeding: same contract as the Claude path (see
     // `proxy.rs` drift block) — newborn lane, gate-unknown session inherits
     // its lineage's conversions before the offload policy below reads the

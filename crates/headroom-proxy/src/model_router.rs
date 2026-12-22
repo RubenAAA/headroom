@@ -58,6 +58,10 @@ pub struct CostRule {
     pub require_tools: bool,
     /// Restrict this rule to these source models. Empty = any source model.
     pub from_models: Vec<String>,
+    /// Restrict this rule to agents with these roles
+    /// (`x-headroom-agent-role`: `lead`, `helper`, ...). Empty = any role,
+    /// which is what a non-fleet request is.
+    pub roles: Vec<String>,
     /// Human-readable label surfaced in decision logs.
     pub name: String,
 }
@@ -99,6 +103,17 @@ impl CostRule {
         // first-match-wins): it is a no-op (`changed` is false) that short-circuits
         // later rules, which lets an operator write an explicit exemption rule.
         true
+    }
+
+    /// True when this rule's role restriction allows `role`.
+    ///
+    /// Separate from [`CostRule::matches`] because role is not a property of
+    /// the request body, and a caller with no fleet identity (every
+    /// non-fleet client) passes `None`. A rule that names roles never
+    /// matches `None`, so a role rule cannot capture ordinary traffic.
+    pub fn role_matches(&self, role: Option<&str>) -> bool {
+        self.roles.is_empty()
+            || role.is_some_and(|role| self.roles.iter().any(|allowed| allowed == role))
     }
 }
 
@@ -319,7 +334,28 @@ impl ModelRouter {
         has_tools: bool,
         max_tokens: Option<u64>,
     ) -> ModelDecision {
-        self.select_skipping(model, input_tokens, has_tools, max_tokens, &mut |_| false)
+        self.select_with_role(model, input_tokens, has_tools, max_tokens, None)
+    }
+
+    /// [`Self::select`] with the fleet agent's role, so rules that name roles
+    /// (`"roles": ["lead"]`) can match. `None` is a non-fleet caller and
+    /// matches only rules without a role restriction.
+    pub fn select_with_role(
+        &self,
+        model: &str,
+        input_tokens: u64,
+        has_tools: bool,
+        max_tokens: Option<u64>,
+        role: Option<&str>,
+    ) -> ModelDecision {
+        self.select_skipping(
+            model,
+            input_tokens,
+            has_tools,
+            max_tokens,
+            role,
+            &mut |_| false,
+        )
     }
 
     /// As [`Self::select`], but `skip` can veto a rule by its target model.
@@ -335,6 +371,7 @@ impl ModelRouter {
         input_tokens: u64,
         has_tools: bool,
         max_tokens: Option<u64>,
+        role: Option<&str>,
         skip: &mut dyn FnMut(&str) -> bool,
     ) -> ModelDecision {
         if !self.enabled() {
@@ -345,7 +382,8 @@ impl ModelRouter {
         }
 
         for route in &self.config.routes {
-            if route.matches(model, input_tokens, has_tools, max_tokens) {
+            if route.matches(model, input_tokens, has_tools, max_tokens) && route.role_matches(role)
+            {
                 // A rule routing a model to itself changes nothing, so there is
                 // nothing to skip: the request goes where it was already going.
                 if route.to_model != model && skip(&route.to_model) {
@@ -456,7 +494,7 @@ fn truthy(value: Option<&str>) -> bool {
 
 /// Route object keys the parser understands. Anything else is a typo, and a
 /// typo would silently widen the rule — so it is rejected.
-const ALLOWED_ROUTE_KEYS: [&str; 8] = [
+const ALLOWED_ROUTE_KEYS: [&str; 9] = [
     "to_model",
     "max_input_tokens",
     "min_input_tokens",
@@ -464,6 +502,7 @@ const ALLOWED_ROUTE_KEYS: [&str; 8] = [
     "require_no_tools",
     "require_tools",
     "from_models",
+    "roles",
     "name",
 ];
 
@@ -535,6 +574,10 @@ fn route_from_entry(entry: &Value, index: usize) -> Option<CostRule> {
     // absent; an explicit `null` is not a list and skips the route.
     let from_models = parse_from_models(map, index)?;
 
+    // Same strictness: absent defaults to empty (any role), an explicit
+    // non-list skips the route rather than widening it.
+    let roles = parse_roles(map, index)?;
+
     let name = match map.get("name") {
         None => String::new(),
         Some(v) => py_str(v),
@@ -548,6 +591,7 @@ fn route_from_entry(entry: &Value, index: usize) -> Option<CostRule> {
         require_no_tools,
         require_tools,
         from_models,
+        roles,
         name,
     })
 }
@@ -635,6 +679,36 @@ fn parse_from_models(map: &serde_json::Map<String, Value>, index: usize) -> Opti
             tracing::warn!(
                 event = "model_route_skipped",
                 "model route #{index} 'from_models' must be a list of strings; skipping route"
+            );
+            None
+        }
+    }
+}
+
+/// Parse the optional `roles` string list. Empty means any role.
+fn parse_roles(map: &serde_json::Map<String, Value>, index: usize) -> Option<Vec<String>> {
+    match map.get("roles") {
+        None => Some(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(s) => out.push(s.clone()),
+                    _ => {
+                        tracing::warn!(
+                            event = "model_route_skipped",
+                            "model route #{index} 'roles' must be a list of strings; skipping route"
+                        );
+                        return None;
+                    }
+                }
+            }
+            Some(out)
+        }
+        Some(_) => {
+            tracing::warn!(
+                event = "model_route_skipped",
+                "model route #{index} 'roles' must be a list of strings; skipping route"
             );
             None
         }
@@ -996,6 +1070,7 @@ mod tests {
             require_no_tools: true,
             require_tools: false,
             from_models: vec!["a".into(), "b".into()],
+            roles: Vec::new(),
             name: String::new(),
         };
         assert!(r.matches("a", 50, false, None));
@@ -1176,6 +1251,7 @@ mod tests {
                 require_no_tools: true,
                 require_tools: false,
                 from_models: vec!["gpt-5.4".into()],
+                roles: Vec::new(),
                 name: "small->mini".into(),
             }]
         );
@@ -1363,7 +1439,7 @@ mod tests {
 /// The caller is responsible for skipping this under bypass/passthrough, so a
 /// byte-faithful request is never model-rewritten.
 pub fn apply_to_anthropic_body(body: Bytes, router: &ModelRouter, request_id: &str) -> Bytes {
-    apply_to_anthropic_body_with_cooldowns(body, router, request_id, None)
+    apply_to_anthropic_body_with_cooldowns(body, router, request_id, None, None)
 }
 
 /// As [`apply_to_anthropic_body`], skipping rules whose target model is in
@@ -1376,6 +1452,7 @@ pub fn apply_to_anthropic_body_with_cooldowns(
     router: &ModelRouter,
     request_id: &str,
     cooldowns: Option<&ModelCooldowns>,
+    role: Option<&str>,
 ) -> Bytes {
     if !router.enabled() {
         return body;
@@ -1415,6 +1492,7 @@ pub fn apply_to_anthropic_body_with_cooldowns(
         input_tokens,
         has_tools,
         max_tokens,
+        role,
         &mut |to_model| {
             let Some(cooldowns) = cooldowns else {
                 return false;
@@ -1582,6 +1660,46 @@ mod body_routing_tests {
         let out = apply_to_anthropic_body(original.clone(), &r, "req");
         assert_eq!(out, original);
     }
+
+    #[test]
+    fn role_rules_parse_and_match_only_their_roles() {
+        let routes = parse_routes(Some(
+            r#"[{"to_model":"lead-only","roles":["lead","captain"]}]"#,
+        ));
+        assert_eq!(routes[0].roles, vec!["lead", "captain"]);
+        assert!(routes[0].role_matches(Some("lead")));
+        assert!(routes[0].role_matches(Some("captain")));
+        assert!(!routes[0].role_matches(Some("helper")));
+        assert!(!routes[0].role_matches(None));
+
+        // No roles: any role, including no fleet identity at all.
+        let open = parse_routes(Some(r#"[{"to_model":"any"}]"#));
+        assert!(open[0].role_matches(None));
+        assert!(open[0].role_matches(Some("helper")));
+
+        // A malformed roles field skips the route rather than widening it.
+        assert!(parse_routes(Some(r#"[{"to_model":"bad","roles":"lead"}]"#)).is_empty());
+    }
+
+    #[test]
+    fn role_rule_does_not_capture_a_helper_or_a_non_fleet_turn() {
+        let r = router(r#"[{"to_model":"strong","roles":["lead"]}]"#);
+        let body = body_with("weak", Value::Null);
+
+        // No fleet identity: the role rule never matches.
+        let out = apply_to_anthropic_body_with_cooldowns(body.clone(), &r, "req", None, None);
+        assert_eq!(out, body);
+
+        // A helper: no match either.
+        let out =
+            apply_to_anthropic_body_with_cooldowns(body.clone(), &r, "req", None, Some("helper"));
+        assert_eq!(out, body);
+
+        // The lead: routed.
+        let out = apply_to_anthropic_body_with_cooldowns(body, &r, "req", None, Some("lead"));
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["model"], "strong");
+    }
 }
 
 #[cfg(test)]
@@ -1613,7 +1731,9 @@ mod cooldown_tests {
     #[test]
     fn a_vetoed_rule_is_passed_over_for_the_next_one() {
         let r = router(r#"[{"to_model":"down"},{"to_model":"up"}]"#);
-        let d = r.select_skipping("claude-opus-5", 10, false, None, &mut |to| to == "down");
+        let d = r.select_skipping("claude-opus-5", 10, false, None, None, &mut |to| {
+            to == "down"
+        });
         assert_eq!(d.routed_model, "up");
         assert!(d.changed());
     }
@@ -1623,7 +1743,7 @@ mod cooldown_tests {
     #[test]
     fn vetoing_every_rule_leaves_the_original_model() {
         let r = router(r#"[{"to_model":"down"}]"#);
-        let d = r.select_skipping("claude-opus-5", 10, false, None, &mut |_| true);
+        let d = r.select_skipping("claude-opus-5", 10, false, None, None, &mut |_| true);
         assert!(!d.matched);
         assert_eq!(d.routed_model, "claude-opus-5");
     }
@@ -1634,7 +1754,7 @@ mod cooldown_tests {
     fn a_self_route_is_never_vetoed() {
         let r = router(r#"[{"to_model":"claude-opus-5"}]"#);
         let mut asked = Vec::new();
-        let d = r.select_skipping("claude-opus-5", 10, false, None, &mut |to| {
+        let d = r.select_skipping("claude-opus-5", 10, false, None, None, &mut |to| {
             asked.push(to.to_string());
             true
         });
@@ -1682,13 +1802,23 @@ mod cooldown_tests {
         let cooldowns = ModelCooldowns::default();
         let original = body_with("claude-opus-5");
 
-        let out =
-            apply_to_anthropic_body_with_cooldowns(original.clone(), &r, "req", Some(&cooldowns));
+        let out = apply_to_anthropic_body_with_cooldowns(
+            original.clone(),
+            &r,
+            "req",
+            Some(&cooldowns),
+            None,
+        );
         assert_eq!(model_of(&out), "claude-muse-spark-1.3");
 
         cooldowns.start("claude-muse-spark-1.3", Duration::from_secs(300));
-        let out =
-            apply_to_anthropic_body_with_cooldowns(original.clone(), &r, "req", Some(&cooldowns));
+        let out = apply_to_anthropic_body_with_cooldowns(
+            original.clone(),
+            &r,
+            "req",
+            Some(&cooldowns),
+            None,
+        );
         assert_eq!(
             out, original,
             "a cooling target must leave the bytes byte-identical"

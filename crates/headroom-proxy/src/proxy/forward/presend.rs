@@ -109,6 +109,7 @@ pub(crate) fn observe_upstream_head(
 /// Runs after the endpoint dispatch inside `run_rewrite_pipeline`'s Anthropic
 /// branch. Reads the routed model off `outcome_ctx`, writes tool-search
 /// attribution back. Extracted from `forward_http` without behavior change.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rewrite_anthropic_body(
     body_to_send: bytes::Bytes,
     state: &AppState,
@@ -116,6 +117,7 @@ pub(crate) fn rewrite_anthropic_body(
     selected_upstream_base: &str,
     skip_model_routing: bool,
     auto_mode_turn: bool,
+    agent_role: Option<&str>,
     outcome_ctx: &mut Option<OutcomeContext>,
 ) -> bytes::Bytes {
     // Cost-aware model routing (#1706). Runs before sanitisation so
@@ -134,6 +136,7 @@ pub(crate) fn rewrite_anthropic_body(
             &crate::model_router::ModelRouter::new(Some(state.config.model_router.clone())),
             request_id,
             Some(&state.model_route_cooldowns),
+            agent_role,
         )
     };
     // Strip terminal styling artifacts (e.g. a dangling
@@ -313,7 +316,7 @@ pub(crate) fn run_presend_seam(
             .as_ref()
             .and_then(|ctx| ctx.tags.get("tool_search_deferred_tokens"))
             .and_then(|v| v.parse::<i64>().ok());
-        let (bytes, tools_delta, deferred_credit) =
+        let (bytes, tools_delta, hook_deltas, deferred_credit) =
             apply_request_hooks(body_to_send, endpoint, request_id, booked_deferred);
         if let Some(credit) = deferred_credit
             && let Some(ctx) = outcome_ctx.as_mut()
@@ -343,6 +346,9 @@ pub(crate) fn run_presend_seam(
         }
         if let Some(ctx) = outcome_ctx.as_mut() {
             book_hook_tool_delta(ctx, tools_delta);
+            for delta in &hook_deltas {
+                book_hook_token_delta(ctx, delta);
+            }
         }
         bytes
     }

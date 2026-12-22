@@ -387,6 +387,21 @@ pub(crate) fn analyze_buffered_session(
             observe_drift_with_birth(&state.drift_state, request_lane_key, hash);
         *rebuild_boundary = drift_dims.is_some();
 
+        // Fleet shared-prefix check: the same hash, compared across the
+        // fleet's agents instead of within this session's turns. Header
+        // opt-in, observer only.
+        if let Some(fleet_headers) = headers_snapshot.as_ref()
+            && let Some(identity) =
+                cache_stabilization::fleet_prefix::FleetIdentity::from_headers(fleet_headers)
+        {
+            cache_stabilization::fleet_prefix::observe(
+                &state.fleet_prefix_state,
+                &identity,
+                kind,
+                hash,
+            );
+        }
+
         // Cross-session gate seeding: a newborn lane whose SESSION the
         // gate never saw (model switch, resume) inherits the same
         // conversation's conversions, so known blocks convert on

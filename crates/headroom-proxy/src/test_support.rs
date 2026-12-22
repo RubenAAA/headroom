@@ -53,6 +53,8 @@ pub(crate) fn test_state(configure: impl FnOnce(&mut crate::config::Config)) -> 
         bedrock_credentials: None,
         drift_state: crate::cache_stabilization::drift_detector::DriftState::new(8),
         outbound_drift_state: crate::cache_stabilization::drift_detector::DriftState::new(8),
+        fleet_prefix_state: crate::cache_stabilization::fleet_prefix::FleetPrefixState::new(8),
+        fleet_gate: crate::fleet_monitor::FleetGate::default(),
         tool_order_state: crate::cache_stabilization::tool_order::ToolOrderStore::default(),
         roster_pin_state: crate::cache_stabilization::tool_roster_pin::RosterPinStore::default(),
         // A fixed key, not the machine's: a test must not read or write the

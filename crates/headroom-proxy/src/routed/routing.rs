@@ -43,6 +43,7 @@ pub(crate) fn apply_model_routing(
     mut parsed: Value,
     mut body: Bytes,
     request_id: &str,
+    headers: &axum::http::HeaderMap,
 ) -> ModelRouting {
     let mut identity_model: Option<String> = None;
     {
@@ -59,6 +60,7 @@ pub(crate) fn apply_model_routing(
                 &router,
                 request_id,
                 Some(&state.model_route_cooldowns),
+                crate::cache_stabilization::fleet_prefix::role_from_headers(headers),
             );
             if let Ok(next) = serde_json::from_slice::<Value>(&routed) {
                 let before = parsed

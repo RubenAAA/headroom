@@ -91,26 +91,57 @@ impl TokenBucketRateLimiter {
     }
 
     /// Refill the bucket for elapsed time, then take `requested` from it.
-    fn consume(state: &mut BucketState, requested: f64, rate_per_minute: f64) -> RateLimitResult {
+    ///
+    /// `reserve` is a floor the bucket must keep after this call. A helper
+    /// spends with a reserve so the lead always has headroom; the lead
+    /// spends with zero.
+    ///
+    /// Two rules fight here. A request larger than the whole bucket is
+    /// admitted on a full bucket and charged in full (upstream
+    /// `79681226`), which can drive the balance negative. And a reserving
+    /// caller must not take another caller's reserve with it. So the
+    /// admission check uses a reserve capped at `rate - required` (the
+    /// request can never be impossible), while the post-charge balance is
+    /// floored at the full reserve: the excess is forgiven for that
+    /// request, and the next oversized one still needs a full bucket.
+    fn consume(
+        state: &mut BucketState,
+        requested: f64,
+        rate_per_minute: f64,
+        reserve: f64,
+    ) -> RateLimitResult {
         let now = Instant::now();
         let elapsed = now.duration_since(state.last_update).as_secs_f64();
         state.tokens = rate_per_minute.min(state.tokens + elapsed * (rate_per_minute / 60.0));
         state.last_update = now;
 
         let required = requested.min(rate_per_minute);
-        if state.tokens >= required {
+        let soft_reserve = reserve.clamp(0.0, (rate_per_minute - required).max(0.0));
+        if state.tokens - required >= soft_reserve {
             state.tokens -= requested;
+            if reserve > 0.0 {
+                state.tokens = state.tokens.max(reserve);
+            }
             ALLOWED
         } else {
             RateLimitResult {
                 allowed: false,
-                wait_seconds: (required - state.tokens) * (60.0 / rate_per_minute),
+                wait_seconds: (required + soft_reserve - state.tokens).max(0.0)
+                    * (60.0 / rate_per_minute),
             }
         }
     }
 
     /// Check if a request is allowed.
     pub fn check_request(&self, key: &str) -> RateLimitResult {
+        self.check_request_with_reserve(key, 0.0)
+    }
+
+    /// [`Self::check_request`], keeping `reserve_fraction` of the bucket
+    /// unspent. Helpers use it so the lead's share survives. The fraction is
+    /// clamped to `0..=0.99`: at exactly 1.0 the floor equals the bucket and
+    /// a reserving caller would spend for free forever.
+    pub fn check_request_with_reserve(&self, key: &str, reserve_fraction: f64) -> RateLimitResult {
         let rate = self.requests_per_minute;
         if rate <= 0.0 {
             return ALLOWED;
@@ -118,11 +149,22 @@ impl TokenBucketRateLimiter {
         let mut buckets = self.buckets.lock().unwrap();
         let entry = buckets.get_or_insert_mut(key.to_string(), KeyBuckets::default);
         let state = entry.requests.get_or_insert_with(|| BucketState::new(rate));
-        Self::consume(state, 1.0, rate)
+        Self::consume(state, 1.0, rate, rate * reserve_fraction.clamp(0.0, 0.99))
     }
 
     /// Check if token usage is allowed.
     pub fn check_tokens(&self, key: &str, token_count: u32) -> RateLimitResult {
+        self.check_tokens_with_reserve(key, token_count, 0.0)
+    }
+
+    /// [`Self::check_tokens`], keeping `reserve_fraction` of the bucket
+    /// unspent (0..1).
+    pub fn check_tokens_with_reserve(
+        &self,
+        key: &str,
+        token_count: u32,
+        reserve_fraction: f64,
+    ) -> RateLimitResult {
         let rate = self.tokens_per_minute;
         if rate <= 0.0 {
             return ALLOWED;
@@ -130,7 +172,12 @@ impl TokenBucketRateLimiter {
         let mut buckets = self.buckets.lock().unwrap();
         let entry = buckets.get_or_insert_mut(key.to_string(), KeyBuckets::default);
         let state = entry.tokens.get_or_insert_with(|| BucketState::new(rate));
-        Self::consume(state, token_count as f64, rate)
+        Self::consume(
+            state,
+            token_count as f64,
+            rate,
+            rate * reserve_fraction.clamp(0.0, 0.99),
+        )
     }
 
     /// Get rate limiter statistics.
@@ -221,6 +268,49 @@ mod tests {
             "{}",
             r.wait_seconds
         );
+    }
+
+    #[test]
+    fn reserve_keeps_headroom_for_the_lead() {
+        let limiter = TokenBucketRateLimiter::new(10, 0);
+        // The helper may spend until one fifth of the bucket (2 requests)
+        // is left.
+        for _ in 0..8 {
+            assert!(limiter.check_request_with_reserve("k", 0.2).allowed);
+        }
+        assert!(!limiter.check_request_with_reserve("k", 0.2).allowed);
+        // The lead, spending without a reserve, still gets its two.
+        assert!(limiter.check_request("k").allowed);
+        assert!(limiter.check_request("k").allowed);
+        assert!(!limiter.check_request("k").allowed);
+    }
+
+    #[test]
+    fn reserve_never_blocks_an_oversized_request_on_a_full_bucket() {
+        let limiter = TokenBucketRateLimiter::new(60, 100);
+        // Larger than the bucket: admitted on a full bucket, as upstream
+        // requires, rather than waiting forever.
+        assert!(limiter.check_tokens_with_reserve("k", 200, 0.5).allowed);
+    }
+
+    #[test]
+    fn an_oversized_helper_request_keeps_the_lead_reserve() {
+        let limiter = TokenBucketRateLimiter::new(60, 100);
+        // The helper's request exceeds the bucket and is charged in full,
+        // but the balance is floored at the reserve instead of going deep
+        // negative.
+        assert!(limiter.check_tokens_with_reserve("k", 500, 0.2).allowed);
+        // The lead still has its fifth of the bucket.
+        assert!(limiter.check_tokens("k", 20).allowed);
+        // And the helper cannot repeat until the bucket is full again.
+        assert!(!limiter.check_tokens_with_reserve("k", 500, 0.2).allowed);
+    }
+
+    #[test]
+    fn a_full_reserve_still_admits_one_request() {
+        let limiter = TokenBucketRateLimiter::new(10, 0);
+        assert!(limiter.check_request_with_reserve("k", 1.0).allowed);
+        assert!(!limiter.check_request_with_reserve("k", 1.0).allowed);
     }
 
     #[test]

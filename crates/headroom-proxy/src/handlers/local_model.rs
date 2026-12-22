@@ -173,7 +173,7 @@ pub async fn handle_messages(
     //
     // Runs after the sidecar block on purpose: a sidecar is answered and gone
     // before this line, so routing can never claim one.
-    let routing = apply_model_routing(&state, parsed, body, &request_id);
+    let routing = apply_model_routing(&state, parsed, body, &request_id, &headers);
     let parsed = routing.parsed;
     let body = routing.body;
     let identity_model = routing.identity_model;

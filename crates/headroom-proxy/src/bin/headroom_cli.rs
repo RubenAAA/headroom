@@ -26,6 +26,8 @@ use clap::{Parser, Subcommand};
 // its own binary target.
 #[path = "headroom_cli/agent_savings.rs"]
 mod agent_savings;
+#[path = "headroom_cli/board.rs"]
+mod board;
 #[path = "headroom_cli/classify.rs"]
 mod classify;
 #[path = "headroom_cli/copilot_auth.rs"]
@@ -91,6 +93,8 @@ enum Command {
     /// Ask Jev (OpenCode Zen) yes/no, pick or grade questions about a text.
     /// The text is sent to opencode.ai.
     Classify(classify::ClassifyArgs),
+    /// Coordinate a local agent fleet: tasks, claims, notes, a digest.
+    Board(board::BoardArgs),
     /// Capture and compare network traffic for Headroom investigations.
     Capture {
         #[command(subcommand)]
@@ -397,6 +401,7 @@ fn main() {
             ),
         },
         Command::Classify(args) => classify::cmd_classify(args),
+        Command::Board(args) => board::run(args),
         Command::CopilotAuth { command } => match command {
             CopilotAuthCommand::Login { domain } => cmd_copilot_login(&domain),
             CopilotAuthCommand::Status => cmd_copilot_status(),

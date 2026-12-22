@@ -2056,6 +2056,27 @@ pub struct CliArgs {
     )]
     pub budget_period: String,
 
+    /// Percentage of the request/token rate helpers cannot spend, so the
+    /// lead keeps headroom. Applies only to requests carrying
+    /// `x-headroom-fleet-id` with a role other than `lead`. 0 disables.
+    #[arg(
+        long = "fleet-lead-reserve-pct",
+        env = "HEADROOM_FLEET_LEAD_RESERVE_PCT",
+        default_value_t = 20.0
+    )]
+    pub fleet_lead_reserve_pct: f64,
+
+    /// Gateway tool-call monitor for fleet traffic: a rule hit pauses the
+    /// whole fleet until an operator resumes it. Only requests carrying
+    /// `x-headroom-fleet-id` are ever inspected.
+    #[arg(
+        long = "fleet-monitor",
+        env = "HEADROOM_FLEET_MONITOR",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+    )]
+    pub fleet_monitor: bool,
+
     // ─── Compression tuning ──────────────────────────────────────────────
     /// Minimum token count before a message is eligible for compression.
     ///
@@ -3202,6 +3223,12 @@ pub struct Config {
     pub budget_limit_usd: Option<f64>,
     /// Budget aggregation period ("hourly", "daily", "monthly").
     pub budget_period: String,
+    /// Percentage of the request/token rate helpers cannot spend, so the
+    /// lead keeps headroom. Fleet traffic only; see [`admission`].
+    pub fleet_lead_reserve_pct: f64,
+    /// Run the gateway tool-call monitor on fleet traffic. See
+    /// [`crate::fleet_monitor`].
+    pub fleet_monitor_enabled: bool,
     // ─── Compression tuning ──────────────────────────────────────────────
     pub min_tokens_to_crush: usize,
     pub max_items_after_crush: usize,
@@ -3548,6 +3575,8 @@ impl Config {
             cost_tracking_enabled: args.cost_tracking_enabled,
             budget_limit_usd: args.budget_limit_usd,
             budget_period: args.budget_period,
+            fleet_lead_reserve_pct: args.fleet_lead_reserve_pct,
+            fleet_monitor_enabled: args.fleet_monitor,
             min_tokens_to_crush: args.min_tokens_to_crush,
             max_items_after_crush: args.max_items_after_crush,
             savings_profile: args.savings_profile,
@@ -3803,6 +3832,8 @@ impl Config {
             cost_tracking_enabled: true,
             budget_limit_usd: None,
             budget_period: "daily".to_string(),
+            fleet_lead_reserve_pct: 20.0,
+            fleet_monitor_enabled: true,
             min_tokens_to_crush: 200,
             max_items_after_crush: 15,
             savings_profile: "balanced".to_string(),
