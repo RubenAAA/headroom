@@ -89,6 +89,20 @@ pub(crate) async fn prepare_turn(
     // (subagent fan-out) share the session key but must not share replay
     // trackers, drift baselines, or pins.
     let lane_key = ctx_report.lane_key.clone();
+    // Background observer: same stage as the Claude path, on the
+    // pre-translation Anthropic body. Counts the step, may start a check, and
+    // appends waiting notes to the live tail. Inert unless `--observer`.
+    if let Some(observer) = state.observer.as_ref() {
+        observer.on_request_value(
+            &mut parsed,
+            state,
+            headers,
+            *client_addr,
+            request_id,
+            &session_key,
+            "/v1/messages",
+        );
+    }
     // A lane switch that continues another lane's message lineage inherits
     // its hold pins before the hold below reads them — same contract as the
     // Claude path, and fully consistent here: the CTX transforms above

@@ -1,0 +1,27 @@
+[package]
+name = "headroom-egress"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+repository.workspace = true
+description = "Standalone SOCKS5/Proton egress relay for Headroom's Zen lanes."
+
+[[bin]]
+name = "egress-relay"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { workspace = true, features = ["default"] }
+clap = { workspace = true, features = ["derive"] }
+hex = { workspace = true }
+libc = "0.2"
+reqwest = { workspace = true, features = ["blocking", "socks"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+url = "2"
+
+[lints]
+workspace = true

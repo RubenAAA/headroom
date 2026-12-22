@@ -190,7 +190,7 @@ jobs:
           print(f"onnxruntime {version} -> {libs[0]}", file=sys.stderr)
           PY
       - name: cargo nextest --features ml
-        run: cargo nextest run -p headroom-core -p headroom-proxy -p headroom-parity --features ml --profile ci
+        run: cargo nextest run -p headroom-core -p headroom-egress -p headroom-proxy -p headroom-parity --features ml --profile ci
       - name: cargo check py extension-module wiring
         # Validates `extension-module = [..., "ml"]` (the wheels' ONNX path)
         # without linking libpython (`check` never links).

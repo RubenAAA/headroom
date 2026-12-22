@@ -2296,6 +2296,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "headroom-egress"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "hex",
+ "libc",
+ "reqwest 0.13.5",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "headroom-parity"
 version = "0.1.0"
 dependencies = [

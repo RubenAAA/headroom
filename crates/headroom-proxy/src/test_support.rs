@@ -99,6 +99,7 @@ pub(crate) fn test_state(configure: impl FnOnce(&mut crate::config::Config)) -> 
         trusted_gateway_cidrs: vec![],
         trusted_dashboard_client_cidrs: vec![],
         background_compressor: None,
+        observer: None,
         compression_failure_action: crate::compression_failure::CompressionFailureAction {
             refuse: false,
             reason: "test".into(),

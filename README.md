@@ -219,6 +219,7 @@ minute, which is what turns "it felt slow before it died" into a growth curve.
 | --- | --- |
 | `crates/headroom-proxy` | The proxy, the `headroom` CLI, and the cache stabilizers. This is the product. |
 | `crates/headroom-core` | Compression, the context store, memory. |
+| `crates/headroom-egress` | The standalone `egress-relay` binary: local SOCKS5/Proton lanes over VPN egresses. Imports nothing from the proxy. |
 | `crates/headroom-parity` | Checks Rust output against the Python implementation. |
 | `crates/headroom-simulators` | Traffic simulators for benchmarks. |
 | `crates/headroom-py` | A PyO3 extension module, built with maturin rather than cargo. |

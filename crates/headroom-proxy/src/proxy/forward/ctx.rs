@@ -617,6 +617,15 @@ pub(crate) async fn run_ctx_transform_gate(
         history_rewritten,
         offload_boundary,
     } = inputs;
+    // The observer's own request is a background review call: it carries no
+    // user memory to recall and no session to inject into, and its prompt
+    // must reach the reviewer as written.
+    if headers_snapshot
+        .as_ref()
+        .is_some_and(|h| h.contains_key(crate::observer::OBSERVER_MARKER_HEADER))
+    {
+        return buffered;
+    }
     if matches!(
         endpoint,
         compression::CompressibleEndpoint::AnthropicMessages
