@@ -28,9 +28,8 @@ use sha2::{Digest, Sha256};
 use regex_lite::Regex;
 
 /// JSON Schema annotation keys — not constraints. Dropping them does not
-/// change the set of valid inputs.
-pub const TOOL_SCHEMA_DROP_KEYS: [&str; 10] = [
-    "$id",
+/// change the set of valid inputs. `$id` is not one: a `$ref` can point to it.
+pub const TOOL_SCHEMA_DROP_KEYS: [&str; 9] = [
     "$schema",
     "$comment",
     "deprecated",
@@ -41,6 +40,24 @@ pub const TOOL_SCHEMA_DROP_KEYS: [&str; 10] = [
     "title",
     "writeOnly",
 ];
+
+/// JSON Schema keywords whose direct children are *names* (property names,
+/// reusable-subschema names, dependency triggers), NOT schema annotations. A
+/// child key under one of these must never be dropped even when it happens to
+/// equal a name in [`TOOL_SCHEMA_DROP_KEYS`]: e.g. a `$defs` entry named
+/// "title" is a reusable subschema (referenced by `$ref: #/$defs/title`), and
+/// dropping it leaves a dangling reference that breaks the tool schema.
+const TOOL_SCHEMA_NAME_CONTAINERS: [&str; 5] = [
+    "properties",
+    "$defs",
+    "definitions",
+    "patternProperties",
+    "dependentSchemas",
+];
+
+/// Keywords whose value is literal data, not a schema, so it must not be
+/// rewritten.
+const TOOL_SCHEMA_LITERAL_KEYS: [&str; 3] = ["const", "default", "enum"];
 
 /// Parameter names that speak for themselves. When Layer 3 is on, their
 /// `description` is dropped rather than truncated.
@@ -323,11 +340,17 @@ fn compact_schema_value_inner(value: &Value, parent_key: Option<&str>) -> Value 
                 .collect(),
         ),
         Value::Object(map) => {
+            let in_name_container =
+                parent_key.is_some_and(|p| TOOL_SCHEMA_NAME_CONTAINERS.contains(&p));
             let mut compacted = Map::new();
             for (key, child) in map {
-                // Only drop annotation keys — never property names inside a
-                // JSON Schema `properties` object.
-                if parent_key != Some("properties") && is_drop_key(key) {
+                // Only drop annotation keys — never *names* inside a JSON
+                // Schema name container (`properties`, `$defs`, ...).
+                if !in_name_container && is_drop_key(key) {
+                    continue;
+                }
+                if !in_name_container && TOOL_SCHEMA_LITERAL_KEYS.contains(&key.as_str()) {
+                    compacted.insert(key.clone(), child.clone());
                     continue;
                 }
                 if key == "description"
@@ -336,9 +359,18 @@ fn compact_schema_value_inner(value: &Value, parent_key: Option<&str>) -> Value 
                     compacted.insert(key.clone(), Value::String(collapse_whitespace(text)));
                     continue;
                 }
+                // A name is not a keyword: a field called "definitions" holds
+                // a plain schema.
                 compacted.insert(
                     key.clone(),
-                    compact_schema_value_inner(child, Some(key.as_str())),
+                    compact_schema_value_inner(
+                        child,
+                        if in_name_container {
+                            None
+                        } else {
+                            Some(key.as_str())
+                        },
+                    ),
                 );
             }
             Value::Object(compacted)
@@ -960,5 +992,41 @@ mod tests {
         unsafe { std::env::remove_var("HEADROOM_TOOL_DESC_MAX_CHARS") };
         reset_env_cache();
         invalidate_cache();
+    }
+
+    #[test]
+    fn names_in_schema_containers_survive_annotation_dropping() {
+        // A `$defs` entry named like an annotation is a reusable subschema,
+        // not an annotation: dropping it leaves `$ref` dangling. `$id` is a
+        // ref target too, and literal values are data, not schemas.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "title": { "type": "string" },
+                "field": { "type": "string", "description": "A   field" }
+            },
+            "$defs": {
+                "title": { "type": "string" },
+                "definitions": { "type": "object", "title": "a real annotation" }
+            },
+            "$id": "https://example.test/schema.json",
+            "default": { "title": "literal data", "description": "keep   me" },
+            "enum": [{ "title": "also data" }]
+        });
+        let out = compact_tool_schema_value(&schema);
+        assert_eq!(out["$defs"]["title"], json!({"type": "string"}));
+        // `definitions` under `$defs` is a name whose value is a schema, so
+        // the `title` inside it is an ordinary annotation and goes.
+        assert_eq!(out["$defs"]["definitions"], json!({"type": "object"}));
+        assert_eq!(out["$id"], json!("https://example.test/schema.json"));
+        assert_eq!(
+            out["default"],
+            json!({"title": "literal data", "description": "keep   me"})
+        );
+        assert_eq!(out["enum"], json!([{ "title": "also data" }]));
+        // Ordinary annotations still go, and descriptions still collapse.
+        assert!(out["properties"]["field"].get("title").is_none());
+        assert_eq!(out["properties"]["field"]["description"], json!("A field"));
+        assert!(out["$defs"]["definitions"].get("title").is_none());
     }
 }

@@ -120,6 +120,11 @@ pub struct LogLine {
     pub level: LogLevel,
     pub is_stack_trace: bool,
     pub is_summary: bool,
+    /// Error only via an uppercase level token right after a `0` that is not
+    /// a numbered ID (`with 0 ERROR entries`, but not `worker 0 ERROR`):
+    /// likely a zero count, so it is ranked below genuine errors and only
+    /// fills error quota that genuine errors left unused.
+    pub low_confidence_error: bool,
     pub score: f32,
 }
 
@@ -145,6 +150,7 @@ impl LogLine {
             level: LogLevel::Unknown,
             is_stack_trace: false,
             is_summary: false,
+            low_confidence_error: false,
             score: 0.0,
         }
     }
@@ -376,15 +382,486 @@ impl LevelClassifier {
         Self { automaton, levels }
     }
 
-    fn classify(&self, line: &str) -> LogLevel {
+    /// Level plus whether an Error result rests only on `0 ERROR`-style
+    /// matches (see `LogLine::low_confidence_error`). Each inline `\r`
+    /// segment is classified on its own, so a counter ending one segment
+    /// (`Retries remaining: 0\rERROR: ...`) never reads as a zero count of
+    /// the next; the line takes its strongest segment.
+    fn classify_with_confidence(&self, line: &str) -> (LogLevel, bool) {
+        let body = line.trim_end_matches('\r');
+        if !body.contains('\r') {
+            let (level, low_confidence, _) = self.classify_segment(line);
+            return (level, low_confidence);
+        }
+        // As within one segment, an explicit warning outranks a zero-count
+        // ERROR in another segment, but not a genuine error or failure.
+        body.split('\r')
+            .map(|segment| self.classify_segment(segment))
+            .max_by_key(
+                |&(level, low_confidence, explicit_warn)| match (level, low_confidence) {
+                    (LogLevel::Error, false) => 10,
+                    (LogLevel::Fail, _) => 9,
+                    (LogLevel::Warn, _) if explicit_warn => 8,
+                    (LogLevel::Error, true) => 7,
+                    (other, _) => level_severity(other),
+                },
+            )
+            .map_or((LogLevel::Unknown, false), |(level, low, _)| (level, low))
+    }
+
+    /// `classify_with_confidence` for one `\r` segment, plus whether it
+    /// holds an explicit warning level marker. Ambiguous matches are tracked
+    /// apart from accepted ones, so a later `WARNING` cannot promote them
+    /// and an accepted `FAIL` is not demoted by them.
+    fn classify_segment(&self, line: &str) -> (LogLevel, bool, bool) {
         let bytes = line.as_bytes();
+        let mut accepted: Option<LogLevel> = None;
+        let mut ambiguous_error = false;
+        // A warning level marker (`WARN: ...`, `[warning]`), not a count
+        // (`2 WARNING entries`) or prose (`its warning threshold`), stays a
+        // warning beside a zero-count ERROR.
+        let mut explicit_warn = false;
         for m in self.automaton.find_iter(line) {
-            if is_word_boundary(bytes, m.start(), m.end()) {
-                return self.levels[m.pattern().as_usize()];
+            if !is_word_boundary(bytes, m.start(), m.end()) {
+                continue;
+            }
+            let level = self.levels[m.pattern().as_usize()];
+            // Guard against negated/zero counts like "0 failed", "0 errors", "no errors".
+            if matches!(level, LogLevel::Error | LogLevel::Fail)
+                && is_negated_error_prefix(line, m.start())
+            {
+                continue;
+            }
+            if level == LogLevel::Error
+                && follows_zero(line, m.start())
+                && !follows_numbered_id(line, m.start())
+            {
+                ambiguous_error = true;
+                continue;
+            }
+            if level == LogLevel::Warn
+                && !follows_count(line, m.start())
+                && is_level_marker(line, m.start(), m.end())
+            {
+                explicit_warn = true;
+            }
+            accepted = Some(match accepted {
+                Some(prev) if level_severity(prev) >= level_severity(level) => prev,
+                _ => level,
+            });
+            if accepted == Some(LogLevel::Error) {
+                break;
             }
         }
-        LogLevel::Unknown
+        match accepted {
+            Some(level @ (LogLevel::Error | LogLevel::Fail)) => (level, false, explicit_warn),
+            _ if ambiguous_error && !explicit_warn => (LogLevel::Error, true, false),
+            other => (other.unwrap_or(LogLevel::Unknown), false, explicit_warn),
+        }
     }
+}
+
+#[inline]
+fn level_severity(level: LogLevel) -> u8 {
+    match level {
+        LogLevel::Error => 6,
+        LogLevel::Fail => 5,
+        LogLevel::Warn => 4,
+        LogLevel::Info => 3,
+        LogLevel::Debug => 2,
+        LogLevel::Trace => 1,
+        LogLevel::Unknown => 0,
+    }
+}
+
+/// True when an error/fail keyword at `match_start` is immediately preceded by
+/// a standalone zero count ("0 failed", "(0 errors)") or benign negation
+/// ("no error", "without error"). Splits on whitespace so hyphenated
+/// identifiers like `worker-0 ERROR` or timestamps like `10:00:00 ERROR` are
+/// never skipped, and preserves test assertions with expected/actual contrasts
+/// (e.g. `expected no error, got EOF`).
+/// True when the whitespace token right before `match_start` is a standalone
+/// zero (`0`, `(0`, `zero`).
+fn follows_zero(line: &str, match_start: usize) -> bool {
+    let last_token = line[..match_start].split_whitespace().last().unwrap_or("");
+    let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
+    cleaned == "0" || cleaned.eq_ignore_ascii_case("zero")
+}
+
+/// True when the whitespace token right before `match_start` is a number
+/// (`2 WARNING entries`), so the keyword names what was counted.
+fn follows_count(line: &str, match_start: usize) -> bool {
+    let last_token = line[..match_start].split_whitespace().last().unwrap_or("");
+    let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
+    !cleaned.is_empty() && cleaned.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// True when the level keyword at `start..end` is written as a level marker:
+/// all caps (`WARN`), or set off by `[`/`=` before or `:`/`]` after
+/// (`Warning: ...`, `[warn]`, `level=warn`), unlike prose such as `warning
+/// threshold`.
+fn is_level_marker(line: &str, start: usize, end: usize) -> bool {
+    let keyword = &line[start..end];
+    keyword.bytes().all(|b| b.is_ascii_uppercase())
+        || line[..start].ends_with(['[', '='])
+        || line[end..].starts_with([':', ']'])
+}
+
+/// True when the `0` before `match_start` is a numbered ID (`worker 0 ERROR`,
+/// `[shard 0 FATAL`) rather than a prose count (`with 0 ERROR entries`).
+fn follows_numbered_id(line: &str, match_start: usize) -> bool {
+    const ID_NOUNS: [&str; 16] = [
+        "worker",
+        "thread",
+        "shard",
+        "node",
+        "rank",
+        "replica",
+        "pod",
+        "partition",
+        "executor",
+        "gpu",
+        "cpu",
+        "core",
+        "task",
+        "job",
+        "process",
+        "slot",
+    ];
+    let noun = line[..match_start]
+        .split_whitespace()
+        .rev()
+        .nth(1)
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    ID_NOUNS.iter().any(|id| noun.eq_ignore_ascii_case(id))
+}
+
+fn is_negated_error_prefix(line: &str, match_start: usize) -> bool {
+    let prefix = line[..match_start].trim_end();
+    if prefix.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = prefix.split_whitespace().collect();
+    let last_token = words.last().copied().unwrap_or("");
+    let cleaned = last_token.trim_start_matches(['(', '[', ',', ';']);
+    if follows_zero(line, match_start) {
+        // A level after a numbered ID is the ID's level in any case
+        // (`worker 0 error: disk full`). An explicit uppercase level token
+        // after a prose `0` stays an error, at low confidence (`with 0 ERROR
+        // entries`). Only lowercase count phrasing is a zero count.
+        if follows_numbered_id(line, match_start) {
+            return false;
+        }
+        let keyword_onward = &line[match_start..];
+        return !["ERROR", "FATAL", "CRITICAL"]
+            .iter()
+            .any(|kw| keyword_onward.starts_with(kw));
+    }
+    if cleaned.eq_ignore_ascii_case("no") || cleaned.eq_ignore_ascii_case("without") {
+        // Cancel negation when immediately preceded by an expectation cue
+        // ("expected no error", "want no error"), OR when immediately preceded
+        // by an actual-value cue ("got no error; want EOF") followed by a
+        // nearby expectation cue after the error keyword.
+        let prev_word = words
+            .len()
+            .checked_sub(2)
+            .and_then(|idx| words.get(idx))
+            .copied()
+            .unwrap_or("")
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let is_expected_contrast = prev_word.eq_ignore_ascii_case("expected")
+            || prev_word.eq_ignore_ascii_case("expect")
+            || prev_word.eq_ignore_ascii_case("expecting")
+            || prev_word.eq_ignore_ascii_case("want")
+            || prev_word.eq_ignore_ascii_case("wanted");
+        if is_expected_contrast {
+            return false;
+        }
+        let is_actual_cue = prev_word.eq_ignore_ascii_case("got")
+            || prev_word.eq_ignore_ascii_case("received")
+            || prev_word.eq_ignore_ascii_case("returned");
+        if is_actual_cue {
+            // Skip past the matched error/fail word itself, then require an
+            // immediate trailing assertion clause like `; want EOF` or `, expected EOF`
+            // (so "returned no error and completed as expected" stays negated).
+            let after_kw =
+                line[match_start..].trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+            let next_clause = after_kw.trim_start_matches([';', ',', ':', ' ', '\t', '-', '(']);
+            let mut clause_words = next_clause.split_whitespace();
+            let mut first_after = clause_words
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            if first_after.eq_ignore_ascii_case("but") {
+                first_after = clause_words
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            }
+            if (first_after.eq_ignore_ascii_case("want")
+                || first_after.eq_ignore_ascii_case("wanted")
+                || first_after.eq_ignore_ascii_case("expected")
+                || first_after.eq_ignore_ascii_case("expect"))
+                && clause_words
+                    .next()
+                    .is_some_and(|tok| tok.chars().any(char::is_alphanumeric))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Find the exact `=== RUN` line indices that belong to failed Go tests,
+/// scoped per package block (`ok  \t` / `FAIL\t` resets the active map) so
+/// passing runs with the same test name in another package are never promoted.
+fn find_failed_go_run_indices(lines: &[&str]) -> BTreeSet<usize> {
+    let mut failed_runs = BTreeSet::new();
+    let mut active_runs: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("ok  \t") || trimmed.starts_with("FAIL\t") {
+            active_runs.clear();
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("=== RUN")
+            && let Some(name) = rest.split_whitespace().next()
+        {
+            active_runs.insert(name, idx);
+        } else if let Some(rest) = trimmed.strip_prefix("--- FAIL:") {
+            if let Some(name) = rest.split_whitespace().next()
+                && let Some(run_idx) = active_runs.remove(name)
+            {
+                failed_runs.insert(run_idx);
+            }
+        } else if let Some(rest) = trimmed
+            .strip_prefix("--- PASS:")
+            .or_else(|| trimmed.strip_prefix("--- SKIP:"))
+            && let Some(name) = rest.split_whitespace().next()
+        {
+            active_runs.remove(name);
+        }
+    }
+    failed_runs
+}
+
+/// True when any `\n`-delimited line contains a carriage return (`\r`) BEFORE
+/// its trailing `\r+` terminator run (i.e. genuine progress-bar overwrites,
+/// not CRLF `\r\n` or PTY double-CR `\r\r\n`).
+fn has_inline_cr(content: &str) -> bool {
+    content
+        .split('\n')
+        .any(|line| line.trim_end_matches('\r').contains('\r'))
+}
+
+/// For each `\n`-delimited line that contains inline `\r` overwrites, drop
+/// only the pure progress redraws: a segment without a warning/fail/error
+/// level that the next segment redraws (same words, other numbers or bar).
+/// `ERROR x\rDownloading 10%\rDownloading 40%\rpermission denied` keeps the
+/// error, `Downloading 40%` and the cause. Blank segments carry nothing and
+/// are dropped too. Kept segments stay on one `\r`-joined line, so the line
+/// count, context windows and record boundaries match the input. The trailing
+/// `\r+` terminator run (CRLF, PTY `\r\r\n`) is kept as is.
+fn collapse_inline_cr(content: &str, levels: &LevelClassifier) -> String {
+    let mut out = String::with_capacity(content.len());
+    for (idx, line) in content.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let body = line.trim_end_matches('\r');
+        let segments: Vec<&str> = body.split('\r').filter(|s| !s.trim().is_empty()).collect();
+        let mut kept = 0usize;
+        for (i, segment) in segments.iter().enumerate() {
+            let redrawn = segments
+                .get(i + 1)
+                .is_some_and(|next| is_progress_update_of(segment, next))
+                && !matches!(
+                    levels.classify_with_confidence(segment).0,
+                    LogLevel::Error | LogLevel::Fail | LogLevel::Warn
+                );
+            if !redrawn {
+                if kept > 0 {
+                    out.push('\r');
+                }
+                out.push_str(segment);
+                kept += 1;
+            }
+        }
+        out.push_str(&line[body.len()..]);
+    }
+    out
+}
+
+/// True when `segment` is an earlier frame of the progress line `next`: both
+/// show progress (a percentage, an `n/m` count or a bar) and carry the same
+/// letters once digits, bars and punctuation are ignored (`Downloading 10%`
+/// vs `Downloading 100%`). Numbers alone are not progress: `HTTP 503` then
+/// `HTTP 200` are two attempts and both stay.
+fn is_progress_update_of(segment: &str, next: &str) -> bool {
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphabetic()).collect::<String>();
+    shows_progress(segment) && shows_progress(next) && letters(segment) == letters(next)
+}
+
+/// True when `segment` reads as a progress frame, on affirmative evidence
+/// only: it is a bar (`[=====>`) or a curl meter row, or it ends in a whole
+/// counter (`100%`, `3/10`) and is either nothing but counters or leads with
+/// a progress verb (`Downloading libc: 100%`). A message that only ends in a
+/// number keeps its diagnostic rank (`No space left on device (used: 100%)`,
+/// `No space left on device: ../..`).
+fn is_progress_frame(segment: &str) -> bool {
+    let Some(last) = segment.split_whitespace().last() else {
+        return false;
+    };
+    let uncolored = without_sgr(last);
+    let token = uncolored.trim_matches(['(', ')', '[', ']']);
+    let is_counter = token.strip_suffix('%').is_some_and(is_decimal)
+        || token
+            .split_once('/')
+            .is_some_and(|(done, total)| is_decimal(done) && is_decimal(total));
+    let is_bar = token.chars().all(|c| "#=█▓▒░>-.".contains(c)) && shows_progress(token);
+    let words: Vec<String> = without_sgr(segment)
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphabetic())
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    // The verb must lead the segment, optionally after one `label:` prefix
+    // (git's `remote: Counting objects`): a verb later in the text describes
+    // what failed (`No space left while updating cache (used: 100%)`).
+    let first_is_label = segment
+        .split_whitespace()
+        .next()
+        .is_some_and(|w| w.ends_with(':'));
+    let lead = if first_is_label { 2 } else { 1 };
+    let names_progress = words.is_empty()
+        || words
+            .iter()
+            .take(lead)
+            .any(|w| PROGRESS_VERBS.contains(&w.as_str()));
+    (is_counter && names_progress) || is_bar || is_curl_meter_row(segment)
+}
+
+/// Words that announce a progress update (`Downloading`, git's `Receiving
+/// objects`, `Progress:`), the evidence `is_progress_frame` needs before it
+/// reads a trailing counter as a progress frame.
+const PROGRESS_VERBS: &[&str] = &[
+    "building",
+    "cloning",
+    "compiling",
+    "compressing",
+    "copying",
+    "counting",
+    "downloaded",
+    "downloading",
+    "extracting",
+    "fetching",
+    "indexing",
+    "installing",
+    "loading",
+    "processing",
+    "progress",
+    "pulling",
+    "pushing",
+    "receiving",
+    "resolving",
+    "syncing",
+    "transferring",
+    "unpacking",
+    "updating",
+    "uploading",
+    "verifying",
+    "writing",
+];
+
+/// True for a plain decimal amount: at least one digit and at most one `.`
+/// (`100`, `12.5`), so a path such as `../..` is not a number.
+fn is_decimal(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && s.bytes().any(|b| b.is_ascii_digit())
+        && s.bytes().filter(|b| *b == b'.').count() <= 1
+}
+
+/// `token` without ANSI color sequences (`ESC [ digits/; m`), so a colored
+/// counter (`100%\x1b[0m`) still reads as a counter.
+fn without_sgr(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    while let Some(start) = rest.find("\x1b[") {
+        let after = &rest[start + 2..];
+        let params = after
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || *b == b';')
+            .count();
+        if after.as_bytes().get(params) != Some(&b'm') {
+            out.push_str(&rest[..start + 2]);
+            rest = after;
+            continue;
+        }
+        out.push_str(&rest[..start]);
+        rest = &after[params + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// True when `segment` carries a progress indicator: `%`, a digit `/` digit
+/// count (`3/10`), a bar of at least three `#`, `=`, `█`, `▓`, `▒`, `░`, or
+/// a curl meter row.
+fn shows_progress(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    let fraction = bytes
+        .windows(3)
+        .any(|w| w[0].is_ascii_digit() && w[1] == b'/' && w[2].is_ascii_digit());
+    let bar = segment
+        .chars()
+        .collect::<Vec<_>>()
+        .windows(3)
+        .any(|w| w[0] == w[1] && w[1] == w[2] && "#=█▓▒░".contains(w[0]));
+    segment.contains('%') || fraction || bar || is_curl_meter_row(segment)
+}
+
+/// True when `segment` is a curl meter data row: twelve columns (three
+/// percentages, sizes and speeds with optional `k`/`M`/`G`/`T`/`P` units,
+/// then total, spent and left times as `--:--:--` or `0:00:03`, then the
+/// current speed). It has no `%`, unlike the meter header.
+fn is_curl_meter_row(segment: &str) -> bool {
+    let columns: Vec<&str> = segment.split_whitespace().collect();
+    let is_amount = |token: &str| is_decimal(token.trim_end_matches(['k', 'M', 'G', 'T', 'P']));
+    let is_time = |token: &str| {
+        let parts: Vec<&str> = token.split(':').collect();
+        parts.len() == 3
+            && (parts.iter().all(|p| *p == "--")
+                || parts.iter().enumerate().all(|(i, p)| {
+                    !p.is_empty()
+                        && (i == 0 || p.len() == 2)
+                        && p.bytes().all(|b| b.is_ascii_digit())
+                }))
+    };
+    columns.len() == 12
+        && columns.iter().enumerate().all(|(i, column)| {
+            if (8..11).contains(&i) {
+                is_time(column)
+            } else {
+                is_amount(column)
+            }
+        })
+}
+
+/// Levels carried by the `\r`-separated segments of a line, for lines that
+/// still hold more than one segment after `collapse_inline_cr`.
+fn inline_cr_segment_levels(line: &str, levels: &LevelClassifier) -> Vec<LogLevel> {
+    let body = line.trim_end_matches('\r');
+    if !body.contains('\r') {
+        return Vec::new();
+    }
+    body.split('\r')
+        .map(|segment| levels.classify_with_confidence(segment).0)
+        .collect()
 }
 
 fn is_word_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
@@ -866,9 +1343,31 @@ fn collapse_trace_frames(
     }
 }
 
+/// Trace flavor opened by `line` or, on a line with inline `\r` overwrites,
+/// by any of its segments (`Compiling 10%\rthread 'main' panicked at ...`).
+fn trace_opener(line: &str) -> Option<TraceFlavor> {
+    StackTraceDetector::flavor_for(line).or_else(|| {
+        let body = line.trim_end_matches('\r');
+        if !body.contains('\r') {
+            return None;
+        }
+        body.split('\r').find_map(StackTraceDetector::flavor_for)
+    })
+}
+
 // ─── Summary detector ──────────────────────────────────────────────────
 
 fn is_summary_line(line: &str) -> bool {
+    // Exclude Go `go test -v` per-test progress lines — they start with
+    // `=== ` / `--- ` but are high-volume per-test noise, not summaries.
+    if line.starts_with("=== RUN")
+        || line.starts_with("=== PAUSE")
+        || line.starts_with("=== CONT")
+        || line.starts_with("--- PASS:")
+        || line.starts_with("--- SKIP:")
+    {
+        return false;
+    }
     // Python's _SUMMARY_PATTERNS (anchored at start of line):
     //   ^={3,}            → e.g. pytest separator
     //   ^-{3,}
@@ -877,6 +1376,10 @@ fn is_summary_line(line: &str) -> bool {
     //   ^(TOTAL|Total|Summary)
     //   ^(Build|Compile|Test).*(succeeded|failed|complete)
     if line.starts_with("===") || line.starts_with("---") {
+        return true;
+    }
+    // Go package-level summary lines (`ok  \tpkg\t0.812s`, `FAIL\tpkg\t1.421s`).
+    if line.starts_with("ok  \t") || line.starts_with("FAIL\t") {
         return true;
     }
     let bytes = line.as_bytes();
@@ -1176,7 +1679,16 @@ impl LogCompressor {
         ccr_source: &str,
     ) -> (LogCompressionResult, LogCompressorStats) {
         let mut stats = LogCompressorStats::default();
-        let lines: Vec<&str> = content.split('\n').collect();
+        // Drop terminal progress-bar redraws (`foo 10%\rfoo 100%` keeps `foo 100%`)
+        // in place: no line is added or removed, and CRLF (`\r\n`) endings stay.
+        let cleaned_owned: String;
+        let effective_content: &str = if has_inline_cr(content) {
+            cleaned_owned = collapse_inline_cr(content, &self.levels);
+            &cleaned_owned
+        } else {
+            content
+        };
+        let lines: Vec<&str> = effective_content.split('\n').collect();
         let original_line_count = lines.len();
 
         if original_line_count < self.config.min_lines_for_ccr {
@@ -1308,11 +1820,20 @@ impl LogCompressor {
         let mut active: Option<TraceFlavor> = None;
         let mut trace_lines = 0usize;
         let short_summary_entries = pytest_short_summary_entries(lines);
+        // Associate each `--- FAIL: <TestName>` with its matching `=== RUN` line
+        // within the same Go package block so passing runs in other packages are
+        // never promoted, and keep the anchor score low (0.05) so failure
+        // diagnostics outrank `=== RUN` headers under binding line caps.
+        let failed_go_run_indices = find_failed_go_run_indices(lines);
 
         for (i, line) in lines.iter().enumerate() {
             let mut entry = LogLine::new(i, *line);
-            entry.level = self.levels.classify(line);
+            (entry.level, entry.low_confidence_error) = self.levels.classify_with_confidence(line);
+            let is_failed_go_run = failed_go_run_indices.contains(&i);
             entry.is_summary = is_summary_line(line) || short_summary_entries.contains_key(&i);
+            if is_failed_go_run {
+                entry.is_summary = true;
+            }
 
             // Stack-trace state machine: open on a new flavor match, then
             // mark subsequent lines until the flavor terminates or we hit
@@ -1327,7 +1848,7 @@ impl LogCompressor {
                     // Re-check the current line against opener — chained
                     // traces start a new flavor on the same line that
                     // terminated the previous one.
-                    if let Some(new_flavor) = StackTraceDetector::flavor_for(line) {
+                    if let Some(new_flavor) = trace_opener(line) {
                         active = Some(new_flavor);
                         trace_lines = 1;
                         entry.is_stack_trace = true;
@@ -1347,13 +1868,18 @@ impl LogCompressor {
                     entry.is_stack_trace = true;
                     trace_lines += 1;
                 }
-            } else if let Some(flavor) = StackTraceDetector::flavor_for(line) {
+            } else if let Some(flavor) = trace_opener(line) {
                 active = Some(flavor);
                 trace_lines = 1;
                 entry.is_stack_trace = true;
             }
 
             entry.score = score_log_line(&entry);
+            if is_failed_go_run {
+                // Keep as a context anchor with score below unlabeled diagnostics
+                // (0.1) so RUN headers never displace failure messages under a cap.
+                entry.score = 0.05;
+            }
             out.push(entry);
         }
         out
@@ -1416,6 +1942,7 @@ impl LogCompressor {
 
         // Single pass to categorize (Python does 4).
         let mut errors: Vec<LogLine> = Vec::new();
+        let mut low_confidence_errors: Vec<LogLine> = Vec::new();
         let mut fails: Vec<LogLine> = Vec::new();
         let mut warnings: Vec<LogLine> = Vec::new();
         let mut summaries: Vec<LogLine> = Vec::new();
@@ -1424,6 +1951,9 @@ impl LogCompressor {
 
         for line in log_lines {
             match line.level {
+                LogLevel::Error if line.low_confidence_error => {
+                    low_confidence_errors.push(line.clone())
+                }
                 LogLevel::Error => errors.push(line.clone()),
                 LogLevel::Fail => fails.push(line.clone()),
                 LogLevel::Warn => warnings.push(line.clone()),
@@ -1449,10 +1979,26 @@ impl LogCompressor {
         // line-number-ordered output without an extra sort pass.
         let _ = (); // appease style; the BTreeSet ordering relies on Ord impl below.
 
-        for line in self.select_with_first_last(&errors, self.config.max_errors) {
+        let genuine_errors = self.select_with_first_last(&errors, self.config.max_errors);
+        // Low-confidence errors only fill quota that genuine errors left unused.
+        // Endpoint retention can return more than max_errors, so saturate and
+        // cap the low-confidence pick at the spare quota.
+        let low_confidence_quota = self.config.max_errors.saturating_sub(genuine_errors.len());
+        for line in genuine_errors {
             selected.insert(line);
         }
-        for line in self.select_with_first_last(&fails, self.config.max_errors) {
+        if low_confidence_quota > 0 {
+            for line in self
+                .select_with_first_last(&low_confidence_errors, low_confidence_quota)
+                .into_iter()
+                .take(low_confidence_quota)
+            {
+                selected.insert(line);
+            }
+        }
+        let picked_fails = self.select_with_first_last(&fails, self.config.max_errors);
+        let mut spare_fails = self.config.max_errors.saturating_sub(picked_fails.len());
+        for line in picked_fails {
             selected.insert(line);
         }
 
@@ -1463,8 +2009,40 @@ impl LogCompressor {
         } else {
             warnings
         };
+        let mut spare_warnings = self.config.max_warnings.saturating_sub(warnings.len());
         for line in warnings.into_iter().take(self.config.max_warnings) {
             selected.insert(line);
+        }
+
+        // A line ranks by its highest level, but a lower-level `\r` segment on
+        // it (`ERROR retrying\rWARN: read-only mode`) may claim that level's
+        // spare quota, so it never displaces a line kept by its own level.
+        // It is capped at the admitting level's score, so under the global
+        // line cap it cannot evict an error the error quota picked.
+        for line in log_lines {
+            if spare_fails == 0 && spare_warnings == 0 {
+                break;
+            }
+            for level in inline_cr_segment_levels(&line.content, &self.levels) {
+                let spare = match level {
+                    LogLevel::Fail if line.level == LogLevel::Error => &mut spare_fails,
+                    LogLevel::Warn if matches!(line.level, LogLevel::Error | LogLevel::Fail) => {
+                        &mut spare_warnings
+                    }
+                    _ => continue,
+                };
+                if *spare > 0 && !selected.contains(line) {
+                    *spare -= 1;
+                    let as_admitted = LogLine {
+                        level,
+                        low_confidence_error: false,
+                        ..line.clone()
+                    };
+                    let mut admitted = line.clone();
+                    admitted.score = score_log_line(&as_admitted).min(line.score);
+                    selected.insert(admitted);
+                }
+            }
         }
 
         let collapsed_frame_indices = self.select_stack_traces(&stack_traces, &mut selected, stats);
@@ -1588,34 +2166,61 @@ impl LogCompressor {
     fn select_unclassified_outliers(&self, log_lines: &[LogLine], cap: usize) -> Vec<LogLine> {
         // Only unclassified lines need a shape: the level comes from the
         // words of a line, which the shape keeps, so an unclassified line
-        // never shares a shape with a classified one.
-        let unclassified: Vec<(&LogLine, String)> = log_lines
+        // never shares a shape with a classified one. A labeled line with an
+        // unlabeled `\r` segment also counts, ranked by the shape of that
+        // segment alone, so an `INFO` frame cannot hide the cause after it
+        // (`INFO Checking cache\rNo space left on device`). When that text is
+        // only progress frames (`Downloading libc: 100%\rINFO Cached libc`),
+        // it ranks below every diagnostic candidate.
+        let unclassified: Vec<(&LogLine, String, bool)> = log_lines
             .iter()
-            .filter(|l| l.level == LogLevel::Unknown)
-            .map(|l| (l, line_shape(&l.content)))
-            .filter(|(_, shape)| !shape.is_empty())
+            .filter_map(|l| {
+                let (shape, progress_only) = if l.level == LogLevel::Unknown {
+                    (line_shape(&l.content), false)
+                } else {
+                    let body = l.content.trim_end_matches('\r');
+                    if !body.contains('\r') {
+                        return None;
+                    }
+                    let causes: Vec<&str> = body
+                        .split('\r')
+                        .filter(|segment| {
+                            self.levels.classify_with_confidence(segment).0 == LogLevel::Unknown
+                        })
+                        .collect();
+                    let progress_only = causes.iter().all(|segment| is_progress_frame(segment));
+                    (line_shape(&causes.join(" ")), progress_only)
+                };
+                (!shape.is_empty()).then_some((l, shape, progress_only))
+            })
             .collect();
         let mut counts: HashMap<&str, usize> = HashMap::with_capacity(unclassified.len());
-        for (_, shape) in &unclassified {
+        for (_, shape, _) in &unclassified {
             *counts.entry(shape.as_str()).or_insert(0) += 1;
         }
         let rare_limit = (log_lines.len() / 10).max(1);
-        // Rank by (count, latest first) on references; clone only what is kept.
-        let mut ranked: Vec<(usize, &LogLine)> = unclassified
+        // Rank by (progress only, count, latest first) on references; clone
+        // only what is kept.
+        let mut ranked: Vec<(bool, usize, &LogLine)> = unclassified
             .iter()
-            .filter_map(|(line, shape)| {
+            .filter_map(|(line, shape, progress_only)| {
                 let count = counts[shape.as_str()];
-                (count <= rare_limit).then_some((count, *line))
+                (count <= rare_limit).then_some((*progress_only, count, *line))
             })
             .collect();
         if ranked.is_empty()
-            && let Some((last, _)) = unclassified.last()
+            && let Some((last, _, _)) = unclassified.last()
         {
-            ranked.push((0, *last));
+            ranked.push((false, 0, *last));
         }
-        ranked.sort_by_key(|(count, line)| (*count, std::cmp::Reverse(line.line_number)));
+        ranked.sort_by_key(|(progress_only, count, line)| {
+            (*progress_only, *count, std::cmp::Reverse(line.line_number))
+        });
         ranked.truncate(cap);
-        let mut outliers: Vec<LogLine> = ranked.into_iter().map(|(_, line)| line.clone()).collect();
+        let mut outliers: Vec<LogLine> = ranked
+            .into_iter()
+            .map(|(_, _, line)| line.clone())
+            .collect();
         outliers.sort_by_key(|l| l.line_number);
         outliers
     }
@@ -1813,6 +2418,10 @@ fn score_log_line(line: &LogLine) -> f32 {
     };
     let stack_boost: f32 = if line.is_stack_trace { 0.3 } else { 0.0 };
     let summary_boost: f32 = if line.is_summary { 0.4 } else { 0.0 };
+    if line.low_confidence_error {
+        // Above routine lines, below every genuine error (which scores 1.0).
+        return (0.6 + stack_boost + summary_boost).min(0.9_f32);
+    }
     (level_score + stack_boost + summary_boost).min(1.0_f32)
 }
 

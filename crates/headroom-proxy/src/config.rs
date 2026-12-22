@@ -385,6 +385,20 @@ pub struct CliArgs {
     #[arg(long = "no-rewrite-host", default_value_t = false)]
     pub no_rewrite_host: bool,
 
+    /// The upstream is the Headroom Python proxy on this machine. Non-local
+    /// callers are then relayed under `Host: headroom-remote.invalid` even
+    /// with `--no-rewrite-host`, and callers that presented the proxy token
+    /// carry `X-Headroom-Front-Proof` (only to a loopback upstream). Leave it
+    /// off for any other upstream: a generic backend then keeps the caller's
+    /// public `Host` under `--no-rewrite-host` and never sees the proof.
+    #[arg(
+        long = "python-upstream",
+        env = "HEADROOM_PROXY_PYTHON_UPSTREAM",
+        default_value_t = false,
+        action = clap::ArgAction::Set,
+    )]
+    pub python_upstream: bool,
+
     /// Maximum time to wait for in-flight requests to finish on shutdown.
     #[arg(long, default_value = "30s", value_parser = parse_duration)]
     pub graceful_shutdown_timeout: Duration,
@@ -2860,6 +2874,8 @@ pub struct Config {
     pub max_body_bytes: u64,
     pub log_level: String,
     pub rewrite_host: bool,
+    /// Upstream is the Headroom Python proxy (`--python-upstream`).
+    pub python_upstream: bool,
     pub graceful_shutdown_timeout: Duration,
     /// Master switch for the LLM compression interceptor. When `false`,
     /// the proxy is pure streaming passthrough and never buffers a body.
@@ -3310,6 +3326,7 @@ impl Config {
             max_body_bytes: args.max_body_bytes,
             log_level: args.log_level,
             rewrite_host,
+            python_upstream: args.python_upstream,
             graceful_shutdown_timeout: args.graceful_shutdown_timeout,
             compression,
             compression_max_body_bytes,
@@ -3621,6 +3638,7 @@ impl Config {
             max_body_bytes: 100 * 1024 * 1024,
             log_level: "warn".into(),
             rewrite_host: true,
+            python_upstream: false,
             graceful_shutdown_timeout: Duration::from_secs(5),
             compression: false,
             compression_max_body_bytes: 100 * 1024 * 1024,

@@ -252,13 +252,14 @@ fn router_result_summary_pure() {
 #[test]
 fn cache_put_and_get() {
     let cache = CompressionCache::new(1800);
-    cache.put(42, "compressed text", 0.5, "kompress");
+    cache.put(42, "compressed text", 0.5, "kompress", None);
 
     match cache.get(42) {
         CacheLookup::Hit {
             compressed,
             ratio,
             strategy,
+            ..
         } => {
             assert_eq!(compressed, "compressed text");
             assert_eq!(ratio, 0.5);
@@ -285,7 +286,7 @@ fn cache_skip() {
 #[test]
 fn cache_move_to_skip() {
     let cache = CompressionCache::new(1800);
-    cache.put(42, "compressed", 0.5, "kompress");
+    cache.put(42, "compressed", 0.5, "kompress", None);
     cache.move_to_skip(42);
     assert!(!matches!(cache.get(42), CacheLookup::Hit { .. }));
     assert!(cache.is_skipped(42));
@@ -302,7 +303,7 @@ fn cache_a_new_result_supersedes_an_older_skip() {
         } else {
             cache.mark_skip(7);
         }
-        cache.put(7, "compressed", 0.4, "kompress");
+        cache.put(7, "compressed", 0.4, "kompress", None);
         assert!(!cache.is_skipped(7));
         assert_eq!(cache.skip_size(), 0);
         assert!(matches!(
@@ -315,8 +316,8 @@ fn cache_a_new_result_supersedes_an_older_skip() {
 #[test]
 fn cache_stats() {
     let cache = CompressionCache::new(1800);
-    cache.put(1, "a", 0.5, "log");
-    cache.put(2, "b", 0.6, "search");
+    cache.put(1, "a", 0.5, "log", None);
+    cache.put(2, "b", 0.6, "search", None);
     cache.mark_skip(3);
 
     let _ = cache.get(1); // hit
@@ -338,10 +339,10 @@ fn cache_evicts_least_recently_used_results_over_budget() {
     let text = "0123456789";
     let cost = text.len() + CACHE_ENTRY_OVERHEAD;
     let cache = CompressionCache::with_limits(Duration::from_secs(1800), 3 * cost - 1);
-    cache.put(1, text, 0.5, "log");
-    cache.put(2, text, 0.5, "log");
+    cache.put(1, text, 0.5, "log", None);
+    cache.put(2, text, 0.5, "log", None);
     assert!(matches!(cache.get(1), CacheLookup::Hit { .. }));
-    cache.put(3, text, 0.5, "log");
+    cache.put(3, text, 0.5, "log", None);
     assert!(matches!(cache.get(2), CacheLookup::Miss));
     assert!(matches!(cache.get(1), CacheLookup::Hit { .. }));
     assert!(matches!(cache.get(3), CacheLookup::Hit { .. }));
@@ -366,7 +367,7 @@ fn cache_bounds_the_skip_set() {
 fn cache_hit_restarts_the_idle_clock() {
     let cache =
         CompressionCache::with_limits(Duration::from_millis(400), COMPRESSION_CACHE_MAX_BYTES);
-    cache.put(1, "compressed", 0.5, "log");
+    cache.put(1, "compressed", 0.5, "log", None);
     std::thread::sleep(Duration::from_millis(250));
     assert!(matches!(cache.get(1), CacheLookup::Hit { .. }));
     std::thread::sleep(Duration::from_millis(250));
@@ -378,7 +379,7 @@ fn cache_hit_restarts_the_idle_clock() {
 #[test]
 fn cache_clear() {
     let cache = CompressionCache::new(1800);
-    cache.put(1, "a", 0.5, "log");
+    cache.put(1, "a", 0.5, "log", None);
     cache.mark_skip(2);
     cache.clear();
     assert_eq!(cache.size(), 0);

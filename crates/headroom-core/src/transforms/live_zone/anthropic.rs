@@ -568,6 +568,7 @@ pub(super) fn compress_one_block(
         DispatchResult::Compressed {
             strategy,
             compressed,
+            advertised_key,
         } => {
             let original_bytes = content_text.len();
             // PR-B7: when a CCR store is wired, persist the original
@@ -620,6 +621,19 @@ pub(super) fn compress_one_block(
                 // storage capacity).
                 if let (Some(store), Some(hash)) = (ccr_store, ccr_hash_emitted.as_deref()) {
                     if store.put(hash, content_text) {
+                        // The compressor's own retrieval instruction (e.g. the
+                        // diff `Retrieve full diff: hash=` MD5 key) must resolve
+                        // through the same store.
+                        if let Some(key) = advertised_key.as_deref()
+                            && !store.put(key, content_text)
+                        {
+                            tracing::warn!(
+                                event = "ccr_put_failed",
+                                target = "ccr.live_zone",
+                                hash = %key,
+                                "ccr_put_failed for the compressor-advertised key"
+                            );
+                        }
                         // One line per marker that reaches the wire. Joined to
                         // `ccr_retrieval_call` on `hash`, it gives the rate at
                         // which the model asks for each strategy's blocks back

@@ -24,6 +24,10 @@ pub(super) enum DispatchResult {
     Compressed {
         strategy: &'static str,
         compressed: String,
+        /// Retrieval key the compressor itself advertised in `compressed`
+        /// (e.g. the diff `Retrieve full diff: hash=` MD5 key). Persisted
+        /// alongside the `<<ccr:HASH>>` key when a CCR store is wired.
+        advertised_key: Option<String>,
     },
     /// A compressor ran and failed loudly. The error string is
     /// surfaced via the manifest; the proxy logs it.
@@ -217,6 +221,7 @@ pub(super) fn dispatch_compressor_with_config(
         crate::transforms::content_router::CacheLookup::Hit {
             compressed,
             strategy,
+            advertised_key,
             ..
         } => {
             // An unrecognised strategy means the entry predates a rename; fall
@@ -225,6 +230,7 @@ pub(super) fn dispatch_compressor_with_config(
                 return DispatchResult::Compressed {
                     strategy,
                     compressed,
+                    advertised_key,
                 };
             }
         }
@@ -236,9 +242,10 @@ pub(super) fn dispatch_compressor_with_config(
         DispatchResult::Compressed {
             strategy,
             compressed,
+            advertised_key,
         } => {
             let ratio = compressed.len() as f64 / text.len() as f64;
-            cache.put(key, compressed, ratio, strategy);
+            cache.put(key, compressed, ratio, strategy, advertised_key.as_deref());
         }
         DispatchResult::NoOp { .. } => cache.mark_skip(key),
         // Transient by assumption — caching it would pin a failure for the TTL.
@@ -268,6 +275,7 @@ pub(super) fn dispatch_compressor_uncached(
         return DispatchResult::Compressed {
             strategy: STRATEGY_EMBEDDED_JSON,
             compressed,
+            advertised_key: None,
         };
     }
 
@@ -285,6 +293,7 @@ pub(super) fn dispatch_compressor_uncached(
                     return DispatchResult::Compressed {
                         strategy: STRATEGY_JSON_MINIFIER,
                         compressed: minified,
+                        advertised_key: None,
                     };
                 }
                 return DispatchResult::NoOp {
@@ -295,6 +304,7 @@ pub(super) fn dispatch_compressor_uncached(
             DispatchResult::Compressed {
                 strategy: STRATEGY_SMART_CRUSHER,
                 compressed: result.compressed,
+                advertised_key: None,
             }
         }
         ContentType::BuildOutput => {
@@ -305,6 +315,7 @@ pub(super) fn dispatch_compressor_uncached(
                     return DispatchResult::Compressed {
                         strategy: STRATEGY_LOSSLESS_LOG,
                         compressed: folded,
+                        advertised_key: None,
                     };
                 }
                 return DispatchResult::NoOp {
@@ -315,6 +326,7 @@ pub(super) fn dispatch_compressor_uncached(
             DispatchResult::Compressed {
                 strategy: STRATEGY_LOG_COMPRESSOR,
                 compressed: result.compressed,
+                advertised_key: None,
             }
         }
         ContentType::SearchResults => {
@@ -326,6 +338,7 @@ pub(super) fn dispatch_compressor_uncached(
                     return DispatchResult::Compressed {
                         strategy: STRATEGY_LOSSLESS_SEARCH,
                         compressed: folded,
+                        advertised_key: None,
                     };
                 }
                 return DispatchResult::NoOp {
@@ -336,6 +349,7 @@ pub(super) fn dispatch_compressor_uncached(
             DispatchResult::Compressed {
                 strategy: STRATEGY_SEARCH_COMPRESSOR,
                 compressed: result.compressed,
+                advertised_key: None,
             }
         }
         ContentType::GitDiff => {
@@ -349,6 +363,7 @@ pub(super) fn dispatch_compressor_uncached(
             DispatchResult::Compressed {
                 strategy: STRATEGY_DIFF_COMPRESSOR,
                 compressed: result.compressed,
+                advertised_key: result.cache_key,
             }
         }
         ContentType::SourceCode => {
@@ -373,6 +388,7 @@ pub(super) fn dispatch_compressor_uncached(
             DispatchResult::Compressed {
                 strategy: STRATEGY_CODE_COMPRESSOR,
                 compressed: result.compressed,
+                advertised_key: None,
             }
         }
         ContentType::StructuredConfig => {
@@ -390,6 +406,7 @@ pub(super) fn dispatch_compressor_uncached(
             DispatchResult::Compressed {
                 strategy: STRATEGY_CONFIG_LOSSLESS,
                 compressed,
+                advertised_key: None,
             }
         }
         ContentType::PlainText if config.disable_kompress => DispatchResult::NoOp {
@@ -476,6 +493,7 @@ pub(super) fn dispatch_compressor_uncached(
                 DispatchResult::Compressed {
                     strategy: STRATEGY_KOMPRESS,
                     compressed: result.compressed,
+                    advertised_key: None,
                 }
             }
             // Model not cached → passthrough, mirroring the Python reference's
@@ -552,6 +570,7 @@ pub(super) fn dispatch_compressor_uncached(
     if let DispatchResult::Compressed {
         compressed,
         strategy,
+        ..
     } = &result
         && compressed.len() >= text.len()
     {
@@ -593,6 +612,7 @@ pub fn compress_block_for_offload(text: &str) -> (Option<&'static str>, String) 
         DispatchResult::Compressed {
             strategy,
             compressed,
+            ..
         } => (Some(strategy), compressed),
         _ => (None, text.to_string()),
     }
@@ -615,6 +635,7 @@ mod dispatch_cache_tests {
             DispatchResult::Compressed {
                 strategy,
                 compressed,
+                ..
             } => Some((strategy, compressed.as_str())),
             _ => None,
         }

@@ -262,6 +262,9 @@ unidiff = "0.4"
 uuid = { workspace = true }
 
 [dev-dependencies]
+# CommonMark reference parser used only as a test oracle for TextCrusher's
+# fence-in-container guard; not linked into the library.
+pulldown-cmark = { version = "0.13", default-features = false }
 criterion = { version = "0.8", features = ["html_reports"] }
 # NOTE (test-speed): these compile into every test target, benches included.
 # `criterion` is only exercised by the [[bench]] targets below (harness=false,

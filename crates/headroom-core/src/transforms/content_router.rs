@@ -2649,12 +2649,17 @@ struct CacheEntry {
     compressed: String,
     ratio: f64,
     strategy: String,
+    /// Retrieval key the compressor itself advertised inside `compressed`
+    /// (e.g. the diff `Retrieve full diff: hash=` MD5 key).
+    advertised_key: Option<String>,
     last_used: Instant,
 }
 
 impl CacheEntry {
     fn cost(&self) -> usize {
-        self.compressed.len() + CACHE_ENTRY_OVERHEAD
+        self.compressed.len()
+            + self.advertised_key.as_ref().map_or(0, String::len)
+            + CACHE_ENTRY_OVERHEAD
     }
 }
 
@@ -2679,6 +2684,7 @@ pub enum CacheLookup {
         compressed: String,
         ratio: f64,
         strategy: String,
+        advertised_key: Option<String>,
     },
     Miss,
     Skip,
@@ -2814,6 +2820,7 @@ impl CompressionCache {
                     compressed: entry.compressed.clone(),
                     ratio: entry.ratio,
                     strategy: entry.strategy.clone(),
+                    advertised_key: entry.advertised_key.clone(),
                 };
             }
             Some(_) => true,
@@ -2844,11 +2851,19 @@ impl CompressionCache {
     }
 
     /// Store a compressed result (Tier 2).
-    pub fn put(&self, key: i64, compressed: &str, ratio: f64, strategy: &str) {
+    pub fn put(
+        &self,
+        key: i64,
+        compressed: &str,
+        ratio: f64,
+        strategy: &str,
+        advertised_key: Option<&str>,
+    ) {
         let entry = CacheEntry {
             compressed: compressed.to_string(),
             ratio,
             strategy: strategy.to_string(),
+            advertised_key: advertised_key.map(str::to_string),
             last_used: Instant::now(),
         };
         // A new result supersedes an older skip mark; left in place, `get`
