@@ -454,7 +454,7 @@ fn tool_result_action(out: &LiveZoneOutcome) -> BlockAction {
 }
 
 #[test]
-fn search_results_with_nothing_to_drop_never_reach_the_token_gate() {
+fn search_results_with_nothing_to_drop_fold_losslessly() {
     // Grep output that sits under every SearchCompressor cap: 4 files
     // (max 15), 2 matches each (max 5 per file), 8 total (max 30), and few
     // enough that the adaptive selector keeps the lot. The selector drops
@@ -497,10 +497,19 @@ fn search_results_with_nothing_to_drop_never_reach_the_token_gate() {
 
     let (body, _) = body_with_tool_result(&text);
     let action = tool_result_action(&dispatch(&body));
+    assert_folded_losslessly(&action);
+}
+
+/// The compressor's reorder is declined; what reaches the wire is the
+/// reversible path-grouping fold.
+fn assert_folded_losslessly(action: &BlockAction) {
     assert!(
-        matches!(action, BlockAction::NoCompressionApplied { .. }),
-        "a search block with nothing to drop must be declined at dispatch, \
-         before the tokenizer runs; got {action:?}"
+        matches!(
+            action,
+            BlockAction::Compressed { strategy: "lossless_search", compressed_tokens, original_tokens, .. }
+                if compressed_tokens < original_tokens
+        ),
+        "expected the lossless fold, got {action:?}"
     );
 }
 
@@ -640,13 +649,9 @@ fn size_gate_declines_only_what_the_tokenizer_would_also_decline() {
             result.compressed.len()
         );
 
-        // And end to end, that is what the dispatcher actually does.
+        // And end to end, the dispatcher drops that candidate for the fold.
         let (body, _) = body_with_tool_result(&text);
-        let action = tool_result_action(&dispatch(&body));
-        assert!(
-            matches!(action, BlockAction::NoCompressionApplied { .. }),
-            "expected the size gate to decline this block; got {action:?}"
-        );
+        assert_folded_losslessly(&tool_result_action(&dispatch(&body)));
     }
 }
 

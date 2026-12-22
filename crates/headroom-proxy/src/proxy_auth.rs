@@ -302,6 +302,47 @@ fn is_hello_probe(method: &Method, path: &str) -> bool {
         && crate::project_context::split_project_path(path).1 == "/api/hello"
 }
 
+/// The loopback listener's rules when no token is configured. A loopback peer
+/// under a foreign `Host` is refused. A caller a trusted gateway relays may use
+/// the proxy, but not under a loopback `Host`: the operator routes trust the
+/// TCP peer and `Host`, and the peer is the gateway.
+fn gate_without_token(
+    req: &mut Request<axum::body::Body>,
+    peer: Option<SocketAddr>,
+    local: bool,
+    loopback_host: bool,
+    health_probe: bool,
+) -> Option<Response> {
+    if local || !peer.as_ref().is_some_and(peer_is_loopback) {
+        return None;
+    }
+    if loopback_host {
+        req.headers_mut().insert(
+            axum::http::header::HOST,
+            axum::http::HeaderValue::from_static(NON_LOCAL_HOST),
+        );
+        return None;
+    }
+    if health_probe {
+        return None;
+    }
+    tracing::warn!(
+        event = "proxy_loopback_host_rejected",
+        method = %req.method(),
+        path = %req.uri().path(),
+        peer = ?peer,
+        "refused a loopback peer under a non-loopback Host"
+    );
+    Some(
+        (
+            StatusCode::FORBIDDEN,
+            "request to a loopback listener under a non-loopback Host rejected: \
+             use 127.0.0.1 or localhost, or set HEADROOM_PROXY_TOKEN and send it",
+        )
+            .into_response(),
+    )
+}
+
 /// Refuse untrusted browser pages, then require `HEADROOM_PROXY_TOKEN` from
 /// non-loopback callers.
 ///
@@ -346,9 +387,9 @@ pub async fn proxy_auth_gate(
         req.headers(),
         &state.trusted_gateway_cidrs,
     );
-    let local = loopback_peer
-        && crate::loopback_guard::is_loopback_host(Some(&client_ip))
-        && (hostless || crate::loopback_guard::is_loopback_host_header(host));
+    let loopback_host = hostless || crate::loopback_guard::is_loopback_host_header(host);
+    let local =
+        loopback_peer && crate::loopback_guard::is_loopback_host(Some(&client_ip)) && loopback_host;
 
     // Before the token check: loopback callers skip it, and a page in the
     // user's browser reaches the proxy as a loopback caller (upstream
@@ -415,20 +456,10 @@ pub async fn proxy_auth_gate(
         // route that forwards client headers would otherwise leak it
         // upstream exactly like a remote caller's.
         scrub_proxy_token_headers(req.headers_mut(), expected);
-    } else if loopback_peer && !local && !health_probe {
-        tracing::warn!(
-            event = "proxy_loopback_host_rejected",
-            method = %req.method(),
-            path = %path,
-            peer = ?peer,
-            "refused a loopback peer under a non-loopback Host"
-        );
-        return (
-            StatusCode::FORBIDDEN,
-            "request to a loopback listener under a non-loopback Host rejected: \
-             use 127.0.0.1 or localhost, or set HEADROOM_PROXY_TOKEN and send it",
-        )
-            .into_response();
+    } else if let Some(refusal) =
+        gate_without_token(&mut req, peer, local, loopback_host, health_probe)
+    {
+        return refusal;
     }
 
     // Authenticated at the gate: downstream gates (rate-limit identity,

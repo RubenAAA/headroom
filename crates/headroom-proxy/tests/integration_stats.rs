@@ -185,8 +185,8 @@ async fn stats_disabled_gated_routes_fall_through_to_upstream() {
 }
 
 /// Per-project savings and the Codex quota are operator data: a caller the
-/// dashboard gate refuses (here a non-loopback `Host`, as a rebinding page
-/// would send) gets the aggregates without them (upstream `5d44855c`).
+/// dashboard gate refuses (here one a trusted gateway relays) gets the
+/// aggregates without them (upstream `5d44855c`).
 #[tokio::test]
 async fn stats_withholds_projects_and_codex_quota_from_untrusted_callers() {
     let upstream = MockServer::start().await;
@@ -194,7 +194,10 @@ async fn stats_withholds_projects_and_codex_quota_from_untrusted_callers() {
     let proxy = start_proxy_with_state(
         &upstream.uri(),
         |_| {},
-        |state| {
+        |mut state| {
+            state.trusted_gateway_cidrs =
+                headroom_proxy::forwarded_headers::load_trusted_gateway_cidrs("127.0.0.0/8")
+                    .expect("CIDR");
             state
                 .codex_rate_limits
                 .record_rate_limits("gpt-5.5", json!({"primary": {"used_percent": 42.0}}));
@@ -203,10 +206,10 @@ async fn stats_withholds_projects_and_codex_quota_from_untrusted_callers() {
     )
     .await;
     let client = reqwest::Client::new();
-    let get = |host: Option<&'static str>| {
+    let get = |relayed_for: Option<&'static str>| {
         let mut req = client.get(format!("{}/stats", proxy.url()));
-        if let Some(h) = host {
-            req = req.header("host", h);
+        if let Some(ip) = relayed_for {
+            req = req.header("x-forwarded-for", ip);
         }
         async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
     };
@@ -216,7 +219,7 @@ async fn stats_withholds_projects_and_codex_quota_from_untrusted_callers() {
     assert!(local["persistent_savings"].get("projects").is_some());
     assert!(local["persistent_savings"]["storage_path"].is_string());
 
-    let remote = get(Some("attacker.example")).await;
+    let remote = get(Some("203.0.113.9")).await;
     assert!(remote.get("codex_rate_limits").is_none(), "{remote}");
     assert!(remote["persistent_savings"].get("projects").is_none());
     // The savings file path names the operator's home directory.
@@ -229,10 +232,10 @@ async fn stats_withholds_projects_and_codex_quota_from_untrusted_callers() {
                 .replace('\\', "\\\\")
         )
     );
-    let limits = |host: Option<&'static str>| {
+    let limits = |relayed_for: Option<&'static str>| {
         let mut req = client.get(format!("{}/codex-limits", proxy.url()));
-        if let Some(h) = host {
-            req = req.header("host", h);
+        if let Some(ip) = relayed_for {
+            req = req.header("x-forwarded-for", ip);
         }
         async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
     };
@@ -240,7 +243,7 @@ async fn stats_withholds_projects_and_codex_quota_from_untrusted_callers() {
     assert!(local_limits["observed_at"].is_u64(), "{local_limits}");
     assert_eq!(local_limits["rate_limits"]["primary"]["used_percent"], 42.0);
     assert_eq!(
-        limits(Some("attacker.example")).await,
+        limits(Some("203.0.113.9")).await,
         serde_json::json!({"observed_at": null})
     );
     // Aggregates stay public.

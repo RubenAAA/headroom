@@ -136,22 +136,20 @@ async fn operator_route_is_invisible_to_relayed_remote_without_token() {
     )
     .await;
 
-    // Posed as a relayed remote caller behind a non-loopback Host: the
-    // loopback-peer short-circuit no longer applies, so the operator gate
-    // itself answers 404 (invisible, like the other operator routes).
-    let denied = client()
-        .get(format!("{}/stats-history", proxy.url()))
-        .header("host", "proxy.example:8787")
-        .header("x-forwarded-for", "203.0.113.9")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), 404);
+    // A relayed remote caller, under the loopback Host a gateway sends by
+    // default: the peer is loopback, the caller is not.
+    for route in ["/stats-history", "/debug/observer-notes"] {
+        let denied = client()
+            .get(format!("{}{route}", proxy.url()))
+            .header("x-forwarded-for", "203.0.113.9")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 404, "{route}");
+    }
 
     // And direct loopback still reads it: the default single-user setup is
-    // unaffected. (The loopback-peer short-circuit applies here because
-    // `Host:` names loopback too, which is why the deny leg above overrides
-    // it.)
+    // unaffected.
     let local = client()
         .get(format!("{}/stats-history", proxy.url()))
         .send()
