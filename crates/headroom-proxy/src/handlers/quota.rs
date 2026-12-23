@@ -11,7 +11,8 @@
 //! Backends:
 //! - `codex`: from the spent-quota 429s `routed::usage_limit` remembers and
 //!   from the last `x-codex-*` snapshot (a window at 100% with its reset
-//!   ahead is exhausted too).
+//!   ahead is exhausted too). Both are trusted for `RECHECK_SECS` only, so a
+//!   plan reset by hand is noticed.
 //! - `opencode_go`: OpenCode Go's shared subscription allowance, read from
 //!   `GET https://opencode.ai/inference/go/v1/usage` with the
 //!   `OPENCODE_API_KEY` when a Go route is configured. The rolling 5h,
@@ -716,8 +717,11 @@ pub(crate) fn codex_state(
     let windows = snapshot
         .map(|s| s.to_json()["rate_limits"].clone())
         .unwrap_or(Value::Null);
+    let fresh = snapshot
+        .is_some_and(|s| now - (s.observed_at as i64) < crate::routed::usage_limit::RECHECK_SECS);
     let from_headers = ["primary", "secondary"]
         .iter()
+        .filter(|_| fresh)
         .filter_map(|slot| windows.get(*slot))
         .filter(|w| w["used_percent"].as_f64().is_some_and(|p| p >= 100.0))
         .filter_map(|w| w["resets_at"].as_i64())
@@ -788,6 +792,13 @@ mod tests {
             headers,
             rate_limits: None,
         }
+    }
+
+    #[test]
+    fn an_old_full_window_no_longer_blocks_launches() {
+        let mut old = snapshot("100", 1_797_688_470);
+        old.observed_at = (NOW - crate::routed::usage_limit::RECHECK_SECS) as u64;
+        assert_eq!(codex_state(NOW, &[], Some(&old))["state"], "ok");
     }
 
     #[test]

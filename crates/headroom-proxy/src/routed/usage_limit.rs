@@ -18,7 +18,10 @@
 //!
 //! The reset is also remembered per upstream route and account ([`remember`],
 //! [`active`]), so later turns on that route get the same answer without an
-//! upstream call until the reset passes. State is process-global like
+//! upstream call until the reset passes. Every [`RECHECK_SECS`] one turn goes
+//! upstream anyway: a plan reset by hand lifts the quota days before the reset
+//! the 429 named, and nothing else would notice (2026-12-23). An accepted turn
+//! drops the entry, another 429 renews it. State is process-global like
 //! `upstream_gate::HOLDS`; keys include the upstream authority, so tests with
 //! their own mock servers do not share entries.
 
@@ -41,7 +44,11 @@ pub(crate) struct UsageLimit {
     pub(crate) resets_at: i64,
 }
 
-static LIMITS: LazyLock<Mutex<HashMap<String, UsageLimit>>> =
+/// How long a spent-quota answer is trusted before one turn re-checks it.
+pub(crate) const RECHECK_SECS: i64 = 15 * 60;
+
+/// Per route: the limit and when upstream last named it (or a re-check began).
+static LIMITS: LazyLock<Mutex<HashMap<String, (UsageLimit, i64)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub(crate) fn now_unix() -> i64 {
@@ -141,11 +148,15 @@ pub(crate) async fn screen(
 ) -> Result<reqwest::Response, reqwest::Error> {
     let r = match result {
         Ok(r) if !is_zen && r.status() == StatusCode::TOO_MANY_REQUESTS => r,
+        Ok(r) if !is_zen && r.status().is_success() => {
+            forget(&route_key(upstream_url, headers));
+            return Ok(r);
+        }
         other => return other,
     };
     let (r, limit) = peek(r, upstream_url, wait_cap_ms).await;
     if let Some(limit) = limit {
-        remember(&route_key(upstream_url, headers), &limit);
+        remember(&route_key(upstream_url, headers), &limit, now_unix());
         tracing::warn!(
             event = "routed_usage_limit_reached",
             family = %limit.family,
@@ -209,17 +220,31 @@ pub(crate) fn route_key(upstream_url: &str, headers: &HeaderMap) -> String {
     format!("{authority}|{account}")
 }
 
-pub(crate) fn remember(key: &str, limit: &UsageLimit) {
+pub(crate) fn remember(key: &str, limit: &UsageLimit, now: i64) {
     if let Ok(mut map) = LIMITS.lock() {
-        map.insert(key.to_string(), limit.clone());
+        map.insert(key.to_string(), (limit.clone(), now));
     }
 }
 
-/// The remembered limit for `key`, while its reset is still ahead.
+/// Upstream accepted a turn on `key`: its quota is not spent.
+pub(crate) fn forget(key: &str) {
+    if let Ok(mut map) = LIMITS.lock() {
+        map.remove(key);
+    }
+}
+
+/// The remembered limit for `key`, while its reset is still ahead. `None` also
+/// for the one turn per [`RECHECK_SECS`] that should ask upstream again.
 pub(crate) fn active(key: &str, now: i64) -> Option<UsageLimit> {
     let mut map = LIMITS.lock().ok()?;
-    match map.get(key) {
-        Some(limit) if limit.resets_at > now => Some(limit.clone()),
+    match map.get_mut(key) {
+        Some((limit, seen)) if limit.resets_at > now => {
+            if now - *seen >= RECHECK_SECS {
+                *seen = now;
+                return None;
+            }
+            Some(limit.clone())
+        }
         Some(_) => {
             map.remove(key);
             None
@@ -228,14 +253,15 @@ pub(crate) fn active(key: &str, now: i64) -> Option<UsageLimit> {
     }
 }
 
-/// Every remembered limit whose reset is still ahead, for `GET /quota`.
+/// Every remembered limit whose reset is still ahead, for `GET /quota`. One due
+/// for a re-check is left out, so the launch guard lets that turn through.
 pub(crate) fn active_all(now: i64) -> Vec<UsageLimit> {
     LIMITS
         .lock()
         .map(|map| {
             map.values()
-                .filter(|limit| limit.resets_at > now)
-                .cloned()
+                .filter(|(limit, seen)| limit.resets_at > now && now - seen < RECHECK_SECS)
+                .map(|(limit, _)| limit.clone())
                 .collect()
         })
         .unwrap_or_default()
@@ -416,11 +442,35 @@ mod tests {
             window_minutes: None,
             resets_at: NOW + 60,
         };
-        remember(&key, &limit);
+        remember(&key, &limit, NOW);
         assert_eq!(active(&key, NOW), Some(limit));
         assert_eq!(active(&key, NOW + 60), None);
         assert_eq!(active(&key, NOW), None, "an expired entry is dropped");
         let other = route_key("https://unit-test.invalid/v1/responses", &HeaderMap::new());
         assert_eq!(active(&other, NOW), None);
+    }
+
+    #[test]
+    fn one_turn_per_interval_rechecks_and_success_forgets() {
+        let key = "recheck-test.invalid:443|";
+        let limit = UsageLimit {
+            family: "recheck-test".into(),
+            plan_type: None,
+            window_minutes: None,
+            resets_at: NOW + 4 * 86_400,
+        };
+        let listed = |now| active_all(now).contains(&limit);
+        remember(key, &limit, NOW);
+        assert!(active(key, NOW + RECHECK_SECS - 1).is_some());
+        let due = NOW + RECHECK_SECS;
+        assert!(
+            !listed(due),
+            "the launch guard must let the re-check through"
+        );
+        assert_eq!(active(key, due), None, "one turn asks upstream");
+        assert!(active(key, due).is_some(), "the next turn does not");
+        assert!(listed(due));
+        forget(key);
+        assert_eq!(active(key, due), None);
     }
 }
