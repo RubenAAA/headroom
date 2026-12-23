@@ -14,10 +14,11 @@
 //! - is relative, after a `cd` to a place outside both the scratch folders
 //!   and the directory the session opened in.
 //!
-//! Not covered: targets in variables (`rm -rf $DIR`; `$HOME` is known), brace
-//! lists, `eval`, names built by word splitting, targets piped into `xargs`,
-//! scripts run from a file or a heredoc, symlinks, and a directory carried
-//! over from an earlier call.
+//! Not covered, because the check stops accidents and not tricks: targets in
+//! variables or `$(...)` (`$HOME` is known), brace lists, `eval`, names built
+//! by word splitting, targets piped into `xargs`, scripts run from a file or
+//! a heredoc, commands sent over `ssh`, deletes in another language (`python`,
+//! `perl`), symlinks, and a directory carried over from an earlier call.
 
 use serde_json::Value;
 
@@ -28,6 +29,7 @@ const MAX_DEPTH: usize = 8;
 /// a value, and how many positional words follow the options.
 const PREFIXES: &[(&str, &str, usize)] = &[
     ("command", "", 0),
+    ("busybox", "", 0),
     ("env", "uC", 0),
     ("sudo", "ugpChrt", 0),
     ("xargs", "nPILdasE", 0),
@@ -61,6 +63,11 @@ pub(super) fn delete_outside_scratch(
         _ => None,
     }
 }
+
+/// `find` tests that pick some files out of a shared scratch root.
+const FIND_PICKS: &[&str] = &[
+    "-name", "-iname", "-path", "-regex", "-user", "-newer", "-mtime", "-mmin",
+];
 
 struct Walk<'a> {
     worktree: Option<&'a str>,
@@ -109,12 +116,11 @@ impl Walk<'_> {
         match base_name(name) {
             "cd" | "pushd" => {
                 let target = args.iter().find(|arg| !arg.starts_with('-') || *arg == "-");
-                *cwd = match target.map(String::as_str) {
-                    None => "~".to_string(),
+                *cwd = match target.map_or("~", String::as_str) {
                     // Back to somewhere this does not track, or a variable.
-                    Some("-") => String::new(),
-                    Some(dir) if dir.starts_with('$') && !is_rooted(dir) => String::new(),
-                    Some(dir) => normalize(&join(cwd, dir)),
+                    "-" => String::new(),
+                    dir if dir.starts_with('$') && !is_rooted(dir) => String::new(),
+                    dir => normalize(&join(cwd, &self.expand_home(dir))),
                 };
                 None
             }
@@ -147,29 +153,54 @@ impl Walk<'_> {
                 if roots.is_empty() {
                     roots.push(".");
                 }
-                // `find` picks by name, so a scratch root itself is fine.
-                let is_scratch_root = |root: &str| {
+                // A scratch root itself is fine if only some files are picked.
+                let picks = args.iter().enumerate().any(|(i, arg)| {
+                    FIND_PICKS.contains(&arg.as_str())
+                        && args.get(i + 1).is_some_and(|value| value != "*")
+                        && !(i > 0 && matches!(args[i - 1].as_str(), "!" | "-not"))
+                });
+                let is_picked_scratch = |root: &str| {
                     let path = normalize(&join(cwd, root));
-                    path == "/tmp" || path == "/var/tmp"
+                    picks && (path == "/tmp" || path == "/var/tmp")
                 };
                 (deletes
                     && roots
                         .iter()
-                        .any(|root| !is_scratch_root(root) && self.is_outside(root, cwd)))
+                        .any(|root| !is_picked_scratch(root) && self.is_outside(root, cwd)))
                 .then_some("find -delete")
             }
             "sh" | "bash" | "zsh" | "dash" => {
                 let is_c = |arg: &String| {
                     arg.starts_with('-') && !arg.starts_with("--") && arg.contains('c')
                 };
-                let script = args.get(args.iter().position(is_c)? + 1)?;
+                let mut after_c = args.iter().skip_while(|arg| !is_c(arg));
+                let script = after_c.find(|arg| !arg.starts_with('-'))?;
                 self.script(script, cwd, depth + 1)
             }
             _ => None,
         }
     }
 
+    /// `~/x` as `/home/me/x`, if the worktree is in a home folder: only then
+    /// can the two be compared.
+    fn expand_home(&self, path: &str) -> String {
+        let in_home = |root: &&str| root.starts_with("/home/") || root.starts_with("/Users/");
+        let expanded = self.worktree.filter(in_home).and_then(|root| {
+            let home = root.split('/').take(3).collect::<Vec<_>>().join("/");
+            let rest = ["~", "$HOME", "${HOME}"]
+                .iter()
+                .find_map(|name| path.strip_prefix(name))?;
+            (rest.is_empty() || rest.starts_with('/')).then(|| format!("{home}{rest}"))
+        });
+        expanded.unwrap_or_else(|| path.to_string())
+    }
+
     fn is_outside(&self, target: &str, cwd: &str) -> bool {
+        // `~+` is the current directory.
+        let target = target.strip_prefix("~+/").unwrap_or(target);
+        if target == "/dev/null" {
+            return false;
+        }
         let climbs = |path: &str| path.split('/').any(|part| part == "..");
         if climbs(target) {
             return true;
@@ -205,7 +236,12 @@ fn without_prefixes(mut words: &[String]) -> &[String] {
         };
         words = rest;
         while let Some(option) = words.first().filter(|word| word.starts_with('-')) {
-            let takes_value = option.len() == 2 && valued.contains(&option[1..]);
+            // `--max-args 1`: no command is called `1`. `timeout`'s own number is not a value.
+            let is_number = |word: &String| word.parse::<i64>().is_ok();
+            let takes_value = (option.len() == 2 && valued.contains(&option[1..]))
+                || (option.starts_with("--")
+                    && *positional == 0
+                    && words.get(1).is_some_and(is_number));
             words = words.get(1 + usize::from(takes_value)..).unwrap_or(&[]);
         }
         words = words.get(*positional..).unwrap_or(&[]);
@@ -457,6 +493,8 @@ mod tests {
             "rm -rf \"${HOME}/x\"",
             "rm -rf /home/u",
             "rm -fr /etc",
+            "rm -rf /dev",
+            "rm -rf /dev/null/..",
             "rm -r -f /etc",
             "rm -Rf /etc",
             "rm --recursive --force --no-preserve-root /",
@@ -483,6 +521,10 @@ mod tests {
             "timeout -s KILL 5 nice -n 19 rm -rf /home/u",
             "bash -c 'rm -rf /home/u'",
             "bash -lc \"cd / && rm -rf home\"",
+            "bash -c -- 'rm -rf /home/u'",
+            "busybox rm -rf /home/u",
+            "ls | xargs --max-args 1 rm -rf /home/u",
+            "timeout --foreground 5 rm -rf /home/u",
             "echo $(rm -rf /home/u)",
             "echo \"`rm -rf /home/u`\"",
             // After a `cd`.
@@ -494,12 +536,21 @@ mod tests {
             "cd .. && rm -rf x",
             "cd /home/u/wt/.. && rm -rf x",
             "cd /home/u/wt2 && rm -rf x",
+            "cd ~/wt2 && rm -rf x",
+            "cd ~/wt/.. && rm -rf x",
+            "cd ~/.. && rm -rf u",
+            "cd /home && rm -rf ~+/u",
             "cd /tmp && rm -rf *",
             // `find`.
             "find /home/u -delete",
             "find / -exec rm -rf {} +",
             "find -L /tmp/a /home/u -name x -execdir /bin/rm {} \\;",
             "cd /home/u && find . -name '*.log' -delete",
+            "find /tmp -delete",
+            "find /var/tmp/ -mindepth 1 -delete",
+            "cd /tmp && find . -type f -delete",
+            "find /tmp -name '*' -delete",
+            "find /tmp -mindepth 1 ! -name keep -delete",
         ] {
             assert!(found(command), "{command}");
         }
@@ -536,10 +587,17 @@ mod tests {
             "cd /tmp && rm -rf b",
             "cd /home/u/wt && rm -rf build",
             "cd /home/u/wt/sub && cd .. && rm -rf build",
+            "cd ~/wt && rm -rf build",
+            "cd && cd wt && rm -rf build",
+            "cd \"$HOME/wt/sub\" && ls || cd ${HOME}/wt && rm -rf build",
+            "rm -rf ~+/x",
+            "rm -rf /dev/null",
             "cd sub && cd .. && rm -rf build",
             "(cd /home/u/repo && git status); rm -rf build",
             "cd /home/u/repo && T=$(mktemp -d) && rm -rf \"$T\"",
             "find /tmp -maxdepth 1 -name 'h3_*' -exec rm -rf {} +",
+            "cd /tmp && find -mtime +7 -delete",
+            "find /tmp/a -delete",
             "find . -name '*.pyc' -delete",
             "find /home/u -name rm -print",
             "",
