@@ -1,0 +1,44 @@
+{
+  "config": {},
+  "input": [
+    {
+      "description": "desc 7",
+      "name": "other_tool_7"
+    }
+  ],
+  "input_sha256": "b993d838f6a7aba083e8564f106357d30640dcfd0dc327b01e9b5f26f85f4129",
+  "output": [
+    [
+      {
+        "description": "desc 7",
+        "name": "other_tool_7"
+      },
+      {
+        "function": {
+          "description": "Get back the exact original of content Headroom shortened. A marker such as [N lines compressed to M. Retrieve more: hash=...] or <<ccr:HASH ...>> means content was removed and is not shown. If your answer could depend on it, call this with that hash before answering; do not guess. It returns output that was already produced (it does not re-run a command or read a file) and is cheap.",
+          "name": "headroom_retrieve",
+          "parameters": {
+            "properties": {
+              "hash": {
+                "description": "Hash key from the compression marker (e.g., 'abc123' from hash=abc123)",
+                "type": "string"
+              },
+              "query": {
+                "description": "Optional search query to filter results. If provided, only returns items matching the query. If omitted, returns all original items.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "hash"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ],
+    true
+  ],
+  "recorded_at": "2026-04-23T23:51:37.803014+00:00",
+  "transform": "ccr"
+}
