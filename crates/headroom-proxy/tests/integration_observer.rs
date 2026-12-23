@@ -519,7 +519,7 @@ async fn note_survives_a_summary_and_reaches_the_parent() {
     let summarized = json!([{"role": "user", "content": "Summary of the work so far"}]);
     assert_eq!(post_turn(&url, model, None, &summarized).await, 200);
     let parent = main_bodies(&mock).await.pop().unwrap();
-    assert!(parent.contains("(from your subagent)"), "{parent}");
+    assert!(parent.contains("(from your subagent a1)"), "{parent}");
 
     let resumed = json!([{"role": "user", "content": "Another summary"},
         {"role": "assistant", "content": "ok"},

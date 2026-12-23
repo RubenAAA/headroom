@@ -36,7 +36,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::HeaderMap;
@@ -70,6 +70,13 @@ const MAX_OUTPUT_TOKENS: u32 = 512;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(300);
 /// Pause before the one immediate retry of a check the upstream dropped.
 const UPSTREAM_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// How long a subagent may go without a request before its waiting notes are
+/// forwarded to the parent: a finished subagent never sends the request that
+/// would carry them, so medium notes would be lost.
+const IDLE_FORWARD_AFTER: Duration = Duration::from_secs(180);
+/// How often the idle sweep runs. A note goes out within one interval of the
+/// threshold, which is fine for a background nudge.
+const IDLE_SWEEP_EVERY: Duration = Duration::from_secs(30);
 /// Cap on the observer's response body read back from the loopback call.
 const MAX_OBSERVER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 /// Checks running at once across all sessions.
@@ -129,6 +136,13 @@ struct SessionState {
     /// Topics the conversation already addressed. Kept so a restart does not
     /// raise them again, and shown to the model as off-limits.
     acknowledged: Vec<String>,
+    /// The parent session that also hears this subagent's notes, and the
+    /// subagent's name for the forwarded note. Both come from the headers on
+    /// each request; `None` for a main session.
+    parent: Option<String>,
+    agent_name: Option<String>,
+    /// When a request last touched this session. Drives the idle forward.
+    last_request: Option<Instant>,
 }
 
 impl SessionState {
@@ -452,6 +466,8 @@ struct Answer {
 struct StateKey {
     key: String,
     parent: Option<String>,
+    /// The subagent's id, shown to the parent as `(from your subagent <name>)`.
+    name: Option<String>,
 }
 
 /// The proxy's session key hashes the first message, which a context summary
@@ -469,6 +485,7 @@ fn state_key(headers: &HeaderMap, parsed: &Value, session_key: &str) -> StateKey
         return StateKey {
             key: session_key.to_string(),
             parent: None,
+            name: None,
         };
     };
     let has_own_tool = parsed
@@ -484,6 +501,7 @@ fn state_key(headers: &HeaderMap, parsed: &Value, session_key: &str) -> StateKey
             let parent = header("x-claude-code-parent-agent-id").unwrap_or("main");
             key_of(parent, "agent")
         }),
+        name: agent.map(str::to_string),
     }
 }
 
@@ -564,13 +582,29 @@ impl ObserverRuntime {
             state_file = ?state_file,
             "background observer enabled"
         );
-        Some(Arc::new(Self {
+        let runtime = Arc::new(Self {
             settings,
             sessions: Arc::new(Mutex::new(sessions)),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CHECKS)),
             state_file,
             checks: Arc::default(),
-        }))
+        });
+        // The idle sweep: notes a finished subagent never got to carry are
+        // forwarded to its parent. Weak, so the task never keeps the runtime
+        // (or a test's proxy) alive.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&runtime);
+            handle.spawn(async move {
+                let mut tick = tokio::time::interval(IDLE_SWEEP_EVERY);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    let Some(runtime) = weak.upgrade() else { break };
+                    runtime.forward_idle_pending(IDLE_FORWARD_AFTER);
+                }
+            });
+        }
+        Some(runtime)
     }
 
     /// Write the durable part of every session to `state_file`, if any.
@@ -737,10 +771,17 @@ impl ObserverRuntime {
         let StateKey {
             key: session_key,
             parent,
+            name,
         } = state_key(headers, parsed, session_key);
         let session_key = session_key.as_str();
 
-        let step = self.plan_step(parsed, session_key, message_count);
+        let step = self.plan_step(
+            parsed,
+            session_key,
+            message_count,
+            parent.as_deref(),
+            name.as_deref(),
+        );
 
         if let Some(trigger) = step.trigger {
             let turn = CheckTurn {
@@ -750,7 +791,7 @@ impl ObserverRuntime {
                 request_id,
                 path,
             };
-            self.start_check(&turn, parsed, session_key, parent, trigger, &step);
+            self.start_check(&turn, parsed, session_key, parent, name, trigger, &step);
         }
 
         if step.expired > 0 {
@@ -763,9 +804,19 @@ impl ObserverRuntime {
     }
 
     /// Count the step and decide, under one lock, whether to check now.
-    fn plan_step(&self, parsed: &Value, session_key: &str, message_count: usize) -> Step {
+    fn plan_step(
+        &self,
+        parsed: &Value,
+        session_key: &str,
+        message_count: usize,
+        parent: Option<&str>,
+        name: Option<&str>,
+    ) -> Step {
         let mut sessions = self.lock_sessions();
         let entry = session_entry(&mut sessions, session_key);
+        entry.last_request = Some(Instant::now());
+        entry.parent = parent.map(str::to_string);
+        entry.agent_name = name.map(str::to_string);
         // Only errors that arrived with this turn count: an error still
         // sitting in the last messages would otherwise re-arm the early
         // check every two steps and defeat the interval and the backoff.
@@ -788,13 +839,68 @@ impl ObserverRuntime {
         }
     }
 
+    /// Forward the waiting notes of subagents that have gone quiet to their
+    /// parents, once each. A finished subagent sends no further request, so
+    /// its queue would never be delivered; the parent is the only session
+    /// left to read it. Draining the child's queue is what makes it once:
+    /// the parent's own dedup (`queue_forwarded`) then covers repeats.
+    ///
+    /// Returns how many notes were forwarded.
+    fn forward_idle_pending(&self, idle_for: Duration) -> usize {
+        let mut forwarded = 0usize;
+        {
+            let mut guard = self.lock_sessions();
+            let now = Instant::now();
+            let idle: Vec<String> = guard
+                .iter()
+                .filter(|(_, s)| {
+                    s.parent.is_some()
+                        && !s.pending.is_empty()
+                        && s.last_request
+                            .is_some_and(|last| now.saturating_duration_since(last) >= idle_for)
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in idle {
+                let Some((parent, name, notes)) = guard.get_mut(&key).map(|entry| {
+                    (
+                        entry.parent.clone().unwrap_or_default(),
+                        entry
+                            .agent_name
+                            .clone()
+                            .unwrap_or_else(|| "subagent".to_string()),
+                        std::mem::take(&mut entry.pending),
+                    )
+                }) else {
+                    continue;
+                };
+                for mut finding in notes {
+                    finding.note = format!("(from your subagent {name}) {}", finding.note);
+                    session_entry(&mut guard, &parent).queue_forwarded(finding);
+                    forwarded += 1;
+                }
+            }
+        }
+        if forwarded > 0 {
+            self.persist();
+            tracing::info!(
+                event = "observer_idle_notes_forwarded",
+                forwarded,
+                "subagent went quiet; forwarded its waiting notes to the parent"
+            );
+        }
+        forwarded
+    }
+
     /// Build the transcript and send it to the observer in the background.
+    #[allow(clippy::too_many_arguments)]
     fn start_check(
         &self,
         turn: &CheckTurn<'_>,
         parsed: &Value,
         session_key: &str,
         parent: Option<String>,
+        name: Option<String>,
         trigger: &'static str,
         step: &Step,
     ) {
@@ -833,6 +939,7 @@ impl ObserverRuntime {
         crate::observability::observer::record("started");
         self.spawn_check(
             parent,
+            name,
             turn.state.clone(),
             turn.headers.clone(),
             turn.client_addr,
@@ -929,6 +1036,7 @@ impl ObserverRuntime {
     fn spawn_check(
         &self,
         parent: Option<String>,
+        agent_name: Option<String>,
         state: crate::proxy::AppState,
         headers: HeaderMap,
         client_addr: SocketAddr,
@@ -1020,13 +1128,14 @@ impl ObserverRuntime {
             {
                 let mut guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(parent) = parent {
+                    let name = agent_name.as_deref().unwrap_or("subagent");
                     for finding in output
                         .findings
                         .iter()
                         .filter(|f| f.severity == Severity::High)
                     {
                         let mut finding = finding.clone();
-                        finding.note = format!("(from your subagent) {}", finding.note);
+                        finding.note = format!("(from your subagent {name}) {}", finding.note);
                         session_entry(&mut guard, &parent).queue_forwarded(finding);
                     }
                 }
@@ -1758,6 +1867,74 @@ mod tests {
         );
         let sse = "event: content_block_delta\ndata: {\"delta\":{\"text\":\"learn: \"}}\n\ndata: {\"delta\":{\"text\":\"none\"}}\n";
         assert_eq!(extract_text(sse.as_bytes()).unwrap(), "learn: none");
+    }
+
+    /// A subagent that finished never sends the request that would carry its
+    /// notes, so after three quiet minutes they go to the parent, once.
+    #[test]
+    fn idle_subagent_forwards_its_waiting_notes_to_the_parent_once() {
+        let rt = test_runtime(true);
+        let parent = "cc:s:main:agent";
+        let child = "cc:s:a1:agent";
+        rt.with_session(child, |s| {
+            s.parent = Some(parent.to_string());
+            s.agent_name = Some("a1".to_string());
+            s.last_request = Some(Instant::now() - IDLE_FORWARD_AFTER - Duration::from_secs(1));
+            s.pending.push(Finding {
+                severity: Severity::Medium,
+                topic: "n-plus-one".into(),
+                note: "The loop queries per item.".into(),
+            });
+        });
+        assert_eq!(rt.forward_idle_pending(IDLE_FORWARD_AFTER), 1);
+        let forwarded = rt.with_session(parent, |s| s.pending.clone()).unwrap();
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].severity, Severity::Medium);
+        assert_eq!(forwarded[0].topic, "n-plus-one");
+        assert!(
+            forwarded[0].note.starts_with("(from your subagent a1)"),
+            "{}",
+            forwarded[0].note
+        );
+        assert!(rt.with_session(child, |s| s.pending.is_empty()).unwrap());
+
+        // Drained: a second sweep has nothing to send and the parent keeps one.
+        assert_eq!(rt.forward_idle_pending(IDLE_FORWARD_AFTER), 0);
+        assert_eq!(rt.with_session(parent, |s| s.pending.len()), Some(1));
+    }
+
+    /// Only a quiet subagent is forwarded; an active one keeps its queue, and
+    /// a main session has no parent to forward to.
+    #[test]
+    fn idle_sweep_leaves_active_subagents_and_main_sessions_alone() {
+        let rt = test_runtime(true);
+        rt.with_session("cc:s:a1:agent", |s| {
+            s.parent = Some("cc:s:main:agent".into());
+            s.agent_name = Some("a1".into());
+            s.last_request = Some(Instant::now());
+            s.pending.push(Finding {
+                severity: Severity::Medium,
+                topic: "busy".into(),
+                note: "n".into(),
+            });
+        });
+        rt.with_session("cc:s:main:agent", |s| {
+            s.last_request = Some(Instant::now() - IDLE_FORWARD_AFTER - Duration::from_secs(1));
+            s.pending.push(Finding {
+                severity: Severity::Medium,
+                topic: "own".into(),
+                note: "n".into(),
+            });
+        });
+        assert_eq!(rt.forward_idle_pending(IDLE_FORWARD_AFTER), 0);
+        assert_eq!(
+            rt.with_session("cc:s:a1:agent", |s| s.pending.len()),
+            Some(1)
+        );
+        assert_eq!(
+            rt.with_session("cc:s:main:agent", |s| s.pending.len()),
+            Some(1)
+        );
     }
 
     fn test_runtime(inject: bool) -> ObserverRuntime {

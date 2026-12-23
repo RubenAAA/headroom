@@ -47,13 +47,14 @@ pub(crate) fn translate_routed_request(
     // everything below matches on it.
     let shape = shape_for(target_model);
     let is_responses = shape == RouteShape::Responses;
+    let observer_call = headers.contains_key(crate::observer::OBSERVER_MARKER_HEADER);
     let openai_body = translate_shaped_body(
         parsed,
         shape,
         target_model,
         upstream,
         is_chatgpt_auth,
-        is_responses,
+        observer_call,
         request_id,
     )?;
 
@@ -137,9 +138,10 @@ fn translate_shaped_body(
     target_model: Option<&str>,
     upstream: &url::Url,
     is_chatgpt_auth: bool,
-    is_responses: bool,
+    observer_call: bool,
     request_id: &str,
 ) -> Result<Value, Response> {
+    let is_responses = shape == RouteShape::Responses;
     let kind = classify_upstream(upstream, is_chatgpt_auth);
     let translated = match shape {
         RouteShape::Responses => {
@@ -153,7 +155,11 @@ fn translate_shaped_body(
         Ok(v) => {
             let mut v = apply_target_model_override(v, target_model, is_responses, is_responses);
             if kind == crate::routed::quirks::UpstreamKind::OpenCodeZen && is_responses {
-                lift_zen_output_ceiling(&mut v, request_id);
+                if observer_call {
+                    shape_observer_request(&mut v, request_id);
+                } else {
+                    lift_zen_output_ceiling(&mut v, request_id);
+                }
                 move_zen_instructions_to_developer(&mut v, request_id);
                 mark_zen_commentary(&mut v);
                 // Match OpenCode's Responses request defaults. Its AI SDK
@@ -281,6 +287,28 @@ fn lift_zen_output_ceiling(body: &mut Value, request_id: &str) {
         request_id = %request_id,
         effort = effort,
         "zen: no output ceiling, effort pinned to max"
+    );
+}
+
+/// A background observer check is a bounded side call, so it is not shaped
+/// like a client turn.
+///
+/// [`lift_zen_output_ceiling`] pins `max` effort because an interactive turn
+/// must not lose its answer to a shared budget. A check has nobody waiting,
+/// and on this route it was spending its whole 300 s deadline reasoning:
+/// completed checks generated a median of ~11k output tokens (max ~38k) at a
+/// measured ~120 tok/s, which is exactly how long a check runs before it
+/// times out. A hard output cap was tried and removed: the Responses API
+/// counts reasoning against it, and at 16k four of seven checks spent the
+/// lot thinking and returned no answer at all. So the observer keeps a real
+/// review effort (`high`, Zen's default; the `max` boost exists for Spark)
+/// and the model decides when it is done.
+fn shape_observer_request(body: &mut Value, request_id: &str) {
+    body["reasoning"] = serde_json::json!({"effort": "high"});
+    tracing::debug!(
+        event = "observer_output_shaped",
+        request_id = %request_id,
+        "observer call kept a review effort instead of the client-turn max boost"
     );
 }
 
@@ -614,6 +642,53 @@ mod tests {
                 "client asked for {asked}"
             );
         }
+    }
+
+    /// Zen's lifted ceiling is for client turns. A background observer check
+    /// keeps a real review effort but not the `max` boost: at max effort with
+    /// no ceiling, checks generated a median of ~11k output tokens (max ~38k),
+    /// and at the measured ~120 tok/s that is the 300 s timeout.
+    #[test]
+    fn observer_check_keeps_a_review_effort_without_the_max_boost() {
+        let parsed = json!({
+            "model": "claude-muse-spark-1.3",
+            "max_tokens": 512,
+            "messages": [{"role": "user", "content": "review"}],
+        });
+        let zen: url::Url = "https://opencode.ai/zen/v1".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::HeaderName::from_static(crate::observer::OBSERVER_MARKER_HEADER),
+            axum::http::HeaderValue::from_static("1"),
+        );
+        let observer = translate_routed_request(
+            &parsed,
+            &headers,
+            Some("muse-spark-1.3-contributor-free"),
+            &zen,
+            false,
+            "claude-muse-spark-1.3",
+            "observer-req",
+        )
+        .expect("translates");
+        assert_eq!(observer.openai_body["reasoning"]["effort"], json!("high"));
+        assert!(
+            observer.openai_body.get("max_output_tokens").is_none(),
+            "a hard cap is shared with reasoning and starves the answer"
+        );
+
+        let client = translate_routed_request(
+            &parsed,
+            &HeaderMap::new(),
+            Some("muse-spark-1.3-contributor-free"),
+            &zen,
+            false,
+            "claude-muse-spark-1.3",
+            "client-req",
+        )
+        .expect("translates");
+        assert_eq!(client.openai_body["reasoning"]["effort"], json!("max"));
+        assert!(client.openai_body.get("max_output_tokens").is_none());
     }
 
     /// Zen's free-tier gate reads tool names: the translated body carries

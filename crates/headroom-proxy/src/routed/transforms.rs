@@ -666,11 +666,21 @@ pub(crate) async fn apply_ctx_request_transforms(
         );
     }
 
+    // The observer's own request is a background review call, not a main
+    // turn: it carries no user memory to recall, no session to inject into,
+    // and no tools, and its prompt must reach the reviewer as written. The
+    // Claude path's ctx gate skips the same block for it (`forward/ctx.rs`).
+    // Without this gate the reviewer was handed main-turn tools and recalled
+    // context (44k input tokens for a 24k-token transcript in the
+    // 2026-12-22 log).
+    let observer_call = headers.contains_key(crate::observer::OBSERVER_MARKER_HEADER);
+
     // Cross-session gate seeding: same contract as the Claude path (see
     // `proxy.rs` drift block) — newborn lane, gate-unknown session inherits
     // its lineage's conversions before the offload policy below reads the
     // gate. `parsed` is still the client's pre-transform body here.
-    if lane_birth
+    if !observer_call
+        && lane_birth
         && let Some(runtime) = state.ctx_offload.as_ref()
         && runtime.config.cross_session_seed
     {
@@ -697,6 +707,12 @@ pub(crate) async fn apply_ctx_request_transforms(
         drift_dims,
         identity_model,
     );
+
+    // The observer needs the identity booked above for the response side,
+    // but none of the body-mutating stages below.
+    if observer_call {
+        return report;
+    }
 
     // CTX-2: passive session capture. Read-only — clones the body onto a
     // detached worker; never mutates and never blocks.
@@ -1327,6 +1343,50 @@ mod routed_request_tests {
         assert!(
             without_tools.get("tools").is_none(),
             "a request with no tools array must not grow one"
+        );
+    }
+
+    /// The observer's own call is a background review: it must not get the
+    /// main turn's tools, recall block or CCR expansion. The Claude path
+    /// skips the same block for it, and the reviewer's prompt says it has no
+    /// tools.
+    #[tokio::test]
+    async fn observer_calls_skip_main_turn_ctx_transforms() {
+        let state = test_state(|c| c.ccr_inject_tool = true);
+        let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::HeaderName::from_static(crate::observer::OBSERVER_MARKER_HEADER),
+            HeaderValue::from_static("1"),
+        );
+        let mut body = json!({
+            "model": "claude-subq-savant-1.4-free",
+            "messages": [{"role": "user", "content": "review"}],
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+        });
+        let before = body.clone();
+        let report = apply_ctx_request_transforms(
+            &state,
+            &mut body,
+            &headers,
+            &addr,
+            "observer-req",
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(
+            body, before,
+            "the observer prompt must reach the reviewer as written"
+        );
+        assert!(
+            report.transforms_applied.is_empty(),
+            "{:?}",
+            report.transforms_applied
+        );
+        assert!(
+            !report.session_key.is_empty(),
+            "identity is still booked for the response side"
         );
     }
 
