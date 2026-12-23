@@ -603,6 +603,11 @@ pub fn extract_opening_prompt(body: &Value) -> String {
     lead_with_cwd(stated_cwds(body).into_iter().next(), body)
 }
 
+/// The working directory the conversation opened in.
+pub(crate) fn opening_cwd(body: &Value) -> Option<String> {
+    ProjectResolver::extract_cwd_from_system_prompt(&extract_opening_prompt(body))
+}
+
 fn lead_with_cwd(cwd: Option<String>, body: &Value) -> String {
     let system = extract_system_prompt(body);
     match cwd {

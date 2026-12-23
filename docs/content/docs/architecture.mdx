@@ -72,9 +72,9 @@ Cache stabilization deserves its own line. The provider matches its prompt cache
 
 Three subsystems serve teams of agents rather than a single conversation:
 
-- **Fleet gateway** (`fleet_monitor.rs`, `cache_stabilization/fleet_prefix.rs`, `admission.rs`): agents send opt-in `x-headroom-fleet-*` headers. The proxy then compares each agent's cache hot zone against the fleet's shared reference (logging `fleet_prefix_diverged`), keeps a lead reserve in the rate limiter helpers cannot spend, and scans tool invocations against a rule set. A rule hit pauses the whole fleet until an operator resumes it.
+- **Fleet gateway** (`fleet_monitor.rs`, `cache_stabilization/fleet_prefix.rs`, `admission.rs`): agents send opt-in `x-headroom-fleet-*` headers. The proxy then compares each agent's cache hot zone against the fleet's shared reference (logging `fleet_prefix_diverged`), keeps a lead reserve in the rate limiter helpers cannot spend, and scans tool invocations against a rule set, first in the model's answer, before the agent can run them, and again in the next request. A rule hit pauses the whole fleet until an operator resumes it.
 - **SQL board** (`board.rs`, `headroom board …`): a local SQLite file where agents claim tasks with leases, split them into a tree, post notes and land work with evidence. One append-only event log gives `digest --since` a single cursor.
-- **Observer** (`observer/`, `--observer`): a second model watches a session in the background and reports what the main agent may have missed. Its note is appended to the latest user message, which is the live tail, so the provider prompt cache is untouched.
+- **Observer** (`observer/`, `--observer`): a second model watches a session in the background and reports what the main agent may have missed. Its note is appended to the latest user message, which is the live tail, so the provider prompt cache is untouched. A fleet helper that sends `x-headroom-lead-session: <the lead's Claude Code session id>` also has its high-severity notes queued for that lead; both must use the same proxy, on the same machine.
 
 ## The compression pipeline
 

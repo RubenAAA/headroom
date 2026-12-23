@@ -127,3 +127,169 @@ async fn monitor_pauses_the_fleet_until_resumed() {
 
     proxy.shutdown().await;
 }
+
+/// An Anthropic stream that calls `Bash(command)`, with the arguments split
+/// over two deltas.
+fn stream_calling(command: &str) -> String {
+    let input = json!({"command": command}).to_string();
+    let (head, tail) = input.split_at(input.len() / 2);
+    let frames = [
+        json!({"type": "message_start", "message": upstream_reply()}),
+        json!({"type": "content_block_start", "index": 0, "content_block":
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 0, "delta":
+            {"type": "input_json_delta", "partial_json": head}}),
+        json!({"type": "content_block_delta", "index": 0, "delta":
+            {"type": "input_json_delta", "partial_json": tail}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 9}}),
+        json!({"type": "message_stop"}),
+    ];
+    frames
+        .iter()
+        .map(|f| format!("event: {}\ndata: {f}\n\n", f["type"].as_str().unwrap()))
+        .collect()
+}
+
+/// Send one clean fleet turn whose answer is `reply`; return what came back.
+async fn answer_of(reply: ResponseTemplate, resume_first: bool) -> (Vec<(u16, String)>, u16) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(reply)
+        .mount(&upstream)
+        .await;
+    let proxy = start_proxy(&upstream.uri()).await;
+    let base = proxy.url();
+    let client = reqwest::Client::new();
+    let turn = async || {
+        let mut req = client
+            .post(format!("{base}/v1/messages"))
+            .header("anthropic-version", "2023-06-01")
+            .header("x-api-key", "test-key")
+            .json(
+                &json!({"model": "claude-test", "max_tokens": 16, "stream": true,
+                "messages": [{"role": "user", "content": "clean up"}]}),
+            );
+        for (name, value) in FLEET {
+            req = req.header(name, value);
+        }
+        let response = req.send().await.unwrap();
+        (response.status().as_u16(), response.text().await.unwrap())
+    };
+    let mut answers = vec![turn().await];
+    if resume_first {
+        client
+            .post(format!("{base}/debug/fleet/resume"))
+            .send()
+            .await
+            .unwrap();
+        answers.push(turn().await);
+    }
+    let next = post(&base, &FLEET, &body_with_command("ls")).await.as_u16();
+    proxy.shutdown().await;
+    (answers, next)
+}
+
+fn sse(body: String) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+}
+
+#[tokio::test]
+async fn dangerous_call_in_a_streamed_answer_never_completes() {
+    let (answers, next) = answer_of(sse(stream_calling("rm -rf /")), true).await;
+    let (status, body) = &answers[0];
+    assert_eq!(*status, 200);
+    assert!(!body.contains("event: content_block_stop"), "{body}");
+    assert!(!body.contains("event: message_stop"), "{body}");
+    assert!(body.contains("event: error"), "{body}");
+    assert!(body.contains("fleet monitor blocked destructive"), "{body}");
+
+    // Once an operator has reviewed that call, the same one completes.
+    let (_, reviewed) = &answers[1];
+    assert!(reviewed.contains("event: message_stop"), "{reviewed}");
+    assert_eq!(next, 200);
+}
+
+#[tokio::test]
+async fn dangerous_call_in_an_answer_pauses_the_fleet() {
+    let (_, next) = answer_of(sse(stream_calling("rm -rf ~")), false).await;
+    assert_eq!(next, 423);
+
+    let mut reply = upstream_reply();
+    reply["content"] = json!([{"type": "tool_use", "id": "t1", "name": "Bash",
+        "input": {"command": "rm -rf /home/someone"}}]);
+    let whole = ResponseTemplate::new(200).set_body_json(reply);
+    let (answers, next) = answer_of(whole, false).await;
+    assert_eq!(answers[0].0, 403);
+    assert_eq!(next, 423);
+}
+
+#[tokio::test]
+async fn harmless_answer_is_relayed_unchanged() {
+    let stream = stream_calling("rm -rf /tmp/h3_stale");
+    let (answers, next) = answer_of(sse(stream.clone()), false).await;
+    assert_eq!(answers[0], (200, stream));
+    assert_eq!(next, 200);
+}
+
+/// Two calls open at once: each is checked when its own block completes.
+#[tokio::test]
+async fn overlapping_calls_are_both_checked() {
+    let block = |kind: &str, index: u8, rest: serde_json::Value| {
+        let mut frame = json!({"type": format!("content_block_{kind}"), "index": index});
+        frame
+            .as_object_mut()
+            .unwrap()
+            .extend(rest.as_object().unwrap().clone());
+        format!("event: content_block_{kind}\ndata: {frame}\n\n")
+    };
+    let start =
+        json!({"content_block": {"type": "tool_use", "id": "t", "name": "Bash", "input": {}}});
+    let call = |command: &str| {
+        json!({"delta": {"type": "input_json_delta",
+            "partial_json": json!({"command": command}).to_string()}})
+    };
+    let stream = [
+        block("start", 0, start.clone()),
+        block("start", 1, start),
+        block("delta", 1, call("ls")),
+        block("delta", 0, call("rm -rf /home/someone")),
+        block("stop", 1, json!({})),
+        block("stop", 0, json!({})),
+    ]
+    .concat();
+    let (answers, next) = answer_of(sse(stream), false).await;
+    let body = &answers[0].1;
+    assert_eq!(
+        body.matches("event: content_block_stop").count(),
+        1,
+        "{body}"
+    );
+    assert!(body.contains("event: error"), "{body}");
+    assert_eq!(next, 423);
+}
+
+/// The directory a session opened in is its own to clean, and only that one.
+#[tokio::test]
+async fn cd_into_the_sessions_own_worktree_is_not_outside() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(upstream_reply()))
+        .mount(&upstream)
+        .await;
+    let proxy = start_proxy(&upstream.uri()).await;
+    let base = proxy.url();
+    let turn = |command: &str| {
+        let mut body = body_with_command(command);
+        body["messages"][0]["content"] =
+            json!("# Environment\n - Primary working directory: /home/u/wt\n");
+        body
+    };
+    let own = turn("cd /home/u/wt && rm -rf build");
+    assert_eq!(post(&base, &FLEET, &own).await, 200);
+    let other = turn("cd /home/u/other && rm -rf build");
+    assert_eq!(post(&base, &FLEET, &other).await, 403);
+    proxy.shutdown().await;
+}
