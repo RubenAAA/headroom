@@ -403,6 +403,8 @@ if [ "$LINK" = 1 ]; then
     ln -sfn "$CONTRIB/update-headroom.sh" "$BIN_DIR/update-headroom.sh"
     ln -sfn "$CONTRIB/concurrency-report.sh" "$BIN_DIR/concurrency-report.sh"
     ln -sfn "$CONTRIB/spark-budget.sh" "$BIN_DIR/spark-budget.sh"
+    ln -sfn "$CONTRIB/claude-observer" "$BIN_DIR/claude-observer"
+    ln -sfn "$CONTRIB/observer-bridge" "$BIN_DIR/observer-bridge"
     say "linked claude-launcher, opencode-launcher and restart-headroom.sh into the checkout"
 else
     install -m 755 "$CONTRIB/claude-launcher" "$BIN_DIR/claude-launcher"
@@ -413,6 +415,8 @@ else
     install -m 755 "$CONTRIB/update-headroom.sh" "$BIN_DIR/update-headroom.sh"
     install -m 755 "$CONTRIB/concurrency-report.sh" "$BIN_DIR/concurrency-report.sh"
     install -m 755 "$CONTRIB/spark-budget.sh" "$BIN_DIR/spark-budget.sh"
+    install -m 755 "$CONTRIB/claude-observer" "$BIN_DIR/claude-observer"
+    install -m 755 "$CONTRIB/observer-bridge" "$BIN_DIR/observer-bridge"
     say "installed launchers, rotation watcher and local SOCKS egress helper"
 fi
 ln -sfn claude-launcher "$BIN_DIR/cclaude"

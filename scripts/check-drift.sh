@@ -80,6 +80,7 @@ if command -v shellcheck >/dev/null 2>&1; then
     # are cleaned up.
     SHELLCHECK_NEW_FILES=(
         "$ROOT"/contrib/claude-launcher
+        "$ROOT"/contrib/claude-observer
         "$ROOT"/contrib/opencode-launcher
         "$ROOT"/contrib/claude/hooks/*.sh
         "$ROOT"/scripts/bench/*.sh
