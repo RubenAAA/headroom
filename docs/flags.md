@@ -4,13 +4,7 @@ Every option `headroom-proxy` accepts, with its environment variable and its
 default. Generated from the binary. Regenerate after adding or renaming a flag:
 
 ```bash
-cargo build --release -p headroom-proxy
-sed -n '1,/^<!-- BEGIN HELP -->$/p' docs/flags.md > /tmp/flags.md
-{ echo '```'
-  ./target/release/headroom-proxy --help | sed -e 's/\x1b\[[0-9;]*m//g'
-  echo '```'
-} >> /tmp/flags.md
-mv /tmp/flags.md docs/flags.md
+make flags-doc
 ```
 
 Flags may also be set through the environment. Each entry names its variable, so

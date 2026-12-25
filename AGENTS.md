@@ -134,7 +134,8 @@ proxy is reused as it is, and flags on a later command line are ignored, so a
 change with no restart means you are still measuring the old setting.
 
 All 178 options (180 with `-h`/`-V`): `headroom-proxy --help`, or [`docs/flags.md`](docs/flags.md),
-generated from that output. Regenerate it when you add a flag.
+generated from that output. Run `make flags-doc` when you add a flag; it uses a
+debug build, so do not build `--release` for this.
 
 The flags file ships with `--redact-sensitive true`: on routed paths (Spark,
 Codex) secrets and emails go upstream as opaque placeholders and are restored
