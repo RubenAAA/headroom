@@ -8,7 +8,7 @@ PYTHON ?= python3
 FIXTURES ?= upstream-python/tests/parity/fixtures
 PREFIX ?= $(HOME)/.local
 
-.PHONY: help test test-unit test-int test-ml test-nextest test-nextest-unit test-nextest-int test-nextest-shard test-parity bench build-proxy install-proxy build-wheel fmt fmt-check lint clippy clean gc gc-check ci-precheck ci-precheck-rust ci-precheck-python ci-precheck-commitlint install-git-hooks install-local-hooks what-to-run check-drift check-log-events check-complexity check-file-size deny scan-log test-touched verify-rust-core
+.PHONY: help test test-unit test-int test-ml test-nextest test-nextest-unit test-nextest-int test-nextest-shard test-parity bench build-proxy install-proxy build-wheel fmt fmt-check lint clippy clean gc gc-check ci-precheck ci-precheck-rust ci-precheck-python ci-precheck-commitlint install-git-hooks install-local-hooks what-to-run check-drift flags-doc check-log-events check-complexity check-file-size deny scan-log test-touched verify-rust-core
 
 help:
 	@echo "Headroom Rust targets:"
@@ -48,6 +48,7 @@ help:
 	@echo "Local blast-radius checks (no CI, no network):"
 	@echo "  make what-to-run [BASE=ref] - list suites covering changes (default HEAD = working tree)"
 	@echo "  make test-touched [BASE=ref] - run those suites"
+	@echo "  make flags-doc    - regenerate docs/flags.md from a debug build"
 	@echo "  make check-drift  - flags.md freshness + shellcheck + HEADROOM_PROXY_* coverage"
 	@echo "  make check-log-events - new warn!/error! without event field fails"
 	@echo "  make check-complexity - same as make lint"
@@ -299,6 +300,9 @@ scan-log:
 
 check-drift:
 	@bash scripts/check-drift.sh
+
+flags-doc:
+	@bash scripts/check-drift.sh --fix
 
 # ─── E2e Docker targets ────────────────────────────────────────────────────
 #

@@ -8,8 +8,9 @@
 #      contrib/headroom-flags.sh (catches renamed-but-undocumented flags).
 #   4. review-gate.sh stands down on ticket-gate.sh's exact TICKET_INTENT.
 #
-# Usage: bash scripts/check-drift.sh [--build] (default reuses the newest
-# binary unless the proxy source is newer; --build always rebuilds debug).
+# Usage: bash scripts/check-drift.sh [--build | --fix] (default reuses the
+# newest binary unless the proxy source is newer; --build always rebuilds
+# debug; --fix rewrites docs/flags.md when it is stale).
 
 set -euo pipefail
 
@@ -50,14 +51,11 @@ sed -n '1,/^<!-- BEGIN HELP -->$/p' "$ROOT/docs/flags.md" > "$TMP/flags.md"
 
 if diff -q "$TMP/flags.md" "$ROOT/docs/flags.md" >/dev/null; then
     echo "ok: docs/flags.md matches --help"
+elif [[ "${1:-}" == "--fix" ]]; then
+    cp "$TMP/flags.md" "$ROOT/docs/flags.md"
+    echo "fixed: docs/flags.md regenerated from $BIN"
 else
-    echo "FAIL: docs/flags.md is stale. Regenerate:" >&2
-    echo "  cargo build --release -p headroom-proxy" >&2
-    echo "  sed -n '1,/^<!-- BEGIN HELP -->$/p' docs/flags.md > /tmp/flags.md" >&2
-    # SC2028 disabled: the backslashes below are recipe text, not escapes.
-    # shellcheck disable=SC2028
-    echo "  { echo '\`\`\`'; ./target/release/headroom-proxy --help | sed -e 's/\\x1b\\[[0-9;]*m//g'; echo '\`\`\`'; } >> /tmp/flags.md" >&2
-    echo "  mv /tmp/flags.md docs/flags.md" >&2
+    echo "FAIL: docs/flags.md is stale. Run 'make flags-doc'." >&2
     FAIL=1
 fi
 
@@ -86,8 +84,11 @@ if command -v shellcheck >/dev/null 2>&1; then
         "$ROOT"/scripts/bench/*.sh
     )
     shopt -u nullglob
-    if shellcheck "${SHELLCHECK_FILES[@]}" \
-        && shellcheck -S error "${SHELLCHECK_NEW_FILES[@]}"; then
+    # Four at a time, one file each. -x reads sourced files, which are no
+    # longer on the same command line; it resolves them from the repo root.
+    cd "$ROOT"
+    if printf '%s\0' "${SHELLCHECK_FILES[@]}" | xargs -0 -n1 -P4 shellcheck -x \
+        && printf '%s\0' "${SHELLCHECK_NEW_FILES[@]}" | xargs -0 -n1 -P4 shellcheck -S error; then
         echo "ok: shellcheck clean"
     else
         echo "FAIL: shellcheck found issues" >&2
