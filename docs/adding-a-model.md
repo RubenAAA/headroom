@@ -161,5 +161,5 @@ The subagent shows up as `<name>` when delegating.
 
 Registry: pattern `subq-savant`, label `savant`, `context_window` and
 `max_output` both 4,194,304 (models.dev). Agents: `savant` and
-`savant-explore`. List cost is $0 and it draws on no Go allowance, so the
+`savant-explore` (removed 2026-12-25, when OpenCode retired the model). List cost is $0 and it draws on no Go allowance, so the
 quota guard skips it.

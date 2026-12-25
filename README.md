@@ -63,7 +63,7 @@ That builds the proxy, the `headroom` CLI and the `egress-relay` helper,
 installs them to `~/.local/bin`, writes a flag file to your home directory,
 wires the token statusline into `~/.claude/settings.json`, adds Claude Code
 subagents for the delegable model families to `~/.claude/agents/`
-(`codex-sol`, `grok-high`, `deepseek`, `savant`, and so on),
+(`codex-sol`, `grok`, `deepseek`, and so on),
 and splices the memory-tool instructions from
 [`contrib/claude/CLAUDE.headroom.md`](contrib/claude/CLAUDE.headroom.md) into
 `~/.claude/CLAUDE.md` between marker comments. Existing agent files are left

@@ -228,8 +228,6 @@ if [ "$EVENT" = PreToolUse ] && { [ "$TOOL" = Agent ] || [ "$TOOL" = Task ]; }; 
   MODEL=$(printf '%s' "$INPUT" | jq -r '.tool_input.model // empty' 2>/dev/null)
   case "$TYPE" in
     codex-* | codex) BACKEND=codex; LABEL="Codex" ;;
-    # Not savant*: SubQ Savant 1.4 Free rides the Go key but not its
-    # allowance, and keeps answering while DeepSeek is refused (2026-12-21).
     deepseek | deepseek-*) BACKEND=opencode_go; LABEL="OpenCode Go" ;;
     *) exit 0 ;;
   esac

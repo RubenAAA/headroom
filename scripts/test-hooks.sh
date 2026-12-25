@@ -463,13 +463,11 @@ jq -n --argjson u $((NOW + 7200)) '{backends:{opencode_go:{state:"exhausted",exh
 qg "$(agent deepseek)"
 [[ $RC -eq 2 && $OUT == "OpenCode Go quota exhausted until "*"UTC; use another family or wait."* ]] ||
   fail "a deepseek launch on a spent quota was not refused (rc=$RC out=$OUT)"
-qg "$(agent savant-explore)"; [[ $RC -eq 0 ]] || fail "savant draws on no Go allowance, yet a spent Go quota refused it (rc=$RC out=$OUT)"
-qg "$(agent savant)"; [[ $RC -eq 0 ]] || fail "a spent Go quota refused savant"
 qg "$(agent deepseek sonnet)"; [[ $RC -eq 0 ]] || fail "a model-overridden OpenCode Go launch was refused"
 qg "$(agent codex-sol)"; [[ $RC -eq 0 ]] || fail "codex was refused while only OpenCode Go was exhausted"
 jq -n --argjson u $((NOW - 5)) '{backends:{opencode_go:{state:"exhausted",exhausted_until:$u}}}' >"$T/quota.json"
 qg "$(agent deepseek)"; [[ $RC -eq 0 ]] || fail "a past OpenCode Go reset still refused deepseek"
-ok "deepseek-* agents are refused while /quota says OpenCode Go is exhausted; savant* never are"
+ok "deepseek-* agents are refused while /quota says OpenCode Go is exhausted"
 
 AGYERR='AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h2m3s.","error_code":429}'
 jq -nc --arg c "cd /x && timeout 600 agy -p hi" --arg o "$AGYERR" \

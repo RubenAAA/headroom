@@ -1,7 +1,7 @@
 ---
 name: agy-claude
 description: Delegate to Claude through the Antigravity CLI (`agy`). Antigravity keeps a separate quota pool for Claude/GPT models and for Gemini models, so use this agent when the Antigravity Claude pool is the one to spend. It can edit files and run shell commands in the working directory. Invoke without the model parameter.
-model: claude-subq-savant-1.4-free
+model: haiku
 tools: Bash
 ---
 

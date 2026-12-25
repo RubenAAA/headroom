@@ -601,25 +601,6 @@ HEADROOM_FLAGS=(
   # credentials and token refreshes.
   --codex-auth-file "$HOME/.codex/auth.json"
 
-  # Grok on the Cursor subscription, laid out like the Codex routes above: one
-  # alias per effort level, each with a matching agent in ~/.claude/agents.
-  # No key anywhere — the `cursor:` form runs the cursor-agent CLI, which
-  # authenticates itself off the subscription, so these never touch the
-  # --codex-auth-file above.
-  #
-  # The alias has to start with `claude` or Claude Code's model discovery will
-  # not list it. `cursor-agent models | grep grok` shows the rest: -medium, the
-  # 4.5 line, and a `-fast` variant of each.
-  #
-  # `claude-grok-4.6` takes its tier from /effort: {effort} is replaced per
-  # request with the level the client asked for. Pick this one interactively.
-  # The pinned aliases below exist for the subagents in ~/.claude/agents, which
-  # need a fixed tier per agent and do not run /effort.
-  --extra-model-route "claude-grok-4.6=cursor:cursor-grok-4.6-{effort}"
-  --extra-model-route claude-grok-4.6-xhigh=cursor:cursor-grok-4.6-xhigh
-  --extra-model-route claude-grok-4.6-high=cursor:cursor-grok-4.6-high
-  --extra-model-route claude-grok-4.6-low=cursor:cursor-grok-4.6-low
-
   # Muse Spark 1.3 free via OpenCode Zen, with no key anywhere — not Meta's,
   # not Zen's. Zen serves the contributor-free tier anonymously when the
   # request carries the real OpenCode session identity (verified 2026-09-19:
@@ -655,6 +636,8 @@ HEADROOM_FLAGS=(
   # route it replaces; the proxy lowers tool names on opencode.ai anyway.
   --extra-model-route claude-deepseek-v4.1-flash=https://opencode.ai/inference/go/openai/v1:chat:deepseek-v4.1-flash:auth=OPENCODE_API_KEY
 
+  # Retired by OpenCode (410, seen 2026-12-25); kept so a request names its
+  # own error. No agents use it.
   # SubQ Savant 1.4 Free (beta): 4M context/output, Responses API only
   # (`recommended_api: responses`), hence the target form for /v1/responses.
   # Free on the Go subscription (list cost $0), and also served by the free
@@ -949,3 +932,25 @@ HEADROOM_FLAGS=(
   #   --vertex-region us-central1                cloud credentials; leave off.
   #   --vertex-adc-scope https://www.googleapis.com/auth/cloud-platform
 )
+
+# Grok on the Cursor subscription, one alias per effort level. Off
+# unless HEADROOM_CURSOR_ROUTES=1 is set when the proxy starts. The `grok` agents
+# do not need these: they run the Grok Build CLI.
+# No key anywhere — the `cursor:` form runs the cursor-agent CLI, which
+# authenticates itself off the subscription, so these never touch the
+# --codex-auth-file above.
+#
+# The alias has to start with `claude` or Claude Code's model discovery will
+# not list it. `cursor-agent models | grep grok` shows the rest: -medium, the
+# 4.5 line, and a `-fast` variant of each.
+#
+# `claude-grok-4.6` takes its tier from /effort: {effort} is replaced per
+# request with the level the client asked for. Pick this one interactively.
+if [ "${HEADROOM_CURSOR_ROUTES:-0}" = 1 ]; then
+  HEADROOM_FLAGS+=(
+    --extra-model-route "claude-grok-4.6=cursor:cursor-grok-4.6-{effort}"
+    --extra-model-route claude-grok-4.6-xhigh=cursor:cursor-grok-4.6-xhigh
+    --extra-model-route claude-grok-4.6-high=cursor:cursor-grok-4.6-high
+    --extra-model-route claude-grok-4.6-low=cursor:cursor-grok-4.6-low
+  )
+fi

@@ -460,7 +460,7 @@ session.
 | `scrub-secrets.sh` | PreToolUse (Bash) | Yes — commands that would print credentials into the transcript |
 | `scrub-placeholders.sh` | PreToolUse (writes, Bash, Skill) | Yes — redaction tokens that would land literally in code or docs, or wedge a session when pasted into commands; `HEADROOM_SCRUB_BASH=0` skips the Bash leg |
 | `shared-worktree-guard.sh` | PreToolUse (Bash) | Yes — the destructive git commands banned by `.agents/SHARED-WORKTREE-PROTOCOL.md`, but only while another agent is live in the same toplevel |
-| `quota-guard.sh` | PreToolUse (Agent\|Task, Bash), PostToolUse(+Failure) (Bash) | Yes — a `codex-*` subagent (no `model` override) while the proxy's `GET /quota` says Codex is exhausted, a `deepseek*` subagent while it says OpenCode Go is (Savant draws on no Go allowance), and a command starting `agy` while the Antigravity pool its `--model` (else agy's default model) draws from is (Gemini models and Claude/GPT models are metered separately); records agy's `AGY_ERROR` 429 reset per pool in `~/.local/state/headroom/quota/antigravity.json` (`quota-guard.sh --record-agy FILE` for output sent to a file); `HEADROOM_QUOTA_GUARD=off` skips it |
+| `quota-guard.sh` | PreToolUse (Agent\|Task, Bash), PostToolUse(+Failure) (Bash) | Yes — a `codex-*` subagent (no `model` override) while the proxy's `GET /quota` says Codex is exhausted, a `deepseek*` subagent while it says OpenCode Go is, and a command starting `agy` while the Antigravity pool its `--model` (else agy's default model) draws from is (Gemini models and Claude/GPT models are metered separately); records agy's `AGY_ERROR` 429 reset per pool in `~/.local/state/headroom/quota/antigravity.json` (`quota-guard.sh --record-agy FILE` for output sent to a file); `HEADROOM_QUOTA_GUARD=off` skips it |
 | `peer-awareness.sh` | SessionStart, UserPromptSubmit | No — reports other sessions sharing the checkout |
 | `stale-branch.sh` | SessionStart | No — one-time notice when the branch trails its origin |
 | `stale-install.sh` | SessionStart | No — one-time notice when the checkout moved under the installed copies (scripts/hooks differ, or the built binary is newer); fires only inside the checkout |
@@ -476,22 +476,29 @@ Two of these need their own worker to be useful (`review-gate.sh` and
 
 `claude/agents/*.md` are the subagent definitions —
 `codex-sol`, `codex-luna`, `codex-terra`, `codex-6-astra`, `codex-6.3-astra`,
-`codex-6-sol`, `codex-6-luna`, `grok-xhigh`, `grok-high`,
-`grok-low`, `deepseek`, `deepseek-explore`, `savant`, `savant-explore`,
-`agy-gemini`, `agy-claude`. They
+`codex-6-sol`, `codex-6-luna`, `deepseek`, `deepseek-explore`,
+`agy-gemini`, `agy-claude`, `grok`, `grok-explore`. They
 install into `~/.claude/agents`, and into `~/.claude-work` and
 `~/.claude-personal` as well when those profile directories already exist — an
 agent missing from a profile vanishes from the Agent tool there with no error.
 
 `agy-gemini` and `agy-claude` are relays to the Antigravity CLI (`agy`), not
 proxy routes: a cheap wrapper runs one `agy` command with the task and
-returns its output. The wrapper is SubQ Savant 1.4 Free, which is free on the
-OpenCode Go subscription, so delegation keeps working when the Claude pool is
-exhausted. Antigravity meters Gemini models and Claude/GPT models as
+returns its output. The wrapper is Haiku, which costs a little Claude quota
+per run. Antigravity meters Gemini models and Claude/GPT models as
 two separate quota pools, so the two agents pick one pool each
 (`gemini-4-neon-high` and `claude-opus-5-5-high`). They run agy with
 `--dangerously-skip-permissions` in the session's working directory, matching a
 Claude Code session in auto mode.
+
+`grok` and `grok-explore` are the same kind of relay, to the Grok Build CLI
+(`grok`, signed in with `grok login`), pinned to `grok-4.7` at high effort.
+Their wrapper is Haiku, which costs a little Claude quota per run.
+`grok-explore` runs it under `bwrap` with the filesystem read-only except `/tmp`
+and `~/.grok`, because grok's own tool denials still let a Python one-liner or
+`git commit` write, and its `--sandbox read-only` did not start (2.0.25). It is
+Linux only. The proxy's Cursor routes for Grok 4.6 are separate, have no agents,
+and load only with `HEADROOM_CURSOR_ROUTES=1`.
 
 `claude/commands/models.md` is the `/models` slash command: it reads the
 proxy's `/models-status` and presents each routed model with its real upstream,
