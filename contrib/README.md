@@ -439,7 +439,7 @@ comparison would not apply.
 
 The helper ingests the proxy log incrementally and caches only meter samples
 and the log offset in
-`${XDG_STATE_HOME:-~/.local/state}/headroom/quota-forecast-history.json` with
+`${XDG_STATE_HOME:-~/.local/state}/headroom/quota-forecast-history-<log hash>.json` with
 owner-only file permissions. Later statusline refreshes read only new log
 bytes, rather than rescanning the full proxy log.
 
