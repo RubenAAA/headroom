@@ -7,6 +7,10 @@ pub struct TurnRecord {
     pub cache_read_input_tokens: u64,
     pub cache_creation_input_tokens: u64,
     pub at: SystemTime,
+    /// How long this turn ran, request start to completion. The provider's TTL
+    /// runs from one request's start to the next one's, while `at` is a
+    /// completion time, so the expiry test corrects by it.
+    pub took: Duration,
     /// Serialized body size actually sent upstream, retained so a later miss
     /// can prove that the replayed request shrank or grew.
     pub forwarded_request_bytes: Option<u64>,
@@ -308,6 +312,7 @@ mod stream_matching_tests {
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
             at: SystemTime::now(),
+            took: Duration::ZERO,
             forwarded_request_bytes: None,
             msgs,
             diverged: false,
@@ -1083,6 +1088,28 @@ mod stream_matching_tests {
         let snap = obs.snapshot();
         assert_eq!(snap.ttl_expiries_total, 0);
         assert_eq!(snap.recache_events_total, 1);
+    }
+
+    /// The live turn of 2026-12-25: 3611 s between request starts, 3598 s
+    /// between completions, because the earlier turn ran longer.
+    #[test]
+    fn expiry_is_measured_between_request_starts() {
+        let _guard = super::super::tests::miss_metric_test_lock();
+        let obs = UsageObserver::new().with_cache_ttl(Duration::from_secs(3600));
+        obs.begin_request("s1", "conv-starts".into(), None, None, Some(fp(48)));
+        obs.complete("s1", 10, 20_000, 60_000, Some((0, 60_000)));
+        {
+            let mut inner = obs.lock();
+            let streams = inner.conversations.get_mut("conv-starts").unwrap();
+            streams[0].at = SystemTime::now() - Duration::from_secs(3598);
+            streams[0].took = Duration::from_secs(23);
+        }
+
+        obs.begin_request("s2", "conv-starts".into(), None, None, Some(fp(50)));
+        obs.age_pending("s2", Duration::from_secs(10));
+        let class = obs.complete("s2", 10, 5_687, 74_000, Some((0, 74_000)));
+        assert_eq!(class, Some(CompletionClass::TtlExpiry));
+        assert_eq!(obs.snapshot().recache_wasted_tokens_total, 0);
     }
 
     #[test]

@@ -1920,6 +1920,7 @@ impl UsageObserver {
             .conversations
             .get_mut(&pending.conversation_key)
             .expect("just inserted");
+        let took = pending.began.elapsed();
         let matched = match_stream(streams, fingerprint.msgs);
         // A turn shorter than every tracked stream matches nothing and is
         // filed `FirstTurn`, which reports no waste however much the
@@ -1981,7 +1982,10 @@ impl UsageObserver {
                 (
                     classify_turn(
                         &prev,
-                        usage.now,
+                        // Start to start, not completion to completion: on
+                        // 2026-12-25 a prefix 3611 s old read as 3598 s and a
+                        // 257K-token expiry was booked as waste.
+                        usage.now - took + prev.took,
                         usage.input_tokens,
                         usage.cache_read_input_tokens,
                         usage.cache_creation_input_tokens,
@@ -2012,6 +2016,7 @@ impl UsageObserver {
             cache_read_input_tokens: usage.cache_read_input_tokens,
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
             at: usage.now,
+            took,
             forwarded_request_bytes: pending.forwarded_request_bytes,
             msgs: fingerprint.msgs,
             // Read straight off the skip evidence rather than off the
@@ -3455,6 +3460,7 @@ mod tests {
             cache_read_input_tokens: read,
             cache_creation_input_tokens: creation,
             at: SystemTime::now() - age,
+            took: Duration::ZERO,
             forwarded_request_bytes: None,
             msgs: None,
             diverged: false,
