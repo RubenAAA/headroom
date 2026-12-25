@@ -65,8 +65,10 @@ Opt-in headers, same pattern as `x-headroom-session-id`:
 - `x-headroom-task-id` optionally ties a turn to a board task, so spend
   can be read per task.
 
-The launcher (`contrib/claude-launcher`) sets them from environment
-variables. Everything else keys off them: admission, routing, prefix
+Nothing in the launcher sets them. `--fleet-from-claude-headers` (off by
+default) fills them from Claude Code's own `x-claude-code-session-id` and
+`x-claude-code-agent-id`: teammates share one client process, so its
+environment cannot tell them apart. Everything else keys off them: admission, routing, prefix
 check, monitor, metrics. Log the fleet as 8 hex of its hash, like session
 keys; agent and task labels are operator-chosen and logged as-is,
 truncated.

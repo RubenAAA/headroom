@@ -1109,6 +1109,20 @@ Options:
           [default: true]
           [possible values: true, false]
 
+      --fleet-monitor-log-only <FLEET_MONITOR_LOG_ONLY>
+          Log fleet monitor hits (`fleet_monitor_would_block`, once per tool call) instead of blocking and pausing the fleet
+          
+          [env: HEADROOM_FLEET_MONITOR_LOG_ONLY=]
+          [default: false]
+          [possible values: true, false]
+
+      --fleet-from-claude-headers <FLEET_FROM_CLAUDE_HEADERS>
+          Treat every Claude Code session as a fleet: the session id names the fleet, a subagent or teammate is a `helper`, the main thread is the `lead`. Requests that already carry `x-headroom-fleet-id` keep theirs
+          
+          [env: HEADROOM_FLEET_FROM_CLAUDE_HEADERS=]
+          [default: false]
+          [possible values: true, false]
+
       --min-tokens-to-crush <MIN_TOKENS_TO_CRUSH>
           Minimum token count before a message is eligible for compression.
           
