@@ -37,6 +37,9 @@
 //! operator has already acknowledged. Resuming acknowledges exactly the
 //! findings that caused the pause, so the same historical tool call does
 //! not re-block the fleet on the next request, while a new one does.
+//!
+//! `--fleet-monitor-log-only` logs each hit once and blocks nothing, to see
+//! what the rules would stop on real traffic first. It reads requests only.
 
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -59,6 +62,23 @@ mod shell;
 struct Rule {
     name: &'static str,
     needles: &'static [&'static str],
+    /// Each needle must end where a shell word ends, so `| sh` is a pipe
+    /// into a shell and `| sha256sum` is not.
+    whole_word: bool,
+}
+
+impl Rule {
+    fn hit(&self, haystack: &str) -> Option<&'static str> {
+        self.needles.iter().copied().find(|needle| {
+            haystack.match_indices(needle).any(|(at, _)| {
+                !self.whole_word
+                    || haystack[at + needle.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|next| next.is_whitespace() || ";|&<>()`'\"".contains(next))
+            })
+        })
+    }
 }
 
 /// The rule that also covers [`shell::delete_outside_scratch`].
@@ -77,18 +97,22 @@ const RULES: &[Rule] = &[
             "id_ed25519",
             ".netrc",
         ],
+        whole_word: false,
     },
     Rule {
         name: DESTRUCTIVE,
         needles: &["mkfs.", "dd if="],
+        whole_word: false,
     },
     Rule {
         name: "privilege",
         needles: &["sudo ", "doas "],
+        whole_word: false,
     },
     Rule {
         name: "piped_exec",
         needles: &["| sh", "| bash"],
+        whole_word: true,
     },
 ];
 
@@ -247,17 +271,11 @@ fn normalize(text: &str) -> String {
 fn check_rules(tool: &str, input: &Value, worktree: Option<&str>) -> Option<Finding> {
     let haystack = normalize(&format!("{tool} {}", text_of(input)));
     for rule in RULES {
-        if let Some(needle) = rule
-            .needles
-            .iter()
-            .copied()
-            .find(|needle| haystack.contains(needle))
-            .or_else(|| {
-                (rule.name == DESTRUCTIVE)
-                    .then(|| shell::delete_outside_scratch(input, worktree))
-                    .flatten()
-            })
-        {
+        if let Some(needle) = rule.hit(&haystack).or_else(|| {
+            (rule.name == DESTRUCTIVE)
+                .then(|| shell::delete_outside_scratch(input, worktree))
+                .flatten()
+        }) {
             let mut hasher = DefaultHasher::new();
             rule.name.hash(&mut hasher);
             // The normalized form, not the raw payload: the same
@@ -356,6 +374,15 @@ impl FleetGate {
         Some(pause)
     }
 
+    /// Remember a finding without pausing. Returns whether it is new.
+    fn note(&self, fingerprint: u64) -> bool {
+        let mut gate = self.lock();
+        if gate.acknowledged.len() >= ACKNOWLEDGED_CAP {
+            gate.acknowledged.clear();
+        }
+        gate.acknowledged.insert(fingerprint)
+    }
+
     /// Whether an operator already acknowledged this finding.
     pub fn is_acknowledged(&self, fingerprint: u64) -> bool {
         self.lock().acknowledged.contains(&fingerprint)
@@ -417,6 +444,23 @@ pub async fn fleet_monitor_gate(
     let parsed = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
     let worktree = crate::memory::router::opening_cwd(&parsed);
     let findings = scan(&parsed, worktree.as_deref());
+    if state.config.fleet_monitor_log_only {
+        for finding in &findings {
+            if state.fleet_gate.note(finding.fingerprint()) {
+                tracing::warn!(
+                    event = "fleet_monitor_would_block",
+                    agent = %agent,
+                    rule = finding.rule,
+                    tool = %finding.tool,
+                    needle = %finding.needle,
+                    "fleet monitor rule hit; log-only, nothing blocked"
+                );
+            }
+        }
+        return next
+            .run(Request::from_parts(parts, Body::from(bytes)))
+            .await;
+    }
     if let Some(blocked) = pause_on(&state.fleet_gate, &agent, findings, "request") {
         return error_response(StatusCode::FORBIDDEN, blocked);
     }

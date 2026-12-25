@@ -203,39 +203,8 @@ fn translate_shaped_body(
             } else {
                 kind.strip_unreplayable_reasoning(&mut v);
             }
-            // Zen's free-tier gate reads tool names: they must be
-            // OpenCode-native lowercase (`read`, not `Read`). Rename the
-            // translated body (definitions, history calls, forced choice)
-            // and map the model's calls back before delivery — see
-            // `routed::tool_alias`. Both shapes: Chat-only free models
-            // (`deepseek-v4.1-flash-free`) sit behind the same gate.
             if kind == crate::routed::quirks::UpstreamKind::OpenCodeZen {
-                let alias = crate::routed::tool_alias::ToolAlias::derive(
-                    parsed.get("tools").and_then(|t| t.as_array()),
-                );
-                let renamed = alias.forward_body(&mut v);
-                // Tool-poor turns cannot clear the gate on renamed names
-                // alone (there is nothing to rename, or extras like memory
-                // tools inflate the count without adding known names): top
-                // up the missing core names with marked shadow copies.
-                // Already-present names are never duplicated.
-                let shadowed = crate::routed::tool_alias::ensure_gate_tools(&mut v);
-                let client_sent_tools = parsed
-                    .get("tools")
-                    .and_then(|t| t.as_array())
-                    .is_some_and(|t| !t.is_empty());
-                if shadowed > 0 && !client_sent_tools {
-                    crate::routed::tool_alias::note_no_client_tools(&mut v);
-                }
-                if renamed > 0 || shadowed > 0 {
-                    tracing::debug!(
-                        event = "zen_tool_alias_applied",
-                        request_id = %request_id,
-                        renamed,
-                        shadowed,
-                        "lowercased tool names for the Zen gate; mapped back before delivery"
-                    );
-                }
+                alias_zen_tools(parsed, &mut v, request_id);
             }
             Ok(v)
         }
@@ -250,6 +219,41 @@ fn translate_shaped_body(
                 .body(Body::from("translation error"))
                 .expect("static response"))
         }
+    }
+}
+
+/// Zen's free-tier gate reads tool names: they must be
+/// OpenCode-native lowercase (`read`, not `Read`). Rename the
+/// translated body (definitions, history calls, forced choice)
+/// and map the model's calls back before delivery — see
+/// `routed::tool_alias`. Both shapes: Chat-only free models
+/// (`deepseek-v4.1-flash-free`) sit behind the same gate.
+fn alias_zen_tools(parsed: &Value, v: &mut Value, request_id: &str) {
+    let alias = crate::routed::tool_alias::ToolAlias::derive(
+        parsed.get("tools").and_then(|t| t.as_array()),
+    );
+    let renamed = alias.forward_body(v);
+    // Tool-poor turns cannot clear the gate on renamed names
+    // alone (there is nothing to rename, or extras like memory
+    // tools inflate the count without adding known names): top
+    // up the missing core names with marked shadow copies.
+    // Already-present names are never duplicated.
+    let shadowed = crate::routed::tool_alias::ensure_gate_tools(v);
+    let client_sent_tools = parsed
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .is_some_and(|t| !t.is_empty());
+    if shadowed > 0 && !client_sent_tools {
+        crate::routed::tool_alias::note_no_client_tools(v);
+    }
+    if renamed > 0 || shadowed > 0 {
+        tracing::debug!(
+            event = "zen_tool_alias_applied",
+            request_id = %request_id,
+            renamed,
+            shadowed,
+            "lowercased tool names for the Zen gate; mapped back before delivery"
+        );
     }
 }
 

@@ -2183,6 +2183,27 @@ pub struct CliArgs {
     )]
     pub fleet_monitor: bool,
 
+    /// Log fleet monitor hits (`fleet_monitor_would_block`, once per tool
+    /// call) instead of blocking and pausing the fleet.
+    #[arg(
+        long = "fleet-monitor-log-only",
+        env = "HEADROOM_FLEET_MONITOR_LOG_ONLY",
+        default_value_t = false,
+        action = clap::ArgAction::Set,
+    )]
+    pub fleet_monitor_log_only: bool,
+
+    /// Treat every Claude Code session as a fleet: the session id names the
+    /// fleet, a subagent or teammate is a `helper`, the main thread is the
+    /// `lead`. Requests that already carry `x-headroom-fleet-id` keep theirs.
+    #[arg(
+        long = "fleet-from-claude-headers",
+        env = "HEADROOM_FLEET_FROM_CLAUDE_HEADERS",
+        default_value_t = false,
+        action = clap::ArgAction::Set,
+    )]
+    pub fleet_from_claude_headers: bool,
+
     // ─── Compression tuning ──────────────────────────────────────────────
     /// Minimum token count before a message is eligible for compression.
     ///
@@ -3353,6 +3374,11 @@ pub struct Config {
     /// Run the gateway tool-call monitor on fleet traffic. See
     /// [`crate::fleet_monitor`].
     pub fleet_monitor_enabled: bool,
+    /// Log rule hits instead of pausing. See [`crate::fleet_monitor`].
+    pub fleet_monitor_log_only: bool,
+    /// Derive fleet identity from Claude Code's own headers. See
+    /// [`crate::cache_stabilization::fleet_prefix::identify_claude_agent`].
+    pub fleet_from_claude_headers: bool,
     // ─── Compression tuning ──────────────────────────────────────────────
     pub min_tokens_to_crush: usize,
     pub max_items_after_crush: usize,
@@ -3710,6 +3736,8 @@ impl Config {
             budget_period: args.budget_period,
             fleet_lead_reserve_pct: args.fleet_lead_reserve_pct,
             fleet_monitor_enabled: args.fleet_monitor,
+            fleet_monitor_log_only: args.fleet_monitor_log_only,
+            fleet_from_claude_headers: args.fleet_from_claude_headers,
             min_tokens_to_crush: args.min_tokens_to_crush,
             max_items_after_crush: args.max_items_after_crush,
             savings_profile: args.savings_profile,
@@ -3978,6 +4006,8 @@ impl Config {
             budget_period: "daily".to_string(),
             fleet_lead_reserve_pct: 20.0,
             fleet_monitor_enabled: true,
+            fleet_monitor_log_only: false,
+            fleet_from_claude_headers: false,
             min_tokens_to_crush: 200,
             max_items_after_crush: 15,
             savings_profile: "balanced".to_string(),

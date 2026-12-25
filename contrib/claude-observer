@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# claude-work with Headroom's background observer attached.
+#
+# The observer is a proxy feature, so this runs against a dedicated proxy on
+# 8788 (override with HEADROOM_PROXY_LISTEN) instead of the shared 8787 one:
+# observer checks then stay scoped to this session's traffic. The observer
+# model is Claude Haiku, called through a real headless `claude -p` by the
+# local observer-bridge on 8790 (started here when it is not up).
+#
+# Each session is a fleet here (lead = main thread, helper = every agent), and
+# the fleet monitor only logs (`fleet_monitor_would_block` in the 8788 log).
+#
+# Extra args go to claude. They come after the observer flags, so a later
+# flag wins: `claude-observer --observer-inject false` turns injection off.
+set -euo pipefail
+
+export HEADROOM_PROXY_LISTEN="${HEADROOM_PROXY_LISTEN:-127.0.0.1:8788}"
+launcher="$(command -v claude-work || printf '%s' "$HOME/.local/bin/claude-work")"
+if ! (exec 3<>/dev/tcp/127.0.0.1/8790) 2>/dev/null; then
+    setsid nohup "$HOME/.local/bin/observer-bridge" >>"$HOME/observer-bridge.log" 2>&1 </dev/null &
+fi
+exec "$launcher" \
+    --observer true \
+    --observer-model "${CLAUDE_OBSERVER_MODEL:-claude-observer-haiku}" \
+    --extra-model-route "claude-observer-haiku=http://127.0.0.1:8790/v1:chat:claude-haiku-5-5:auth=none" \
+    --fleet-from-claude-headers true \
+    --fleet-monitor-log-only true \
+    "$@"

@@ -639,6 +639,18 @@ pub fn build_app(state: AppState) -> Router {
         crate::admission::admission_gate,
     ));
 
+    // Outside admission and the monitor, which both read the fleet headers.
+    let router = if state.config.fleet_from_claude_headers {
+        router.layer(axum::middleware::map_request(
+            async |mut req: axum::extract::Request| {
+                crate::cache_stabilization::fleet_prefix::identify_claude_agent(req.headers_mut());
+                req
+            },
+        ))
+    } else {
+        router
+    };
+
     // Count every inbound request, including ones that fall through to the
     // catch-all.
     let router = router.layer(axum::middleware::from_fn(track_inbound_request));

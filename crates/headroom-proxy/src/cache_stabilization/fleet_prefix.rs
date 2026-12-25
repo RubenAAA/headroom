@@ -25,6 +25,10 @@
 //! - [`TASK_ID_HEADER`] rides along for attribution; this module logs it
 //!   but does not key on it.
 //!
+//! `--fleet-from-claude-headers` fills the first three from the ids Claude
+//! Code sends itself ([`identify_claude_agent`]). Teammates share one client
+//! process, so per-agent headers cannot come from its environment.
+//!
 //! # The check
 //!
 //! One reference hash latches per `(fleet, role, API kind)` on first
@@ -51,7 +55,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue};
 use lru::LruCache;
 use sha2::{Digest, Sha256};
 
@@ -107,6 +111,25 @@ impl FleetIdentity {
             fleet,
         })
     }
+}
+
+/// Fill the fleet headers from Claude Code's own session and agent ids, for
+/// a request that names no fleet. No session id, no change.
+pub fn identify_claude_agent(headers: &mut HeaderMap) {
+    if fleet_from_headers(headers).is_some() {
+        return;
+    }
+    let Some(session) = headers.get("x-claude-code-session-id").cloned() else {
+        return;
+    };
+    let agent = headers.get("x-claude-code-agent-id").cloned();
+    let role = if agent.is_some() { "helper" } else { "lead" };
+    headers.insert(FLEET_ID_HEADER, session);
+    headers.insert(AGENT_ROLE_HEADER, HeaderValue::from_static(role));
+    headers.insert(
+        AGENT_ID_HEADER,
+        agent.unwrap_or(HeaderValue::from_static("lead")),
+    );
 }
 
 /// The fleet id header, if any. Borrowed from `headers`; empty reads as
