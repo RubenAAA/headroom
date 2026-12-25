@@ -92,7 +92,7 @@ test-nextest:
 	@bash scripts/cargo-gc.sh --auto || true
 
 test-nextest-unit:
-	$(CARGO) nextest run --workspace --profile ci -E 'kind(lib) | kind(bin)'
+	$(CARGO) nextest run --workspace --lib --bins --profile ci
 	@bash scripts/cargo-gc.sh --auto || true
 
 test-nextest-int:

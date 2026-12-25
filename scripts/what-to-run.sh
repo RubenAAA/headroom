@@ -63,12 +63,12 @@ hit() {
 # Prefer nextest (what CI shards run); fall back to plain cargo test so
 # fresh checkouts without cargo-nextest still work (mirrors Makefile).
 if command -v cargo-nextest >/dev/null 2>&1; then
-    UNIT_PROXY_CACHE="cargo nextest run -p headroom-proxy --profile ci -E 'kind(lib) and test(cache_stabilization)'"
+    UNIT_PROXY_CACHE="cargo nextest run -p headroom-proxy --lib --profile ci -E 'test(cache_stabilization)'"
     INT_CACHE="cargo nextest run -p headroom-proxy --profile ci --test cache --test capture --test ccr"
     INT_ROUTED="cargo nextest run -p headroom-proxy --profile ci --test routing --test ccr --test integration_local_model --test sse"
-    UNIT_PROXY_CONFIG="cargo nextest run -p headroom-proxy --profile ci -E 'kind(lib) and test(config)'"
-    UNIT_CORE_COST="cargo nextest run -p headroom-core --profile ci -E 'kind(lib) and (test(cost_tracker) or test(pricing) or test(savings))'"
-    UNIT_CORE_XFORM="cargo nextest run -p headroom-core --profile ci -E 'kind(lib) and (test(transforms) or test(compression) or test(crusher))'"
+    UNIT_PROXY_CONFIG="cargo nextest run -p headroom-proxy --lib --profile ci -E 'test(config)'"
+    UNIT_CORE_COST="cargo nextest run -p headroom-core --lib --profile ci -E 'test(cost_tracker) or test(pricing) or test(savings)'"
+    UNIT_CORE_XFORM="cargo nextest run -p headroom-core --lib --profile ci -E 'test(transforms) or test(compression) or test(crusher)'"
     INT_SUITE="cargo nextest run -p headroom-proxy --profile ci --test"
 else
     UNIT_PROXY_CACHE="cargo test -p headroom-proxy --lib cache_stabilization"
