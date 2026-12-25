@@ -205,7 +205,9 @@ make what-to-run         # preview what test-touched would run
 Full suite is `make test-nextest` (what CI shards run as
 `--partition hash:<shard>/4`); plain `make test` is the back-compat
 fallback. Scope with `-p <crate>` and nextest `-E` filters, e.g.
-`cargo nextest run -p headroom-proxy --profile ci -E 'kind(lib) and test(cache_stabilization)'`.
+`cargo nextest run -p headroom-proxy --lib --profile ci -E 'test(cache_stabilization)'`.
+Pick targets with `--lib`, `--bins` or `--test <name>`, not `-E 'kind(lib)'`:
+a filter only skips running tests, so every integration binary still links.
 The `ci` profile sets `PROPTEST_CASES=32` (vs 256 default); rerun with
 `PROPTEST_CASES=256` when touching parser code. Skip `--features ml`
 unless you touched ONNX paths — it needs a real libonnxruntime and is
