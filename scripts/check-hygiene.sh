@@ -16,7 +16,8 @@
 # policy as sccache: check, don't require):
 #   1. cargo doc --workspace --no-deps --document-private-items
 #      --all-features — always runs (ships with cargo).
-#      -D warnings turns broken intra-doc links into failures.
+#      -D warnings turns broken intra-doc links into failures. Runs through
+#      rustdoc-check.sh, which skips writing the HTML nobody reads here.
 #   2. cargo machete — needs `cargo install cargo-machete --locked`.
 #   3. taplo fmt --check + cargo sort --check — need `cargo install
 #      taplo-cli cargo-sort --locked`. Only files this push touches are
@@ -35,7 +36,8 @@ fail=0
 echo "── hygiene: cargo doc (intra-doc links)"
 # RUSTDOCFLAGS persists -D warnings for the whole workspace build; a
 # trailing -- -D warnings would only apply to the top-level crate.
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --all-features || {
+RUSTDOC="$ROOT/scripts/rustdoc-check.sh" RUSTDOCFLAGS="-D warnings" \
+    cargo doc --workspace --no-deps --document-private-items --all-features || {
     echo "❌ hygiene: broken rustdoc links. Run 'cargo doc --workspace --no-deps --document-private-items --all-features'." >&2
     fail=1
 }
