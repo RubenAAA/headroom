@@ -28,7 +28,7 @@ help:
 	@echo "  make verify-rust-core   - build + install + import-verify headroom._core"
 	@echo "  make fmt                - cargo fmt --all"
 	@echo "  make fmt-check          - cargo fmt --all -- --check"
-	@echo "  make lint               - cargo clippy --workspace --all-targets -- -D warnings"
+	@echo "  make lint               - clippy, warnings denied, plus the complexity ratchet"
 	@echo "  make clean              - cargo clean"
 	@echo "  make gc                 - GC stale target/ artifacts now (cargo-sweep, conservative)"
 	@echo "  make gc-check           - preview what 'make gc' would delete (deletes nothing)"
@@ -50,7 +50,7 @@ help:
 	@echo "  make test-touched [BASE=ref] - run those suites"
 	@echo "  make check-drift  - flags.md freshness + shellcheck + HEADROOM_PROXY_* coverage"
 	@echo "  make check-log-events - new warn!/error! without event field fails"
-	@echo "  make check-complexity - new function over cognitive complexity 25 fails"
+	@echo "  make check-complexity - same as make lint"
 	@echo "  make check-file-size  - a Rust file growing past 3000 lines fails"
 	@echo "  make deny             - cargo deny check: advisories, licenses, bans, sources"
 	@echo "  make scan-log     - anomaly scan over ~/headroom-proxy.log"
@@ -178,7 +178,7 @@ fmt-check:
 	$(CARGO) fmt --all -- --check
 
 clippy lint:
-	$(CARGO) clippy --workspace --all-targets -- -D warnings
+	@bash scripts/check-complexity.sh
 
 clean:
 	$(CARGO) clean
@@ -224,7 +224,7 @@ ci-precheck: ci-precheck-rust ci-precheck-commitlint
 ci-precheck-rust:
 	@echo "── ci-precheck-rust ────────────────────────────────────────────"
 	$(CARGO) fmt --all -- --check
-	$(CARGO) clippy --workspace --all-targets -- -D warnings
+	@bash scripts/check-complexity.sh
 	$(MAKE) test-nextest
 
 # Mirrors the smart_crusher-affected test files we expect green on every

@@ -221,9 +221,10 @@ make ci-precheck   # fmt, clippy, tests; the same gate CI runs
 `scripts/hooks/pre-push`, so a pull that changes the gate needs no reinstall;
 edit that file, not the installer. The gate runs the same checks as
 `ci-precheck`, plus the touched-area suites and the ratchets below, with no
-CI: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+CI: `cargo fmt --check`, `check-complexity` (clippy with warnings denied plus
+the complexity ratchet, in one pass; `make lint` runs it alone),
 `scripts/what-to-run.sh --run`, `check-drift`, `check-log-events`,
-`check-complexity`, `check-file-size`, and `check-hygiene` (rustdoc
+`check-file-size`, and `check-hygiene` (rustdoc
 links, unused deps via `cargo-machete`, TOML format via `taplo` +
 `cargo sort`), then `cargo deny check` (advisories, licenses, bans,
 sources; `make deny` runs it alone). Only the deny leg touches the
