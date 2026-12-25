@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -40,9 +41,11 @@ def parse_metrics(lines: list[str]) -> dict[str, dict[str, float]]:
     return windows
 
 
-def history_state_path() -> Path:
+def history_state_path(log_path: str) -> Path:
+    """One state file per log: two proxies sharing one rescan their logs on every switch."""
     state_home = Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser()
-    return state_home / "headroom" / "quota-forecast-history.json"
+    digest = hashlib.sha256(os.fsencode(log_path)).hexdigest()[:12]
+    return state_home / "headroom" / f"quota-forecast-history-{digest}.json"
 
 
 def read_logged_samples(path: str) -> tuple[list[dict], dict[int, list[tuple[dt.datetime, float]]]]:
@@ -50,7 +53,7 @@ def read_logged_samples(path: str) -> tuple[list[dict], dict[int, list[tuple[dt.
     lock_fd = None
     try:
         log_path = os.path.realpath(path)
-        state_path = history_state_path()
+        state_path = history_state_path(log_path)
         state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         lock_fd = os.open(str(state_path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
         os.fchmod(lock_fd, 0o600)
